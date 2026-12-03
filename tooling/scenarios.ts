@@ -592,6 +592,34 @@ export const scenarios: Scenario[] = [
     },
   },
   {
+    name: "hunk-gutters", title: "Hunks either side of line 100 start their code in the same column, at 80x24",
+    async run(ui) {
+      const lines = Array.from({ length: 120 }, (_, index) => `line ${index + 1}`);
+      await Bun.write(`${ui.f.path}/numbers.txt`, lines.join("\n") + "\n");
+      await ui.f.jj("describe", "-m", "Add numbers");
+      await ui.f.jj("new", "-m", "Edit lines 96 and 106");
+      lines[95] = "line 96 edited"; lines[105] = "line 106 edited";
+      await Bun.write(`${ui.f.path}/numbers.txt`, lines.join("\n") + "\n");
+      await ui.resize(80, 24);
+      ui.key("r", { ctrl: true });
+      await ui.until("Edit lines 96 and 106");
+      await ui.settled();
+      // The refresh keeps the change that was selected, so go to the working copy, which holds the edits.
+      ui.key("@");
+      await ui.settled();
+      await ui.until("@@ -93,7 +93,7 @@");
+      // Scroll the preview until the end of the first hunk and the whole second hunk are on screen.
+      for (let tick = 0; tick < 30 && !ui.screen.captureCharFrame().includes("line 109"); tick++) await ui.scroll("preview", "down");
+      await ui.until("line 109");
+      const rows = ui.screen.captureCharFrame().split("\n");
+      const column = (text: string) => rows.find(row => row.includes(text))?.indexOf(text);
+      assert.notEqual(column("line 99"), undefined);
+      assert.equal(column("line 99"), column("line 103"));
+      assert.equal(column("line 106 edited"), column("line 103"));
+      await ui.capture("Lines 99 and 103 start in the same column, though their hunks end either side of line 100");
+    },
+  },
+  {
     name: "file-absorb", title: "Absorb only the selected files from the changed-files browser, at 80x24",
     async run(ui) {
       const names = ["docs/guide.md", "docs/release notes.md", "scripts/build*.sh"];
