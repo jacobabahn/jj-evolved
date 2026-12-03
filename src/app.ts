@@ -10,7 +10,7 @@ import { setTerminalColors, setTheme, themeScrollbars, themes, themeNames, theme
 import { highlightJjText, revisionPrefixes } from "./ui/jj-highlighting";
 import { ChangePreview } from "./preview/change-preview";
 import {
-  BorderChars, BoxRenderable, TextAttributes, InputRenderable, ScrollBoxRenderable, SelectRenderable, StyledText,
+  BorderChars, BoxRenderable, RendererControlState, TextAttributes, InputRenderable, ScrollBoxRenderable, SelectRenderable, StyledText,
   TextRenderable, TextareaRenderable, bg, fg, type BorderSides, type CliRenderer, type KeyEvent, type TerminalColors,
 } from "@opentui/core";
 import { TreeComparisonView } from "./history/tree-comparison";
@@ -251,13 +251,11 @@ export function createApp(renderer: CliRenderer, repository: Repository, theme: 
   const statusRow = new BoxRenderable(renderer, { id: "status-row", height: 1, flexShrink: 0, flexDirection: "row" });
   const filter = new EllipsisText(renderer, { id: "revset", height: 1, flexGrow: 1, flexShrink: 1, minWidth: 0, fg: colors.muted, content: "revset:" });
   const body = new BoxRenderable(renderer, { id: "body", flexDirection: "row", flexGrow: 1, minHeight: 1 });
-  // The revisions pane takes 42% of the terminal in whole cells. A percentage width is fractional at most sizes
-  // (33.6 cells at 80 columns), which leaves the preview beside it fractional too, and its text then lays out a column
-  // wider than the space it has.
-  const revisionPaneWidth = () => Math.round(renderer.width * 0.42);
+  // The revisions pane takes 42% of the terminal; layout rounds it to whole cells.
+  const revisionPaneWidth = "42%";
   // The status message may take the revset row up to the revset's first few columns.
   const statusWidth = () => Math.max(8, renderer.width - 16);
-  const listBox = new BoxRenderable(renderer, { id: "revision-pane", width: revisionPaneWidth(), minWidth: 26, flexShrink: 0, border: true, customBorderChars: { ...BorderChars.single, topRight: "┬", bottomRight: "┴" }, borderColor: colors.accent, title: " Revisions ", backgroundColor: colors.panel });
+  const listBox = new BoxRenderable(renderer, { id: "revision-pane", width: revisionPaneWidth, minWidth: 26, flexShrink: 0, border: true, customBorderChars: { ...BorderChars.single, topRight: "┬", bottomRight: "┴" }, borderColor: colors.accent, title: " Revisions ", backgroundColor: colors.panel });
   const list = new RevisionLog(renderer);
   list.height = 0;
   list.flexGrow = 1;
@@ -542,7 +540,7 @@ export function createApp(renderer: CliRenderer, repository: Repository, theme: 
   }
   function setPreviewVisible(visible: boolean) {
     preview.visible = visible;
-    listBox.width = visible ? revisionPaneWidth() : "100%";
+    listBox.width = visible ? revisionPaneWidth : "100%";
     listBox.customBorderChars = visible
       ? { ...BorderChars.single, topRight: "┬", bottomRight: "┴" }
       : BorderChars.single;
@@ -1479,7 +1477,7 @@ export function createApp(renderer: CliRenderer, repository: Repository, theme: 
       report(fileList.fileCount ? `No file to act on: no changed files match ${JSON.stringify(fileList.filter)}.` : "No file to act on: the change is empty.", true);
       return;
     }
-    return { revision: prompt.revision, targets, back: { ...fileList.state, revision: prompt.revision, files: prompt.files, path: fileList.selectedFile?.path } };
+    return { revision: prompt.revision, targets, back: { ...fileList.saved, revision: prompt.revision, files: prompt.files, path: fileList.selectedFile?.path } };
   }
   /** Starts split, squash or absorb on the browser's target files: in the app's chooser, form or review, or in JJ's diff editor. */
   function fileAction(kind: "split" | "squash" | "absorb", editor: boolean, revision: Revision, targets: FileTargets, back: FilesReturn) {
@@ -1529,7 +1527,7 @@ export function createApp(renderer: CliRenderer, repository: Repository, theme: 
       return;
     }
     const history = fileHistoryRevset(file.path);
-    const back: FilesReturn = { ...fileList.state, revision: state.revision, files: state.files, path: file.path };
+    const back: FilesReturn = { ...fileList.saved, revision: state.revision, files: state.files, path: file.path };
     // Asked again for the history already shown, there is no new revset to return from.
     const returns = history === revset ? revsetReturns : [...revsetReturns, { revset, back }];
     void run(`Loading history of ${file.path}…`, async () => {
@@ -1952,11 +1950,15 @@ export function createApp(renderer: CliRenderer, repository: Repository, theme: 
       const failed = (error: unknown) => {
         throw new Error(`Refreshing after ${name} failed. Press ${actionKeys("refresh")} to reload before repeating the action. ${errorText(error)}`);
       };
+      // suspend() throws at once when the renderer never set up a terminal, as the test renderer does: there is nothing to
+      // hand over, so the program runs beside it. A suspension that fails on the way still stops the launch.
+      let suspension: Promise<void> | undefined;
       try {
-        renderer.suspend();
+        try { suspension = renderer.suspend(); } catch { suspension = undefined; }
+        await suspension;
         await launch();
       } finally {
-        renderer.resume();
+        if (suspension && renderer.controlState === RendererControlState.EXPLICIT_SUSPENDED) await renderer.resume();
         const follow = !preserveSelection && !back;
         await refresh(follow ? defaultRevset : revset, follow).catch(failed);
         if (back && revisions.some(item => item.commitId === back.revision.commitId)) reopenFiles(back);
@@ -2190,7 +2192,6 @@ export function createApp(renderer: CliRenderer, repository: Repository, theme: 
     void loadFilePreview();
   }
   function onResize(width: number) {
-    if (preview.visible) listBox.width = revisionPaneWidth();
     fitMessage();
     fitChoices();
     updateFilesTitle(width);

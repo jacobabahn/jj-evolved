@@ -62,7 +62,7 @@ export class FileList extends ScrollBoxRenderable {
     this.query = state.filter;
   }
   /** The marks and the filter, to put back with `reset`. */
-  get state(): FileListState { return { marks: [...this.marks], filter: this.query }; }
+  get saved(): FileListState { return { marks: [...this.marks], filter: this.query }; }
 
   /**
    * `prefix` is the graph lanes continuing below the revision; `selectPath` keeps a file highlighted across reloads.

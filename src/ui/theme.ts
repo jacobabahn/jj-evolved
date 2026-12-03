@@ -145,10 +145,7 @@ export function scrollbarColors(theme: Theme, background: ColorInput) {
 export function themeScrollbars(box: ScrollBoxRenderable, background: "bg" | "panel") {
   const theme = getTheme(box.ctx);
   const { track, thumb } = scrollbarColors(theme, theme[background]);
-  for (const bar of [box.verticalScrollBar, box.horizontalScrollBar]) {
-    bar.slider.backgroundColor = track;
-    bar.slider.foregroundColor = thumb;
-  }
+  for (const bar of [box.verticalScrollBar, box.horizontalScrollBar]) bar.trackOptions = { backgroundColor: track, foregroundColor: thumb };
 }
 
 export function setTheme(context: RenderContext, theme: Theme) {

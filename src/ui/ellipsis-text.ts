@@ -1,8 +1,13 @@
-import { TextRenderable, type OptimizedBuffer, type RenderContext, type Renderable, type TextOptions } from "@opentui/core";
+import { BoxRenderable, ScrollBoxRenderable, TextRenderable, type OptimizedBuffer, type RenderContext, type Renderable, type TextOptions } from "@opentui/core";
 
 export const ELLIPSIS = "…";
 
-type Clipping = { getScissorRect(): { x: number; width: number } };
+/** The screen column just past the area where `node` shows its children: inside its right border, or its scroll viewport. */
+function clipRight(node: Renderable) {
+  if (node instanceof ScrollBoxRenderable) return node.viewport.screenX + node.viewport.width;
+  const border = node instanceof BoxRenderable ? node.border : false;
+  return node.screenX + node.width - (border === true || (Array.isArray(border) && border.includes("right")) ? 1 : 0);
+}
 
 /**
  * Text that does not fit is cut at the end, and its last visible column becomes "…". This is the one rule for cutting
@@ -21,10 +26,9 @@ export class EllipsisText extends TextRenderable {
   private visibleRight() {
     let right = this.screenX + this.width;
     for (let ancestor: Renderable | null = this.parent; ancestor; ancestor = ancestor.parent) {
-      // The clip rectangle ignores borders and padding, so it is the area children actually show in.
-      if (ancestor.overflow === "visible") continue;
-      const clip = (ancestor as unknown as Clipping).getScissorRect();
-      right = Math.min(right, clip.x + clip.width);
+      // A scroll box always clips, to its viewport; any other box clips inside its border, but not its padding.
+      if (ancestor.overflow === "visible" && !(ancestor instanceof ScrollBoxRenderable)) continue;
+      right = Math.min(right, clipRight(ancestor));
     }
     return right;
   }

@@ -26,12 +26,15 @@ for (const name of themeNames) {
   });
 }
 
+// The track colours a bar paints with. Bars are facades over native scroll state, and only this reads them back.
+const barColors = (bar: ScrollBoxRenderable["verticalScrollBar"]) => { const { backgroundColor, foregroundColor } = bar._native(); return { track: backgroundColor, thumb: foregroundColor }; };
+
 // Both bars of a scroll box, against the colours for the background it is drawn on.
 function expectThemed(ui: UiFixture, id: string, theme: Theme, background: "bg" | "panel") {
   const box = ui.node(id) as ScrollBoxRenderable;
   const { track, thumb } = scrollbarColors(theme, theme[background]);
   for (const bar of [box.verticalScrollBar, box.horizontalScrollBar]) {
-    expect({ id, track: bar.slider.backgroundColor, thumb: bar.slider.foregroundColor }).toEqual({ id, track, thumb });
+    expect({ id, ...barColors(bar) }).toEqual({ id, track, thumb });
   }
 }
 
@@ -74,7 +77,7 @@ test("scroll bars are themed when the terminal does not report its colours", asy
     for (const [id, background] of [["revisions", "panel"], ["preview", "bg"], ["overlay-preview", "panel"]] as const) {
       const box = screen.renderer.root.findDescendantById(id) as ScrollBoxRenderable;
       const { track, thumb } = scrollbarColors(themes.light, themes.light[background]);
-      expect({ id, track: box.verticalScrollBar.slider.backgroundColor, thumb: box.verticalScrollBar.slider.foregroundColor }).toEqual({ id, track, thumb });
+      expect({ id, ...barColors(box.verticalScrollBar) }).toEqual({ id, track, thumb });
     }
   } finally {
     app.stop();
