@@ -34,8 +34,12 @@ const rows = (text: string, width: number) => {
 // Blocks at most this many terminal heights above and below the viewport have renderables. Scrolling a page in either
 // direction then shows blocks that already exist, and a diff of any length keeps a few screens of renderables alive.
 const margin = 1;
-// Columns a unified diff spends on line numbers and signs, besides the digits of its last line number.
-const GUTTER = 3;
+// Columns a unified diff's gutter spends besides its digits: a column of padding on each side and the sign column, which
+// minDigits always reserves, even for a hunk of context lines.
+const GUTTER = 4;
+// opentui sizes a gutter's digits to the larger of its largest line number and its count of rows, wrapped rows included.
+const digits = (value: number) => String(Math.max(1, value)).length;
+const RANGE = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))?/;
 
 export class ChangePreview extends BoxRenderable {
   prefixes: ReadonlyMap<string, string> = new Map();
@@ -224,11 +228,22 @@ export class ChangePreview extends BoxRenderable {
       const headerEnd = section.search(/^@@ /m);
       const header = section.slice(0, headerEnd);
       text(`${id}-header`, header.trimEnd(), theme.muted);
-      for (const [hunkIndex, hunk] of section.slice(headerEnd).split(/(?=^@@ )/m).entries()) {
+      const hunks = section.slice(headerEnd).split(/(?=^@@ )/m).map(hunk => {
         const lines = hunk.split("\n");
         const end = lines.findIndex((line, index) => index > 0 && !/^(?:[ +\-]|\\ No newline at end of file)/.test(line));
         const patch = end < 0 ? hunk : lines.slice(0, end).join("\n") + "\n";
-        const trailing = end < 0 ? "" : lines.slice(end).join("\n").trim();
+        // The diff shows the patch's lines after its @@ line, without "\\ No newline" markers; the patch ends in a newline.
+        const body = patch.slice(patch.indexOf("\n") + 1, -1);
+        const markers = patch.match(/^\\/gm)?.length ?? 0;
+        const range = RANGE.exec(lines[0] ?? "");
+        const last = (start?: string, count = "1") => Number(start ?? 0) + Number(count) - 1;
+        // opentui counts a hunk's rows as line numbers too, so a short hunk near the top of a file can need more digits.
+        const widest = Math.max(range ? Math.max(last(range[1], range[2]), last(range[3], range[4])) : 0, body.split("\n").length - markers);
+        return { lines, patch, body, markers, widest, trailing: end < 0 ? "" : lines.slice(end).join("\n").trim() };
+      });
+      // Every hunk of a file reserves room for its widest line number, so their code starts in the same column.
+      const minDigits = digits(Math.max(...hunks.map(hunk => hunk.widest)));
+      for (const [hunkIndex, { lines, patch, body, markers, trailing }] of hunks.entries()) {
         // Hunks are budgeted in document order, so what the user reads first keeps its colours. A hunk that does not fit what is
         // left is skipped, and smaller hunks after it can still be highlighted.
         const detected = pathToFiletype(path ?? "");
@@ -239,16 +254,18 @@ export class ChangePreview extends BoxRenderable {
         text(`${id}-hunk-${hunkIndex}`, skipped ? `${lines[0] ?? ""}  (diff too large to highlight)` : lines[0] ?? "", theme.hunk);
         const diffId = `${id}-diff-${hunkIndex}`;
         const diff = header + patch;
-        const range = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))?/.exec(lines[0] ?? "");
-        const lastLine = range ? Math.max(Number(range[1]) + Number(range[2] ?? 1), Number(range[3]) + Number(range[4] ?? 1)) : 0;
-        const gutter = String(lastLine).length + GUTTER;
         blocks.push({
-          id: diffId, shape: diff,
-          // The diff shows the patch's lines after its @@ line, without "\\ No newline" markers; the patch ends in a newline.
-          estimate: width => rows(patch.slice(patch.indexOf("\n") + 1, -1), width - gutter) - (patch.match(/^\\/gm)?.length ?? 0),
+          // The gutter's width decides how the code wraps, so a new line number elsewhere in the file changes the shape.
+          id: diffId, shape: `${minDigits}\n${diff}`,
+          estimate: width => {
+            // A hunk whose wrapped rows outnumber the file's line numbers widens its own gutter.
+            let gutter = minDigits, height = rows(body, width - gutter - GUTTER) - markers;
+            while (digits(height) > gutter) height = rows(body, width - (gutter = digits(height)) - GUTTER) - markers;
+            return height;
+          },
           create: () => {
             const renderable = new DiffRenderable(this.ctx, {
-              id: diffId, width: "100%", diff, filetype, syntaxStyle: this.syntax,
+              id: diffId, width: "100%", diff, filetype, syntaxStyle: this.syntax, gutter: { minDigits },
               lineNumberFg: theme.muted, lineNumberBg: theme.bg,
               addedLineNumberBg: theme.addedGutter, removedLineNumberBg: theme.removedGutter,
               view: "unified", showLineNumbers: true, wrapMode: "word", flexShrink: 0,
@@ -263,6 +280,7 @@ export class ChangePreview extends BoxRenderable {
           },
           update: existing => {
             if (!(existing instanceof DiffRenderable) || existing.filetype !== filetype) return false;
+            existing.gutter = { minDigits };
             if (existing.diff === diff) return true;
             const code = existing.findDescendantById(`${diffId}-left-code`);
             // The first highlight has already drawn, so later text waits for its highlight instead of flashing unstyled.

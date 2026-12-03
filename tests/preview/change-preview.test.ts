@@ -416,3 +416,61 @@ test("hunks created while scrolling are as tall as the rows they draw, whatever 
     } finally { close(); }
   }
 }, 60_000);
+
+// Two hunks of a file on either side of a digit boundary: lines 94-96 and 104-106 for 95 and 105.
+const boundaryFile = (name: string, first: number, second: number, line = (at: number, side: string) => `${side}${at}`) =>
+  `diff --git a/${name} b/${name}\n--- a/${name}\n+++ b/${name}\n`
+  + [first, second].map(at => `@@ -${at - 1},3 +${at - 1},3 @@\n ${line(at - 1, "context")}\n-${line(at, "old")}\n+${line(at, "new")}\n ${line(at + 1, "context")}\n`).join("");
+
+test("every hunk of a file starts its code in the same column, whatever its line numbers", async () => {
+  const screen = await createTestRenderer({ width: 60, height: 40 });
+  const preview = new ChangePreview(screen.renderer, "gutters", boundaryFile("a.txt", 95, 105) + boundaryFile("b.txt", 995, 1005) + boundaryFile("c.txt", 5, 7));
+  screen.renderer.root.add(preview);
+  try {
+    await screen.waitForVisualIdle();
+    const lines = screen.captureCharFrame().split("\n");
+    const column = (text: string) => {
+      const row = lines.find(line => line.includes(text));
+      if (!row) throw new Error(`${text} is not on screen\n${lines.join("\n")}`);
+      return row.indexOf(text);
+    };
+    // A column of padding, the digits, the sign column and a column of padding come before the code.
+    for (const [at, width] of [[94, 3], [95, 3], [104, 3], [105, 3], [994, 4], [995, 4], [1004, 4], [1005, 4], [4, 1], [5, 1], [6, 1], [7, 1]] as const) {
+      for (const side of at % 10 === 5 || at === 7 ? ["old", "new"] : ["context"]) expect([`${side}${at}`, column(`${side}${at}`)]).toEqual([`${side}${at}`, width + 4]);
+    }
+  } finally { preview.destroyRecursively(); screen.renderer.destroy(); }
+});
+
+test("a new hunk further down a file widens the gutters of the hunks already shown", async () => {
+  const screen = await createTestRenderer({ width: 60, height: 40 });
+  const preview = new ChangePreview(screen.renderer, "widen", boundaryFile("a.txt", 5, 50));
+  screen.renderer.root.add(preview);
+  try {
+    await screen.waitForVisualIdle();
+    const first = preview.getRenderable("widen-0-diff-0");
+    expect(screen.captureCharFrame().split("\n").find(line => line.includes("old5"))?.indexOf("old5")).toBe(6);
+    preview.content = boundaryFile("a.txt", 5, 500);
+    await screen.waitForVisualIdle();
+    expect(preview.getRenderable("widen-0-diff-0")).toBe(first);
+    expect(screen.captureCharFrame().split("\n").find(line => line.includes("old5"))?.indexOf("old5")).toBe(7);
+    expect(screen.captureCharFrame().split("\n").find(line => line.includes("old500"))?.indexOf("old500")).toBe(7);
+  } finally { preview.destroyRecursively(); screen.renderer.destroy(); }
+});
+
+test("hunks across a digit boundary are estimated at the height they wrap to", async () => {
+  // Lines with no spaces wrap at the code column's width, which the gutter's digits decide.
+  const long = (at: number, side: string) => `${side}${at}`.padEnd(87, "x");
+  const text = Array.from({ length: 60 }, (_, index) => boundaryFile(`f${index}.txt`, 95, 105, long)).join("");
+  const { screen, box, close } = await scrolled(text, { width: 50, height: 20 });
+  try {
+    // Each file: 3 header rows, and per hunk a header row and 4 lines of 87 columns in 43 columns of code, 3 rows each.
+    const height = 60 * (3 + 2 * (1 + 4 * 3));
+    expect(box.scrollHeight).toBe(height);
+    for (let step = 0; step < 20; step++) {
+      box.scrollBy(150);
+      await screen.renderOnce();
+    }
+    expect(box.scrollHeight).toBe(height);
+    expect(box.scrollTop).toBe(height - 20);
+  } finally { close(); }
+}, 20_000);
