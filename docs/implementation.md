@@ -24,7 +24,7 @@ The entry point opens `Repository`, creates an OpenTUI renderer, and starts `cre
 
 The repository module owns subprocess arguments, JSON templates, validation, command timeouts, and operation previews. Callers import `repository/repository.ts` for operations and `repository/model.ts` for domain types. Internal modules own command execution, log parsing, mutation arguments, projected trees, and external tool lifetime. Projected previews and apply share command construction through `mutationArgs`.
 
-File-level split collects both descriptions before confirmation. When replacing the second description, a temporary noninteractive description editor supplies both reviewed messages to one `jj split --editor` transaction. Keeping the original uses JJ’s native preservation behavior. Temporary files are removed after execution, and undo reverses the complete split.
+File-level split collects both descriptions before confirmation. When replacing the second description, a temporary noninteractive description editor fills the single file `jj split --editor` opens for both commits (since jj 0.46), keeping JJ’s `JJ: describe <commit>` header for each and putting the reviewed message under it, so both land in one transaction. JJ drops lines starting with `JJ:` from that file, so a replacement with such a line is refused at review. Keeping the original uses `--message` alone, which leaves the second description untouched. Temporary files are removed after execution, and undo reverses the complete split.
 
 `Mutation` is a discriminated union of supported actions. `prepare(action)` returns a `PreparedMutation` containing the action, the current operation ID, and review text. `apply(prepared)` checks that repository state still matches before running the command.
 
@@ -110,7 +110,7 @@ Destination search covers the full history and also resolves the query with `jj 
 
 ## Verification
 
-Verified on macOS with Bun 1.4.2 and jj 0.45.1:
+Verified on Linux with Bun 1.4.2 and jj 0.47.1 (jj 0.45.1 and earlier were verified on macOS):
 
 - `bun run typecheck` and `bun run check:architecture` pass.
 - `bun test` passes, including renderer snapshots.

@@ -1,7 +1,7 @@
 import type { Bookmark, RevsetAlias } from "../repository/model";
 
 // Deliberately a token completer, not a revset parser. Keep this list to jj's
-// built-in functions (verified with `jj help -k revsets` in jj 0.45.1).
+// built-in functions (verified with `jj help -k revsets` in jj 0.47.1).
 const functions: [signature: string, summary: string][] = [
   ["all()", "all visible commits"], ["none()", "no commits"], ["root()", "the virtual root commit"],
   ["visible_heads()", "all visible heads"], ["working_copies()", "working copies in all workspaces"],

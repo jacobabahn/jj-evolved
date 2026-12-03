@@ -35,7 +35,7 @@ The app refreshes automatically as you work in other terminals. You can hide the
 
 ## Try it
 
-Run from source with **Bun 1.3+** and **`jj` on your PATH**. The verified toolchain is Bun 1.4.2 and jj 0.45.1; compatibility with other JJ versions is not yet guaranteed.
+Run from source with **Bun 1.3+** and **`jj` 0.47 or later on your PATH**. An older `jj` stops at startup with the version it needs: jj 0.46 and 0.47 changed how `jj split` asks for descriptions and how bookmark targets are listed. The verified toolchain is Bun 1.4.2 and jj 0.47.1; later JJ versions are not yet guaranteed.
 
 ```bash
 git clone https://github.com/jacobabahn/jj-evolved.git
@@ -123,7 +123,7 @@ bun run check:architecture
 bun test
 ```
 
-Tests require `jj` on your PATH and use disposable repositories. They exercise real JJ operations and the OpenTUI renderer, including keyboard workflows and snapshots.
+Tests require `jj` 0.47 or later on your PATH and use disposable repositories. They exercise real JJ operations and the OpenTUI renderer, including keyboard workflows and snapshots.
 
 Reads can optionally go through a small Rust helper, which avoids spawning `jj` for each one on large repositories. Build it with `cargo build --release --manifest-path native/Cargo.toml`; it needs to match your `jj` version, and the app uses `jj` directly when it doesn't, or when the helper is absent. Set `JJ_EVOLVED_HELPER` to another path, or to `off`. See [the implementation notes](docs/implementation.md#read-helper).
 

@@ -11,7 +11,7 @@ runs:
       run: |
         # SHA-256 of jj-v<version>-x86_64-unknown-linux-musl.tar.gz, as listed in the GitHub release's asset digest.
         declare -A sha256=(
-          [0.45.1]=f35438350b5d61963aac5dd74ede510b31d6b9690769d1a6268cf058cc825f72
+          [0.47.1]=d4b657f622ee50929c8916466dfa3d6a6c17a0a32b50e7b2c793707ec9ebcad7
         )
         version=$(sed -nE '/^jj-cli = /{s/.*version = "=([0-9.]+)".*/\1/p;q}' native/Cargo.toml)
         if [ -z "$version" ]; then echo "::error::No exact jj-cli pin in native/Cargo.toml"; exit 1; fi
