@@ -5,9 +5,18 @@ import { terminalText } from "../terminal-text";
 
 // Each block becomes one child renderable while it is near the viewport; update returns false when the existing child cannot
 // show the block. shape is what decides the block's height at a given width, and estimate guesses that height before the
-// block has been laid out.
-type Block = { id: string; shape: string; estimate: (width: number) => number; create: () => Renderable; update: (existing: Renderable) => boolean };
-type Height = { width: number; value: number; measured: boolean };
+// block has been laid out. A hunk's height also depends on its gutter's digits, which its file's gutter decides.
+type Block = {
+  id: string; shape: string; gutter?: Gutter;
+  estimate: (width: number, digits: number) => number;
+  create: (digits: number) => Renderable;
+  update: (existing: Renderable, digits: number) => boolean;
+};
+// The hunks of a file share one gutter, so their code starts in the same column. opentui sizes a gutter's digits to the
+// larger of its largest line number and its count of rows, wrapped rows included, so the digits a file needs depend on the
+// width: digits is the count at width, and only grows while the width stays the same. shape is the file's text.
+type Gutter = { shape: string; lines: number; hunks: Block[]; width: number; digits: number };
+type Height = { width: number; digits: number; value: number; measured: boolean };
 const signatures = new WeakMap<Renderable, string>();
 // Applying tree-sitter highlights stalls the main thread for about 1.65 ms per KB of highlighted text, plus a few ms per hunk,
 // however the text is split into hunks: a 12 MB diff across 400 files froze the app for about 19 seconds. The budget caps that
@@ -19,26 +28,18 @@ export const highlightLimits = { totalChars: 128_000 };
 export const parserFiletypes: ReadonlySet<string> = new Set(["javascript", "javascriptreact", "typescript", "typescriptreact", "markdown", "markdown_inline", "zig"]);
 const styledSignature = (text: StyledText) => JSON.stringify(text.chunks.map(chunk => [chunk.text, chunk.fg?.toInts(), chunk.bg?.toInts(), chunk.attributes]));
 
-// A line of text takes this many rows at a given width, if it wraps at characters; word wrapping can take a few more.
-const rows = (text: string, width: number) => {
-  let total = 0;
-  for (let start = 0; start <= text.length;) {
-    const end = text.indexOf("\n", start);
-    const length = (end < 0 ? text.length : end) - start;
-    total += Math.max(1, Math.ceil(length / Math.max(1, width)));
-    if (end < 0) break;
-    start = end + 1;
-  }
-  return total;
-};
+// Lines of these lengths take this many rows at a given width, if they wrap at characters; word wrapping can take a few more.
+const wrapped = (lengths: readonly number[], width: number) => lengths.reduce((total, length) => total + Math.max(1, Math.ceil(length / Math.max(1, width))), 0);
+const rows = (text: string, width: number) => wrapped(text.split("\n").map(line => line.length), width);
 // Blocks at most this many terminal heights above and below the viewport have renderables. Scrolling a page in either
 // direction then shows blocks that already exist, and a diff of any length keeps a few screens of renderables alive.
 const margin = 1;
 // Columns a unified diff's gutter spends besides its digits: a column of padding on each side and the sign column, which
 // minDigits always reserves, even for a hunk of context lines.
 const GUTTER = 4;
-// opentui sizes a gutter's digits to the larger of its largest line number and its count of rows, wrapped rows included.
 const digits = (value: number) => String(Math.max(1, value)).length;
+// The digits a child's gutter was given; other blocks have none.
+const drawnDigits = (child: Renderable) => child instanceof DiffRenderable ? child.gutter.minDigits ?? 0 : 0;
 const RANGE = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))?/;
 
 export class ChangePreview extends BoxRenderable {
@@ -99,6 +100,8 @@ export class ChangePreview extends BoxRenderable {
       const old = previous.get(block.id);
       const height = old && this.heights.get(old);
       if (old && height?.measured && old.shape === block.shape) this.heights.set(block, height);
+      // A file whose text is unchanged keeps the digits its gutter grew to, so a reload draws it as before.
+      if (block.gutter && old?.gutter?.shape === block.gutter.shape) Object.assign(block.gutter, { width: old.gutter.width, digits: old.gutter.digits });
     }
     this.layoutWindow();
   }
@@ -111,13 +114,33 @@ export class ChangePreview extends BoxRenderable {
       const block = this.shown.get(child);
       const value = child.getLayout().height;
       if (!block || !(laidOut > 0) || !Number.isFinite(value)) continue;
+      const drawn = drawnDigits(child);
       const height = this.heights.get(block);
-      if (height?.width !== width || height.value !== value || !height.measured) changed = true;
-      this.heights.set(block, { width, value, measured: true });
+      if (height?.width !== width || height.digits !== drawn || height.value !== value || !height.measured) changed = true;
+      this.heights.set(block, { width, digits: drawn, value, measured: true });
     }
+    // A hunk's rows with a gutter of these digits: as measured if it was laid out so, otherwise estimated.
+    const rowsAt = (block: Block, count: number) => {
+      const known = this.heights.get(block);
+      return known?.width === width && known.digits === count ? known.value : block.estimate(width, count);
+    };
+    const settled = new Set<Gutter>();
+    const digitsOf = (block: Block) => {
+      const gutter = block.gutter;
+      if (!gutter || settled.has(gutter)) return gutter?.digits ?? 0;
+      settled.add(gutter);
+      if (gutter.width !== width) Object.assign(gutter, { width, digits: gutter.lines });
+      // More digits leave the code narrower, and wrapping it can take more rows and so more digits. The count only grows
+      // and the rows are finite, so this ends.
+      for (let need = gutter.digits; ; gutter.digits = need) {
+        for (const hunk of gutter.hunks) need = Math.max(need, digits(rowsAt(hunk, gutter.digits)));
+        if (need === gutter.digits) return need;
+      }
+    };
     const height = (block: Block) => {
+      const count = digitsOf(block);
       let known = this.heights.get(block);
-      if (known?.width !== width) this.heights.set(block, known = { width, value: block.estimate(width), measured: false });
+      if (known?.width !== width || known.digits !== count) this.heights.set(block, known = { width, digits: count, value: block.estimate(width, count), measured: false });
       return known.value;
     };
     const scroll = this.scrollBox();
@@ -142,15 +165,16 @@ export class ChangePreview extends BoxRenderable {
     for (let index = start; index < end; index++) {
       const block = this.items[index]!;
       const assumed = height(block);
+      const count = digitsOf(block);
       let existing = this.getRenderable(block.id);
-      if (existing && this.shown.get(existing) !== block) {
-        if (block.update(existing)) this.shown.set(existing, block);
+      if (existing && (this.shown.get(existing) !== block || drawnDigits(existing) !== count)) {
+        if (block.update(existing, count)) this.shown.set(existing, block);
         else { existing.destroyRecursively(); existing = undefined; }
       }
       if (!existing) {
-        const created = block.create();
+        const created = block.create(count);
         this.shown.set(created, block);
-        if (laidOut > 0) this.measure(created, block, width, assumed, scroll);
+        if (laidOut > 0) this.measure(created, block, width, count, assumed, scroll);
         else changed = true;
         this.add(created, index - start + 1);
       }
@@ -175,12 +199,12 @@ export class ChangePreview extends BoxRenderable {
   // records after any scrollTo of the caller's. By the time this runs, the layout may already have clamped the scroll to
   // shrunken content, and moving from there would take the same shrink off twice. Any other move since then, such as a
   // drag selection's auto-scroll step, is kept: whatever the clamp alone does not explain moves the position too.
-  private measure(created: Renderable, block: Block, width: number, assumed: number, scroll: ScrollBoxRenderable | undefined) {
+  private measure(created: Renderable, block: Block, width: number, count: number, assumed: number, scroll: ScrollBoxRenderable | undefined) {
     created.onSizeChange = () => {
       created.onSizeChange = undefined;
       const value = created.getLayout().height;
       if (this.shown.get(created) !== block || !Number.isFinite(value)) return;
-      this.heights.set(block, { width, value, measured: true });
+      this.heights.set(block, { width, digits: count, value, measured: true });
       if (scroll) {
         const kept = this.anchor.top + this.anchor.shift;
         const limit = Math.max(0, scroll.scrollHeight - scroll.viewport.height);
@@ -232,18 +256,16 @@ export class ChangePreview extends BoxRenderable {
         const lines = hunk.split("\n");
         const end = lines.findIndex((line, index) => index > 0 && !/^(?:[ +\-]|\\ No newline at end of file)/.test(line));
         const patch = end < 0 ? hunk : lines.slice(0, end).join("\n") + "\n";
-        // The diff shows the patch's lines after its @@ line, without "\\ No newline" markers; the patch ends in a newline.
-        const body = patch.slice(patch.indexOf("\n") + 1, -1);
-        const markers = patch.match(/^\\/gm)?.length ?? 0;
+        // The diff shows the patch's lines after its @@ line without their first column, which holds the sign, and without
+        // "\\ No newline" markers; the patch ends in a newline.
+        const code = patch.slice(patch.indexOf("\n") + 1, -1).split("\n").filter(line => !line.startsWith("\\")).map(line => Math.max(0, line.length - 1));
         const range = RANGE.exec(lines[0] ?? "");
         const last = (start?: string, count = "1") => Number(start ?? 0) + Number(count) - 1;
-        // opentui counts a hunk's rows as line numbers too, so a short hunk near the top of a file can need more digits.
-        const widest = Math.max(range ? Math.max(last(range[1], range[2]), last(range[3], range[4])) : 0, body.split("\n").length - markers);
-        return { lines, patch, body, markers, widest, trailing: end < 0 ? "" : lines.slice(end).join("\n").trim() };
+        const widest = range ? Math.max(last(range[1], range[2]), last(range[3], range[4])) : 0;
+        return { lines, patch, code, widest, trailing: end < 0 ? "" : lines.slice(end).join("\n").trim() };
       });
-      // Every hunk of a file reserves room for its widest line number, so their code starts in the same column.
-      const minDigits = digits(Math.max(...hunks.map(hunk => hunk.widest)));
-      for (const [hunkIndex, { lines, patch, body, markers, trailing }] of hunks.entries()) {
+      const gutter: Gutter = { shape: section, lines: digits(Math.max(...hunks.map(hunk => hunk.widest))), hunks: [], width: -1, digits: 0 };
+      for (const [hunkIndex, { lines, patch, code, trailing }] of hunks.entries()) {
         // Hunks are budgeted in document order, so what the user reads first keeps its colours. A hunk that does not fit what is
         // left is skipped, and smaller hunks after it can still be highlighted.
         const detected = pathToFiletype(path ?? "");
@@ -254,16 +276,10 @@ export class ChangePreview extends BoxRenderable {
         text(`${id}-hunk-${hunkIndex}`, skipped ? `${lines[0] ?? ""}  (diff too large to highlight)` : lines[0] ?? "", theme.hunk);
         const diffId = `${id}-diff-${hunkIndex}`;
         const diff = header + patch;
-        blocks.push({
-          // The gutter's width decides how the code wraps, so a new line number elsewhere in the file changes the shape.
-          id: diffId, shape: `${minDigits}\n${diff}`,
-          estimate: width => {
-            // A hunk whose wrapped rows outnumber the file's line numbers widens its own gutter.
-            let gutter = minDigits, height = rows(body, width - gutter - GUTTER) - markers;
-            while (digits(height) > gutter) height = rows(body, width - (gutter = digits(height)) - GUTTER) - markers;
-            return height;
-          },
-          create: () => {
+        const block: Block = {
+          id: diffId, shape: diff, gutter,
+          estimate: (width, count) => wrapped(code, width - count - GUTTER),
+          create: minDigits => {
             const renderable = new DiffRenderable(this.ctx, {
               id: diffId, width: "100%", diff, filetype, syntaxStyle: this.syntax, gutter: { minDigits },
               lineNumberFg: theme.muted, lineNumberBg: theme.bg,
@@ -278,7 +294,7 @@ export class ChangePreview extends BoxRenderable {
             if (code instanceof CodeRenderable) code.streaming = true;
             return renderable;
           },
-          update: existing => {
+          update: (existing, minDigits) => {
             if (!(existing instanceof DiffRenderable) || existing.filetype !== filetype) return false;
             existing.gutter = { minDigits };
             if (existing.diff === diff) return true;
@@ -288,7 +304,9 @@ export class ChangePreview extends BoxRenderable {
             existing.diff = diff;
             return true;
           },
-        });
+        };
+        gutter.hunks.push(block);
+        blocks.push(block);
         if (patch.includes("\\ No newline at end of file")) text(`${id}-newline-${hunkIndex}`, "\\ No newline at end of file", theme.muted, {});
         if (trailing) text(`${id}-after-${hunkIndex}`, highlightJjText(trailing, this.prefixes, theme), theme.text);
       }
