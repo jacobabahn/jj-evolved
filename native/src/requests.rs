@@ -18,7 +18,6 @@ use futures::StreamExt as _;
 use futures::TryStreamExt as _;
 use futures::future::try_join_all;
 use futures::stream::LocalBoxStream;
-use indexmap::IndexSet;
 use itertools::Itertools as _;
 use jj_cli::cli_util::LogContentFormat;
 use jj_cli::cli_util::RevisionArg;
@@ -104,7 +103,7 @@ pub async fn log(
     if graphical {
         let mut raw_output = formatter.raw()?;
         let mut graph = get_graphlog(graph_style, raw_output.as_mut());
-        let mut stream: LocalBoxStream<_> = {
+        let stream: LocalBoxStream<_> = {
             let mut topo_order = TopoGroupedGraph::new(revset.stream_graph(), |id| id);
 
             let mut prio_stream = prio_revset.evaluate_to_commit_ids()?;
@@ -117,7 +116,14 @@ pub async fn log(
             // commit must exist in the input set.
             forward_stream.take(limit.unwrap_or(usize::MAX)).boxed_local()
         };
-        while let Some((commit_id, edges)) = stream.try_next().await? {
+        let mut stream = stream
+            .map(async |result| {
+                let (commit_id, edges) = result?;
+                let commit = store.get_commit_async(&commit_id).await?;
+                Ok::<_, CommandError>((commit, edges))
+            })
+            .buffered(store.concurrency());
+        while let Some((commit, edges)) = stream.try_next().await? {
             // The graph is keyed by (CommitId, is_synthetic)
             let mut graphlog_edges = vec![];
             let mut missing_edge_id = None;
@@ -144,8 +150,7 @@ pub async fn log(
                 graphlog_edges.push(GraphEdge::missing((missing_edge_id, false)));
             }
             let mut buffer = vec![];
-            let key = (commit_id, false);
-            let commit = store.get_commit_async(&key.0).await?;
+            let key = (commit.id().clone(), false);
             let within_graph = with_content_format.sub_width(graph.width(&key, &graphlog_edges));
             within_graph
                 .write(ui.new_formatter(&mut buffer).as_mut(), async |formatter| template.format(&commit, formatter))
@@ -212,8 +217,7 @@ async fn revision_diff(
         .await?;
 
     // Collect parents outside of revset to preserve parent order
-    let parents: IndexSet<_> = try_join_all(roots.iter().map(|c| c.parents())).await?.into_iter().flatten().collect();
-    let parents = parents.into_iter().collect_vec();
+    let parents = try_join_all(roots.iter().map(|c| c.parents())).await?.into_iter().flatten().unique().collect_vec();
     let from_tree = merge_commit_trees(repo.as_ref(), &parents).await?;
     let to_tree = merge_commit_trees(repo.as_ref(), &heads).await?;
 
@@ -272,7 +276,7 @@ pub async fn files(
     let language = workspace_command.commit_template_language();
     let template: TemplateRenderer<TreeDiffEntry> =
         workspace_command.parse_template(ui, &language, template_text)?.labeled(["diff"]);
-    let tree_diff = from_tree.diff_stream_with_copies(&to_tree, matcher.as_ref(), &copy_records);
+    let tree_diff = from_tree.diff_with_copies(&to_tree, matcher.as_ref(), &copy_records);
     show_templated(ui.new_formatter(output).as_mut(), tree_diff, &template).await?;
     Ok(())
 }
