@@ -79,7 +79,7 @@ Commands run through the installed `jj` executable with argument arrays, paging 
 
 Run type checking and automated tests against disposable repositories. Verify real `jj` output for revision discovery, diffs, revsets, descriptions, and new changes. For rebase, squash, split, edit, and abandon, assert the resulting parent relationships, working-copy target, descriptions, and file contents. Verify bookmark targets and operation-history effects directly in the repository. Drive the actual OpenTUI renderer with keyboard events to check navigation, prompts, cancellation, help, and refresh. Include branching and merge histories, immutable targets, conflicts, cancellation, stale previews, and external operations between preview and confirmation. Verify undo and restore using known repository states. The tests must never initialize or mutate the source checkout as a jj workspace.
 
-The first verified environment is macOS with Bun and jj 0.45.1. Compatibility with older jj releases and other platforms needs a separate test matrix.
+Verified with Bun and jj 0.47.1, on Linux, in CI and locally; earlier releases were verified on macOS. jj 0.47.0 is the oldest release the app accepts. Compatibility with later jj releases and other platforms needs a separate test matrix.
 
 ## MVP delivery sequence
 
