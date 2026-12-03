@@ -434,6 +434,7 @@ test("a failed remote deletion reports that the local bookmark is gone and how t
   } finally { await f.cleanup(); }
 });
 
+// Two repositories, a fetch, a push and about 25 jj commands: about 1s alone, but past 5s on a busy machine.
 test("syncing with trunk rebases the whole stack after a fetch and explains when there is nothing to rebase", async () => {
   const f = await remoteFixture();
   const publisher = await fixture();
@@ -470,7 +471,7 @@ test("syncing with trunk rebases the whole stack after a fetch and explains when
     await f.jj("new", "@", "stack", "-m", "Merge of two stacks");
     expect(await f.repo.trunkRebase(await top())).toMatchObject({ kind: "blocked", reason: expect.stringContaining("2 roots") });
   } finally { await f.cleanup(); await publisher.cleanup(); }
-});
+}, 15_000);
 
 test("the default push remote follows git.push, then origin, then a lone remote", async () => {
   const f = await remoteFixture();
@@ -526,6 +527,7 @@ test("a non-ASCII bookmark, which jj quotes in push output, still stops for revi
   } finally { await f.cleanup(); }
 });
 
+// About 20 jj commands and several pushes to a real remote: about 2s alone, but past 5s on a busy machine.
 test("bookmark names with revset operators act on exactly the named bookmark", async () => {
   const f = await remoteFixture();
   try {
@@ -555,7 +557,7 @@ test("bookmark names with revset operators act on exactly the named bookmark", a
     expect(await local()).toEqual(["a", "a&b", "a@b", "b", "c,d", "feature"].sort());
     expect((await refs(f.remote)).split("\n").filter(Boolean).map(line => line.split(" ")[0]).sort()).toEqual(["refs/heads/a&b", "refs/heads/a@b"]);
   } finally { await f.cleanup(); }
-});
+}, 15_000);
 
 test("a new bookmark name is refused when Git could not store it", () => {
   for (const name of ["a|b", "a&b", "a@b", "p(q)", "o'k", "c,d", "é", "team/feature"]) expect(newBookmarkName(name)).toBe(JSON.stringify(name));
@@ -653,6 +655,7 @@ async function quotedRemoteFixture() {
   return { ...f, names, paths, cleanup: async () => { await f.cleanup(); await Promise.all(paths.map(path => rm(path, { recursive: true, force: true }))); } };
 }
 
+// Pushes, tracking and a fetch across four real remotes: about 2s alone, but past 5s on a busy machine.
 test("remotes that jj quotes have one unquoted name for push, fetch, track, untrack and deletion", async () => {
   const f = await quotedRemoteFixture();
   try {
@@ -693,7 +696,7 @@ test("remotes that jj quotes have one unquoted name for push, fetch, track, untr
     expect(await f.repo.apply(deletion)).toStartWith("Deleted to-0 here and on é");
     expect(await refs(f.paths[0]!)).toBe("");
   } finally { await f.cleanup(); }
-});
+}, 15_000);
 
 test("fetch and push report when there was nothing to do", async () => {
   const f = await remoteFixture();
