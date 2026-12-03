@@ -6,7 +6,7 @@ const FULL = `'{' ++ '"commitId":' ++ json(commit_id) ++ ',"changeId":' ++ json(
 const NOPREFIX = FULL.replace(`json(change_id.shortest().prefix())`, `json(change_id)`);
 const LOG = FULL + ` ++ '::jj-evolved-description::\n'`;
 const RO = ["--ignore-working-copy", "--at-op=@"];
-const BM = `'[' ++ json(name) ++ ',' ++ json(if(remote, stringify(remote), "")) ++ ',' ++ json(added_targets.map(|c| c.commit_id())) ++ ',' ++ json(conflict) ++ ',' ++ json(tracked) ++ ']\n'`;
+const BM = `'[' ++ json(name) ++ ',' ++ json(if(remote, stringify(remote), "")) ++ ',' ++ json(added_targets.filter(|c| c).map(|c| c.commit_id())) ++ ',' ++ json(conflict) ++ ',' ++ json(tracked) ++ ']\n'`;
 const commands: [string, string[]][] = [
   ["version", ["--version"]],
   ["root", ["root"]],

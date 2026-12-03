@@ -15,15 +15,15 @@ pub struct HelperTemplates;
 impl CommitTemplateLanguageExtension for HelperTemplates {
     fn build_fn_table<'repo>(&self) -> CommitTemplateBuildFnTable<'repo> {
         let mut table = CommitTemplateBuildFnTable::empty();
-        // `added_targets.map(|c| c.commit_id())` loads every target commit just to print its ID, about 5.6 µs each:
-        // 280 ms for 50,000 remote bookmarks. The IDs are already in the view. `json()` prints both as the same array
-        // of full hex IDs, in the same order.
+        // `added_targets.filter(|c| c).map(|c| c.commit_id())` loads every target commit just to print its ID, about
+        // 5.6 µs each: 280 ms for 50,000 remote bookmarks. The IDs are already in the view. `json()` prints both as the
+        // same array of full hex IDs, in the same order, leaving out the absent side of a conflict.
         table.commit_ref_methods.insert(
             "jj_evolved_added_target_ids",
             |_language, _diagnostics, _build_context, self_property, function| {
                 function.expect_no_arguments()?;
                 let out_property = self_property
-                    .map(|commit_ref| commit_ref.target().added_ids().map(|id| id.hex()).collect::<Vec<String>>());
+                    .map(|commit_ref| commit_ref.target().present_adds().map(|id| id.hex()).collect::<Vec<String>>());
                 Ok(out_property.into_dyn_wrapped())
             },
         );

@@ -32,7 +32,7 @@ use crate::config_watch::ConfigWatch;
 
 const PROTOCOL_VERSION: u32 = 1;
 /// Must follow the `jj-cli` pin in `Cargo.toml`. jj-cli doesn't export the version it was built as.
-const JJ_VERSION: &str = "0.45.1";
+const JJ_VERSION: &str = "0.47.1";
 /// `EX_TEMPFAIL`: the client should respawn the helper and retry.
 const EXIT_CONFIG_CHANGED: i32 = 75;
 

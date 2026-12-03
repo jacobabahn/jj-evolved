@@ -25,7 +25,7 @@ than one process. Stderr is not part of the protocol.
 
 The first output is an unsolicited header, with no payload:
 
-    {"ready":true,"jjVersion":"0.45.1","protocol":1,"len":0}
+    {"ready":true,"jjVersion":"0.47.1","protocol":1,"len":0}
 
 Failure to start: `{"ready":false,"error":"...","len":0}`, then exit.
 
@@ -54,7 +54,7 @@ the one place a request's text differs from the CLI command it mirrors; the payl
 
 | Method | Same output as | Why |
 |---|---|---|
-| `CommitRef.jj_evolved_added_target_ids` | `added_targets.map(\|c\| c.commit_id())` | Reads IDs from the view instead of loading each commit: 285 ms to 37 ms for 50,000 bookmarks |
+| `CommitRef.jj_evolved_added_target_ids` | `added_targets.filter(\|c\| c).map(\|c\| c.commit_id())` | Reads IDs from the view instead of loading each commit: 285 ms to 37 ms for 50,000 bookmarks |
 
 ## Freshness
 

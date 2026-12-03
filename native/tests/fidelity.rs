@@ -37,11 +37,11 @@ const REVISION_TEMPLATE: &str = r#"'{'
   ++ '}
 '"#;
 /// `bookmarks()` in `src/repository/repository.ts`.
-const BOOKMARK_TEMPLATE: &str = r#"'[' ++ json(name) ++ ',' ++ json(if(remote, stringify(remote), "")) ++ ',' ++ json(added_targets.map(|c| c.commit_id())) ++ ',' ++ json(conflict) ++ ',' ++ json(tracked) ++ if(remote && tracked, ',' ++ json(tracking_behind_count.lower()) ++ ',' ++ json(tracking_ahead_count.lower())) ++ ']
+const BOOKMARK_TEMPLATE: &str = r#"'[' ++ json(name) ++ ',' ++ json(if(remote, stringify(remote), "")) ++ ',' ++ json(added_targets.filter(|c| c).map(|c| c.commit_id())) ++ ',' ++ json(conflict) ++ ',' ++ json(tracked) ++ if(remote && tracked, ',' ++ json(tracking_behind_count.lower()) ++ ',' ++ json(tracking_ahead_count.lower())) ++ ']
 '"#;
 /// What `bookmarks()` sends the helper: [`BOOKMARK_TEMPLATE`] with the helper-only spelling of the targets.
 fn helper_bookmark_template() -> String {
-    BOOKMARK_TEMPLATE.replace("added_targets.map(|c| c.commit_id())", "jj_evolved_added_target_ids")
+    BOOKMARK_TEMPLATE.replace("added_targets.filter(|c| c).map(|c| c.commit_id())", "jj_evolved_added_target_ids")
 }
 /// `files()` in `src/repository/repository.ts`.
 const FILES_TEMPLATE: &str = r#"'[' ++ json(path) ++ ',' ++ json(status) ++ ']
@@ -130,7 +130,7 @@ impl Helper {
         let mut helper = Self { child, stdin, stdout, next_id: 0 };
         let ready = helper.read_header().expect("no ready header");
         assert_eq!(ready["ready"], true, "{ready}");
-        assert_eq!(ready["jjVersion"], "0.45.1");
+        assert_eq!(ready["jjVersion"], "0.47.1");
         assert_eq!(ready["protocol"], 1);
         assert_eq!(ready["len"], 0);
         helper
@@ -405,6 +405,22 @@ auto-track-bookmarks = "*"
         ]);
         f.env.jj(&["log", "-r", "root()"]);
 
+        // Deleted on one side and moved on the other, so one of its added targets is absent.
+        f.env.jj(&["bookmark", "create", "half-deleted", "-r", &side]);
+        let before = f.op_id();
+        f.env.jj(&["bookmark", "delete", "half-deleted"]);
+        f.env.jj(&[
+            "--ignore-working-copy",
+            &format!("--at-op={before}"),
+            "bookmark",
+            "set",
+            "half-deleted",
+            "-r",
+            &clean,
+            "--allow-backwards",
+        ]);
+        f.env.jj(&["log", "-r", "root()"]);
+
         // On the remote but never tracked here.
         git(&["--git-dir", remote.to_str().unwrap(), "branch", "untracked", "main"]);
         f.env.jj(&["--config", r#"remotes.origin.auto-track-bookmarks="~*""#, "git", "fetch"]);
@@ -656,8 +672,8 @@ fn bookmarks_cover_every_state() {
     assert!(listed.contains(r#"["untracked","origin",["#) && listed.contains(",false,false]\n"), "{listed}");
 }
 
-/// Every bookmark state from `Fixture::rich`: local, deleted with a remote, tracked ahead, untracked, Git-tracking, and
-/// conflicted, whose added targets are more than one.
+/// Every bookmark state from `Fixture::rich`: local, deleted with a remote, tracked ahead, untracked, Git-tracking,
+/// conflicted, whose added targets are more than one, and conflicted with an absent side, which neither spelling lists.
 #[test]
 fn helper_target_ids_print_what_added_targets_prints() {
     let (f, _) = Fixture::rich();
@@ -666,11 +682,11 @@ fn helper_target_ids_print_what_added_targets_prints() {
         (helper_bookmark_template(), BOOKMARK_TEMPLATE.to_owned()),
         (
             "name ++ '@' ++ remote ++ ' ' ++ json(jj_evolved_added_target_ids) ++ \"\\n\"".to_owned(),
-            "name ++ '@' ++ remote ++ ' ' ++ json(added_targets.map(|c| c.commit_id())) ++ \"\\n\"".to_owned(),
+            "name ++ '@' ++ remote ++ ' ' ++ json(added_targets.filter(|c| c).map(|c| c.commit_id())) ++ \"\\n\"".to_owned(),
         ),
         (
             "jj_evolved_added_target_ids.join(',') ++ ' ' ++ jj_evolved_added_target_ids.len() ++ \"\\n\"".to_owned(),
-            "added_targets.map(|c| c.commit_id()).join(',') ++ ' ' ++ added_targets.len() ++ \"\\n\"".to_owned(),
+            "added_targets.filter(|c| c).map(|c| c.commit_id()).join(',') ++ ' ' ++ added_targets.filter(|c| c).len() ++ \"\\n\"".to_owned(),
         ),
     ] {
         assert_pair_matches_cli(
@@ -691,6 +707,14 @@ fn helper_target_ids_print_what_added_targets_prints() {
         "no conflicted bookmark with two targets: {listed}"
     );
     assert!(listed.lines().any(|line| line == "[]"), "no bookmark without targets: {listed}");
+    let half_deleted = String::from_utf8(
+        helper
+            .request(json!({"kind": "bookmarks", "template": "if(name == 'half-deleted', conflict ++ ' ' ++ added_targets.len() ++ ' ' ++ json(jj_evolved_added_target_ids) ++ \"\\n\")"}))
+            .payload,
+    )
+    .unwrap();
+    let clean = f.env.jj_text(&["log", "--no-graph", "-r", "bookmarks(exact:'half-deleted')", "-T", "commit_id"]);
+    assert_eq!(half_deleted, format!("true 2 [\"{clean}\"]\n"));
 
     // Plain jj doesn't have it, so the client must never send it to the CLI.
     let output = f
