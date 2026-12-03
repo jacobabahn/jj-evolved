@@ -358,21 +358,19 @@ test("a reload keeps the scroll position and updates a hunk in view in place", a
     const diff = preview.getRenderable("window-100-diff-0");
     expect(diff).toBeInstanceOf(DiffRenderable);
 
-    // What followPreview does: set the text, wait a frame, then restore the old position.
+    // What a refresh does: set the new text and leave the scroll alone. The first frame already shows it in place.
     const top = box.scrollTop;
     preview.content = files.join("");
     await screen.renderOnce();
-    box.scrollTo(top);
-    await screen.renderOnce();
+    expect(box.scrollTop).toBe(top);
     expect(screen.captureCharFrame()).toBe(frame);
     expect(preview.getRenderable("window-100-diff-0")).toBe(diff);
 
     preview.content = files.join("").replace("+file 100 line 2\n", "+file 100 line two\n");
     expect(preview.getRenderable("window-100-diff-0")).toBe(diff);
     await screen.renderOnce();
-    box.scrollTo(top);
-    await screen.renderOnce();
-    expect(screen.captureCharFrame()).toContain("+ file 100 line two");
+    expect(box.scrollTop).toBe(top);
+    expect(screen.captureCharFrame()).toBe(frame.replace("+ file 100 line 2  ", "+ file 100 line two"));
     expect(box.scrollHeight).toBe(200 * 14);
   } finally { close(); }
 }, 20_000);

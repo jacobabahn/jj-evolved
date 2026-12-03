@@ -378,9 +378,7 @@ export function createApp(renderer: CliRenderer, repository: Repository, theme: 
   let refreshError = "";
   let replacing = false;
   let focusRefreshPending = false;
-  let previewNavigation = 0;
   let lastSelection = -Infinity;
-  let restorePreviewScroll: (() => void) | undefined;
   let previewTitle = "Change preview";
   let lastError = "";
   overlay.onError = text => { lastError = text; };
@@ -592,13 +590,9 @@ export function createApp(renderer: CliRenderer, repository: Repository, theme: 
     preview.blur();
   }
   function show(text: string, title: string) {
-    ++previewNavigation;
     previews.show({ target: "main", text, title });
   }
   async function loadPreview(debounce?: number) {
-    ++previewNavigation;
-    if (restorePreviewScroll) renderer.off("frame", restorePreviewScroll);
-    restorePreviewScroll = undefined;
     const revision = selected();
     if (!revision) { show(`No revisions match this revset. Press ${actionKeys("filter")} to change it.`, "No revisions"); return; }
     const metadata = terminalText(`${revision.description.trimEnd() || "(no description)"}\n\nChange    ${revision.changeId}\nCommit    ${revision.commitId.slice(0, 12)}\nAuthor    ${revision.author}\nBookmarks ${revision.bookmarks || "none"}\nParents   ${revision.parents.map(id => id.slice(0, 12)).join(", ") || "none"}\n${revision.workingCopy ? "Working copy  " : ""}${revision.conflict ? `! conflict\n${actionKeys("actions")} → Resolve conflicts opens your configured merge tool.` : ""}`.trimEnd() + "\n\n");
@@ -736,25 +730,15 @@ export function createApp(renderer: CliRenderer, repository: Repository, theme: 
     returnPoint = loaded.returnPoint;
     displayView(loaded.view, keepScroll);
   }
-  // After a reload, brings the preview up to date. keepPane keeps a status or error pane and the scroll position.
+  // After a reload, brings the preview up to date. keepPane keeps a status or error pane. Reloading what the preview
+  // already shows keeps its scroll position (see PreviewSession), so the new text is painted where the old text was.
   async function followPreview(previous: Revision | undefined, { keepPane, force, status }: { keepPane: boolean; force: boolean; status?: string }) {
-    const previewTop = preview.scrollTop;
-    let read: Promise<void> | undefined;
     if (keepPane && statusShown()) {
-      if (status === undefined) read = previews.load({ target: "main", title: "Working-copy status", loading: "Loading status…", read: () => repository.status(), errorTitle: "Status error", key: "status" });
-      else { ++previewNavigation; previews.show({ target: "main", text: status, title: "Working-copy status", keepScroll: true }, "status"); }
-    } else if (prompt.kind === "files") read = followFiles();
+      if (status === undefined) await previews.load({ target: "main", title: "Working-copy status", loading: "Loading status…", read: () => repository.status(), errorTitle: "Status error", key: "status" });
+      else previews.show({ target: "main", text: status, title: "Working-copy status", keepScroll: true }, "status");
+    } else if (prompt.kind === "files") await followFiles();
     else if (keepPane && previewTitle === "Last error") return;
-    else if (force || JSON.stringify(previous) !== JSON.stringify(selected())) read = loadPreview();
-    const navigation = previewNavigation;
-    await read;
-    if (!keepPane || stopped || navigation !== previewNavigation) return;
-    // New diff content gets its scroll extent during layout, after this read completes.
-    restorePreviewScroll = () => {
-      restorePreviewScroll = undefined;
-      if (!stopped && navigation === previewNavigation) preview.scrollTo(previewTop);
-    };
-    renderer.once("frame", restorePreviewScroll);
+    else if (force || JSON.stringify(previous) !== JSON.stringify(selected())) await loadPreview();
   }
   function captureView(): NavigationView {
     return { snapshot: currentSnapshot, bookmarks: currentBookmarks, index: list.getSelectedIndex(), top: list.scrollTop, outside: outsideFilter };
@@ -1608,7 +1592,6 @@ export function createApp(renderer: CliRenderer, repository: Repository, theme: 
       if (files.length) show(`No changed files match ${JSON.stringify(fileList.filter)}.`, "Changed files");
       return;
     }
-    ++previewNavigation;
     await previews.load({ target: "main", title: fileTitle(file.path), loading: "Loading diff…", read: signal => repository.diff(revision, [file.path], { signal }), empty: `No differences in ${file.path}.`, key: `file ${revision.changeId} ${file.path}` });
   }
   // The files filter's place in the status row: its field while typed, then "/text  3 of 10 files" while it applies.
@@ -2069,7 +2052,6 @@ export function createApp(renderer: CliRenderer, repository: Repository, theme: 
   }
   function showStatus() {
     setPreviewVisible(true);
-    ++previewNavigation;
     void previews.load({ target: "main", title: "Working-copy status", loading: "Loading status…",
       read: () => repository.status(), errorTitle: "Status error", key: "status" });
   }
@@ -2194,8 +2176,8 @@ export function createApp(renderer: CliRenderer, repository: Repository, theme: 
     fitChoices();
     updateFilesTitle(width);
     paintPanes();
-    // The graph's new height is known once layout runs, so the cap follows on the next frame.
-    if (prompt.kind === "files") renderer.once("frame", () => { if (prompt.kind === "files") fileList.setMaxRows(maxFileRows()); });
+    // The graph's new height is known once layout runs; the cap follows then, before the frame paints.
+    if (prompt.kind === "files") list.afterLayout(() => { if (prompt.kind === "files") fileList.setMaxRows(maxFileRows()); });
   }
   // Arrow keys always move; the bound up/down keys move too.
   function moveKey(key: KeyEvent): -1 | 0 | 1 {
@@ -2315,14 +2297,13 @@ export function createApp(renderer: CliRenderer, repository: Repository, theme: 
     if (action === "down" || action === "up") {
       key.preventDefault();
       const direction = action === "up" ? -1 : 1;
-      if (focus === "preview") { ++previewNavigation; preview.scrollBy(direction); }
+      if (focus === "preview") preview.scrollBy(direction);
       else if (direction < 0) fileList.moveUp(); else fileList.moveDown();
       return;
     }
     if (action === "pageUp" || action === "pageDown" || action === "previewHalfUp" || action === "previewHalfDown" || action === "previewUp" || action === "previewDown") {
       key.preventDefault();
       const direction = action === "pageUp" || action === "previewHalfUp" || action === "previewUp" ? -1 : 1;
-      ++previewNavigation;
       preview.scrollBy(direction * (action === "previewUp" || action === "previewDown" ? 1 : action === "pageUp" || action === "pageDown" ? Math.max(1, preview.height - 3) : Math.max(1, Math.floor((preview.height - 2) / 2))));
     }
   }
@@ -2441,15 +2422,14 @@ export function createApp(renderer: CliRenderer, repository: Repository, theme: 
     if (["down", "up", "pageUp", "pageDown"].includes(action)) {
       key.preventDefault();
       const direction = action === "up" || action === "pageUp" ? -1 : 1;
-      if (action === "pageUp" || action === "pageDown") { ++previewNavigation; preview.scrollBy(direction * Math.max(1, preview.height - 3)); }
-      else if (focus === "preview") { ++previewNavigation; preview.scrollBy(direction); }
+      if (action === "pageUp" || action === "pageDown") preview.scrollBy(direction * Math.max(1, preview.height - 3));
+      else if (focus === "preview") preview.scrollBy(direction);
       else if (direction < 0) list.moveUp(); else list.moveDown();
       return;
     }
     if (["previewUp", "previewDown", "previewHalfUp", "previewHalfDown"].includes(action)) {
       key.preventDefault();
       const direction = action === "previewUp" || action === "previewHalfUp" ? -1 : 1;
-      ++previewNavigation;
       preview.scrollBy(direction * (action === "previewUp" || action === "previewDown" ? 1 : Math.max(1, Math.floor((preview.height - 2) / 2))));
       return;
     }
@@ -2530,7 +2510,6 @@ export function createApp(renderer: CliRenderer, repository: Repository, theme: 
     review.dispose();
     renderer.off("focus", onTerminalFocus);
     renderer.off("resize", onResize);
-    if (restorePreviewScroll) renderer.off("frame", restorePreviewScroll);
     renderer.keyInput.off("keypress", onKey);
     list.off("selectionChanged", onSelection);
     fileList.off("selectionChanged", onFileSelection);

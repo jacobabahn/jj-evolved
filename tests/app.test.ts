@@ -1751,6 +1751,57 @@ test("focus refresh preserves accepted search and preview scroll", async () => {
   } finally { gate.resolve(); await t.cleanup(); }
 }, 15_000);
 
+test("a refresh that rewrites the shown diff paints it at the preview's scroll position from its first frame", async () => {
+  const t = await setup();
+  const started = Promise.withResolvers<void>();
+  const gate = Promise.withResolvers<void>();
+  const long = (suffix: string) => Array.from({ length: 100 }, (_, i) => `line ${i}${suffix}`).join("\n");
+  // The numbers of the file's lines in the preview, top to bottom.
+  const shown = (frame: string) => [...frame.matchAll(/\+ line (\d+)/g)].map(match => match[1]);
+  try {
+    await Bun.write(`${t.f.path}/long.txt`, long(""));
+    t.screen.mockInput.pressKey("r", { ctrl: true });
+    await t.until("+ line 0");
+    await t.settled();
+    t.screen.mockInput.pressKey("\x1b[6~");
+    t.screen.mockInput.pressKey("\x1b[6~");
+    await t.screen.waitForVisualIdle();
+    const preview = t.screen.renderer.root.findDescendantById("preview") as import("@opentui/core").ScrollBoxRenderable;
+    const original = t.repo.diff.bind(t.repo);
+    t.repo.diff = async (...args) => {
+      started.resolve();
+      await gate.promise;
+      return original(...args);
+    };
+    await Bun.write(`${t.f.path}/long.txt`, long(" edited"));
+    t.screen.renderer.emit("focus");
+    await started.promise;
+    // A scroll while the new diff is read moves where it is shown.
+    t.screen.mockInput.pressKey("n", { ctrl: true });
+    await t.screen.renderOnce();
+    const top = preview.scrollTop;
+    const lines = shown(t.screen.captureCharFrame());
+    expect(top).toBeGreaterThan(0);
+    expect(lines.length).toBeGreaterThan(5);
+    expect(lines[0]).not.toBe("0");
+    gate.resolve();
+    let frame = t.screen.captureCharFrame();
+    for (let attempt = 0; attempt < 150 && !frame.includes(" edited"); attempt++) {
+      await Bun.sleep(10);
+      await t.screen.renderOnce();
+      frame = t.screen.captureCharFrame();
+    }
+    // The first frame with the new text has it where the old text was, with no frame elsewhere before or after.
+    expect(frame).toContain(`+ line ${lines[0]} edited`);
+    expect(preview.scrollTop).toBe(top);
+    expect(shown(frame)).toEqual(lines);
+    await t.until("Ready.");
+    await t.screen.waitForVisualIdle();
+    expect(preview.scrollTop).toBe(top);
+    expect(shown(t.screen.captureCharFrame())).toEqual(lines);
+  } finally { gate.resolve(); await t.cleanup(); }
+}, 15_000);
+
 test("focus refresh does not restore scroll over help opened during a pending diff", async () => {
   const t = await setup();
   const started = Promise.withResolvers<void>();
@@ -1875,10 +1926,11 @@ test("a large change scrolls within a height cap that follows resizes, and reope
     expect(t.screen.captureCharFrame()).toContain("Initial feature");
     const tall = files.height;
     t.screen.resize(100, 20);
-    await t.screen.renderOnce();
+    // The cap follows the graph's new height before the first frame at the new size paints.
     await t.screen.renderOnce();
     expect(files.height).toBe(Math.max(3, Math.floor(graph.viewport.height / 3)));
     expect(files.height).toBeLessThan(tall);
+    expect(t.screen.captureCharFrame().match(/ A f\d\d\.txt/g)).toHaveLength(files.height);
     t.screen.resize(100, 30);
     await t.screen.renderOnce();
     await t.screen.renderOnce();
