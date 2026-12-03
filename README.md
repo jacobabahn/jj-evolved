@@ -35,7 +35,7 @@ The app refreshes automatically as you work in other terminals. You can hide the
 
 ## Try it
 
-Run from source with **Bun 1.3+** and **`jj` 0.47 or later on your PATH**. An older `jj` stops at startup with the version it needs: jj 0.46 and 0.47 changed how `jj split` asks for descriptions and how bookmark targets are listed. The verified toolchain is Bun 1.4.2 and jj 0.47.1; later JJ versions are not yet guaranteed.
+Run from source with **Bun 1.3.14+** and **`jj` 0.47 or later on your PATH**. An older `jj` stops at startup with the version it needs: jj 0.46 and 0.47 changed how `jj split` asks for descriptions and how bookmark targets are listed. The verified toolchain is Bun 1.4.2 and jj 0.47.1; later JJ versions are not yet guaranteed.
 
 ```bash
 git clone https://github.com/jacobabahn/jj-evolved.git

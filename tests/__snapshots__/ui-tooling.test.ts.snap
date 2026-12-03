@@ -192,10 +192,10 @@ exports[`styled selection and help layout at 80 columns: footer styles 80 1`] = 
 
 exports[`styled selection and help layout at 80 columns: help layout 80 1`] = `
 "┌─ Help · jjui keys ───────────────────────────────────────────────────────────┐
-│Navigate                                                                     ▀│
-│j/k, down/up     Move through revisions                                       │
-│Tab              Switch focus between the revisions and the preview           │
-│@ [ ]            Jump to the working copy / parent / child; choose when       │
+│Navigate                                                                     █│
+│j/k, down/up     Move through revisions                                      █│
+│Tab              Switch focus between the revisions and the preview          █│
+│@ [ ]            Jump to the working copy / parent / child; choose when      ▀│
 │                 there are several                                            │
 │^O               Return from a temporary reveal, or from a file's history to  │
 │                 its revset and files, to the previous view                   │
@@ -434,10 +434,10 @@ exports[`styled selection and help layout at 120 columns: footer styles 120 1`] 
 
 exports[`styled selection and help layout at 120 columns: help layout 120 1`] = `
 "┌─ Help · jjui keys ───────────────────────────────────────────────────────────────────────────────┐
-│Navigate                                                                                         ▀│
-│j/k, down/up     Move through revisions                                                           │
-│Tab              Switch focus between the revisions and the preview                               │
-│@ [ ]            Jump to the working copy / parent / child; choose when there are several         │
+│Navigate                                                                                         █│
+│j/k, down/up     Move through revisions                                                          █│
+│Tab              Switch focus between the revisions and the preview                              █│
+│@ [ ]            Jump to the working copy / parent / child; choose when there are several        █│
 │^O               Return from a temporary reveal, or from a file's history to its revset and       │
 │                 files, to the previous view                                                      │
 │^L               Load 200 more revisions, keeping the selection                                   │
