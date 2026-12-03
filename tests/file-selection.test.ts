@@ -46,6 +46,7 @@ const tricky = {
 test("marks survive filtering by literal text, and leaving clears the filter before collapsing", () => withUiFixture("file-marks-filter", async ui => {
   await ui.until("Ready.");
   ui.key("l");
+  await ui.until("files of");
   await ui.until("star*.txt");
   const all = ["[x].txt", "a b.txt", "gone.txt", "moved [v1].txt", "q?.txt", "star*.txt"];
   expect(visibleRows(ui).map(row => row.trim().replace(/^.*?[ADMR] /, ""))).toEqual(all);
@@ -130,6 +131,7 @@ test("marks survive filtering by literal text, and leaving clears the filter bef
   expect(ui.screen.renderer.root.findDescendantById("changed-files")).toBeUndefined();
   // Opening the browser again starts with no marks and no filter.
   ui.key("l");
+  await ui.until("files of");
   await ui.until("star*.txt");
   expect(files(ui).markedPaths).toEqual([]);
   expect(files(ui).filter).toBe("");
@@ -138,6 +140,7 @@ test("marks survive filtering by literal text, and leaving clears the filter bef
 test("clearing marks, and a refresh keeps marks on files still in the change and reports the dropped ones", () => withUiFixture("file-marks-refresh", async ui => {
   await ui.until("Ready.");
   ui.key("l");
+  await ui.until("files of");
   await ui.until("star*.txt");
   for (const path of ["a b.txt", "q?.txt", "star*.txt", "[x].txt"]) { await highlight(ui, path); ui.key(" "); await ui.settled(); }
   ui.key("c");

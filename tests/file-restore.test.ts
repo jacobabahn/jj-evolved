@@ -127,6 +127,8 @@ async function openEdits(ui: Ui) {
   await ui.until("Edits");
   await ui.settled();
   ui.key("l");
+  // The diff preview names the same files; the title appears with the file list.
+  await ui.until("files of");
   await ui.until("moved [v1].txt");
 }
 
