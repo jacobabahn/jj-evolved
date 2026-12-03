@@ -434,7 +434,7 @@ test("a failed remote deletion reports that the local bookmark is gone and how t
   } finally { await f.cleanup(); }
 });
 
-// Two repositories, a fetch, a push and about 25 jj commands: about 1s alone, but past 5s on a busy machine.
+// Two repositories, a push, a fetch and a rebase, each running many jj commands: about 1s alone, but past 5s on a busy machine.
 test("syncing with trunk rebases the whole stack after a fetch and explains when there is nothing to rebase", async () => {
   const f = await remoteFixture();
   const publisher = await fixture();
@@ -527,7 +527,7 @@ test("a non-ASCII bookmark, which jj quotes in push output, still stops for revi
   } finally { await f.cleanup(); }
 });
 
-// About 20 jj commands and several pushes to a real remote: about 2s alone, but past 5s on a busy machine.
+// About 16 reviewed operations, pushes to a real remote among them, each running many jj commands: about 2s alone, but past 5s on a busy machine.
 test("bookmark names with revset operators act on exactly the named bookmark", async () => {
   const f = await remoteFixture();
   try {
