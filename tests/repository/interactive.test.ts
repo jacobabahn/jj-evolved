@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { SelectRenderable } from "@opentui/core";
 import { createTestRenderer } from "@opentui/core/testing";
 import { createApp } from "../../src/app";
+import { withoutTerminalHandover } from "../../tooling/ui";
 import { Repository } from "../../src/repository/repository";
 import { fixture } from "../fixture";
 
@@ -52,7 +53,7 @@ for (const kind of ["squash", "split"] satisfies ("squash" | "split")[]) {
   test(`interactive ${kind} opens the configured editor, moves only selected hunks and returns to the app`, async () => {
     const f = await setup();
     const screen = await createTestRenderer({ width: 110, height: 32 });
-    const app = createApp(screen.renderer, f.repo);
+    const app = createApp(withoutTerminalHandover(screen.renderer), f.repo);
     async function until(predicate: () => boolean | Promise<boolean>) {
       for (let attempt = 0; attempt < 400; attempt++) {
         await screen.renderOnce();
@@ -105,7 +106,7 @@ for (const mode of ["none", "fail"]) {
   test(`returning from a ${mode === "none" ? "no-selection" : "failed"} editor preserves file contents and restores keyboard input`, async () => {
     const f = await setup();
     const screen = await createTestRenderer({ width: 110, height: 32 });
-    const app = createApp(screen.renderer, f.repo);
+    const app = createApp(withoutTerminalHandover(screen.renderer), f.repo);
     try {
       await Bun.write(f.mode, mode);
       await app.start();
