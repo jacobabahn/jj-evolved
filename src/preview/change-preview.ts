@@ -51,7 +51,8 @@ export class ChangePreview extends BoxRenderable {
   private above: BoxRenderable;
   private below: BoxRenderable;
   private spaced = [0, 0];
-  // The scroll position before this frame's layout, and how far blocks above it measured this frame have moved it.
+  // The scroll position before this frame's layout, with other moves made during the frame, and how far blocks above it
+  // measured this frame have moved it.
   private anchor = { top: 0, shift: 0 };
 
   private createSyntax() { return SyntaxStyle.fromStyles({
@@ -168,15 +169,21 @@ export class ChangePreview extends BoxRenderable {
   // the old text's scroll position, and a caller that then shows it from the top has nothing above to keep in place.
   // Both the check and the move start from the scroll position before this frame's layout, which the lifecycle pass
   // records after any scrollTo of the caller's. By the time this runs, the layout may already have clamped the scroll to
-  // shrunken content, and moving from there would take the same shrink off twice.
+  // shrunken content, and moving from there would take the same shrink off twice. Any other move since then, such as a
+  // drag selection's auto-scroll step, is kept: whatever the clamp alone does not explain moves the position too.
   private measure(created: Renderable, block: Block, width: number, assumed: number, scroll: ScrollBoxRenderable | undefined) {
     created.onSizeChange = () => {
       created.onSizeChange = undefined;
       const value = created.getLayout().height;
       if (this.shown.get(created) !== block || !Number.isFinite(value)) return;
       this.heights.set(block, { width, value, measured: true });
-      const above = !!scroll && created.y - scroll.content.y < this.anchor.top;
-      if (scroll && above && value !== assumed) scroll.scrollTop = this.anchor.top + (this.anchor.shift += value - assumed);
+      if (scroll) {
+        const kept = this.anchor.top + this.anchor.shift;
+        const limit = Math.max(0, scroll.scrollHeight - scroll.viewport.height);
+        this.anchor.top += scroll.scrollTop - Math.max(0, Math.min(kept, limit));
+        const above = created.y - scroll.content.y < this.anchor.top + this.anchor.shift;
+        if (above && value !== assumed) scroll.scrollTop = this.anchor.top + (this.anchor.shift += value - assumed);
+      }
       // The block's real height can move the window, so the next frame works it out again.
       this.requestRender();
     };
