@@ -612,7 +612,8 @@ export const scenarios: Scenario[] = [
       for (let tick = 0; tick < 30 && !ui.screen.captureCharFrame().includes("line 109"); tick++) await ui.scroll("preview", "down");
       await ui.until("line 109");
       const rows = ui.screen.captureCharFrame().split("\n");
-      const column = (text: string) => rows.find(row => row.includes(text))?.indexOf(text);
+      // jj repeats a hunk's first line after its @@ range, so the code row is the last one with the text.
+      const column = (text: string) => rows.findLast(row => row.includes(text))?.lastIndexOf(text);
       assert.notEqual(column("line 99"), undefined);
       assert.equal(column("line 99"), column("line 103"));
       assert.equal(column("line 106 edited"), column("line 103"));
