@@ -14,7 +14,8 @@ type Split = Extract<Mutation, { kind: "split" }>;
 export function splitRefusal(action: Split): string {
   if (action.secondDescription === action.revision.description) return "";
   const comment = [action.description, action.secondDescription].some(text => /^JJ:/m.test(text));
-  return comment ? "jj removes description lines that start with \"JJ:\" when it reads them from its editor, so it can't replace the second description in this split. Keep the original second description, or reword the line." : "";
+  // Two lines of the review's message at 80 columns.
+  return comment ? "jj drops lines that start with \"JJ:\" from split descriptions it reads from its editor. Reword the line, or keep the original second description." : "";
 }
 
 // jj opens one editor session for both descriptions of a split:

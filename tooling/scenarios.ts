@@ -525,6 +525,35 @@ export const scenarios: Scenario[] = [
     },
   },
   {
+    name: "split-refusal", title: "A replaced split description with a line starting JJ: is refused at review, at 80x24",
+    async run(ui) {
+      await ui.f.jj("describe", "-m", "Tidy docs and scripts");
+      for (const name of ["docs/guide.md", "scripts/build.sh"]) await Bun.write(`${ui.f.path}/${name}`, `${name}\n`);
+      await ui.resize(80, 24);
+      ui.key("r", { ctrl: true });
+      await ui.until("Tidy docs and scripts");
+      await ui.settled();
+      ui.key("l");
+      await ui.until("A scripts/build.sh");
+      ui.key(" ");
+      ui.key("s");
+      await ui.until("Split files · 1 selected");
+      ui.key("c");
+      await ui.until("First change description");
+      await ui.type("Write the guide");
+      ui.key("RETURN");
+      await ui.until("Edit second description");
+      ui.choose("Edit second description");
+      await ui.until("Second change description");
+      ui.key("a", { ctrl: true }); ui.key("k", { ctrl: true });
+      await ui.type("JJ: describe 0123456789ab -------");
+      ui.key("RETURN");
+      await ui.until("keep the original second description.");
+      assert(!ui.screen.captureCharFrame().includes("Review before applying"));
+      await ui.capture("jj would drop the JJ: line from its editor, so the split stops at review");
+    },
+  },
+  {
     name: "file-absorb", title: "Absorb only the selected files from the changed-files browser, at 80x24",
     async run(ui) {
       const names = ["docs/guide.md", "docs/release notes.md", "scripts/build*.sh"];
