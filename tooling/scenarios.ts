@@ -1,5 +1,5 @@
 import { loadKeybindings, parseKeybindings, type Keybindings, type Keymap } from "../src/ui/keybindings";
-import { SelectRenderable, type TextareaRenderable } from "@opentui/core";
+import { ScrollBoxRenderable, SelectRenderable, type TextareaRenderable } from "@opentui/core";
 import { strict as assert } from "node:assert";
 import { TextRenderable } from "@opentui/core";
 import { descriptionEditor } from "../tests/description-editor";
@@ -131,6 +131,40 @@ export const scenarios: Scenario[] = [
       ui.key("ESCAPE");
       await ui.until("external-review");
       await ui.settled();
+    },
+  },
+  {
+    name: "refresh-other-change", title: "A focus refresh that moves to another change shows its diff from the top, at 80x24",
+    async run(ui) {
+      const long = (name: string) => Array.from({ length: 60 }, (_, i) => `${name} ${i}`).join("\n");
+      await Bun.write(`${ui.f.path}/mid.txt`, long("mid"));
+      await ui.f.jj("new", "-m", "Doomed change");
+      await Bun.write(`${ui.f.path}/long.txt`, long("line"));
+      await ui.f.jj("new", "-m", "Third change");
+      await Bun.write(`${ui.f.path}/other.txt`, long("other"));
+      await ui.resize(80, 24);
+      ui.key("r", { ctrl: true });
+      await ui.until("Third change");
+      await ui.settled();
+      ui.key("j");
+      await ui.until("+ line 0");
+      await ui.settled();
+      ui.key("\x1b[6~"); ui.key("\x1b[6~");
+      await ui.screen.waitForVisualIdle();
+      await ui.capture("The preview scrolled into Doomed change's diff");
+      await ui.f.jj("abandon", "@-");
+      ui.screen.renderer.emit("focus");
+      // The focus refresh selects Third change; an automatic refresh that gets there first keeps the place, on Next change.
+      for (let attempt = 0; attempt < 300 && !/\+ (other|mid) /.test(ui.screen.captureCharFrame()); attempt++) {
+        await Bun.sleep(10);
+        await ui.screen.renderOnce();
+      }
+      await ui.settled();
+      const preview = ui.screen.renderer.root.findDescendantById("preview");
+      assert(preview instanceof ScrollBoxRenderable);
+      assert.equal(preview.scrollTop, 0);
+      assert.match(ui.screen.captureCharFrame(), /\+ (other|mid) 0\b/);
+      await ui.capture("Doomed change was abandoned elsewhere: the newly selected change's diff shows from the top");
     },
   },
   {
