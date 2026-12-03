@@ -458,19 +458,61 @@ test("a new hunk further down a file widens the gutters of the hunks already sho
 });
 
 test("hunks across a digit boundary are estimated at the height they wrap to", async () => {
-  // Lines with no spaces wrap at the code column's width, which the gutter's digits decide.
-  const long = (at: number, side: string) => `${side}${at}`.padEnd(87, "x");
-  const text = Array.from({ length: 60 }, (_, index) => boundaryFile(`f${index}.txt`, 95, 105, long)).join("");
-  const { screen, box, close } = await scrolled(text, { width: 50, height: 20 });
+  // Lines with no spaces wrap at the code column's width, which the gutter's digits decide. The scroll bar takes a column,
+  // so the code is 42 columns wide, and lines that fill one or two rows exactly must not be counted a row taller for the sign
+  // before them.
+  for (const length of [42, 84, 85]) {
+    const long = (at: number, side: string) => `${side}${at}`.padEnd(length, "x");
+    const text = Array.from({ length: 60 }, (_, index) => boundaryFile(`f${index}.txt`, 95, 105, long)).join("");
+    const { screen, box, close } = await scrolled(text, { width: 50, height: 20 });
+    try {
+      // Each file: 3 header rows, and per hunk a header row and 4 lines.
+      const height = 60 * (3 + 2 * (1 + 4 * Math.ceil(length / 42)));
+      expect([length, box.scrollHeight]).toEqual([length, height]);
+      for (let step = 0; step < 20; step++) {
+        box.scrollBy(150);
+        await screen.renderOnce();
+      }
+      expect([length, box.scrollHeight]).toEqual([length, height]);
+      expect(box.scrollTop).toBe(height - 20);
+    } finally { close(); }
+  }
+}, 30_000);
+
+test("a hunk whose wrapped rows need another digit widens every gutter of its file, and a resize narrows them again", async () => {
+  // Lines 1-3, whose changed lines wrap into 5 rows each in 45 columns: 12 rows, which opentui numbers with 2 digits.
+  const long = (side: string) => `${side}2`.padEnd(200, "x");
+  const text = `diff --git a/short.md b/short.md\n--- a/short.md\n+++ b/short.md\n@@ -1,3 +1,3 @@\n context1\n-${long("old")}\n+${long("new")}\n context3\n`
+    + "@@ -8,1 +8,1 @@\n-old8\n+new8\n";
+  const { screen, box, close } = await scrolled(text, { width: 50, height: 30 });
+  const column = (text: string) => {
+    const row = visible(screen).find(line => line.includes(text));
+    if (row === undefined) throw new Error(`${text} is not on screen\n${screen.captureCharFrame()}`);
+    return row.indexOf(text);
+  };
   try {
-    // Each file: 3 header rows, and per hunk a header row and 4 lines of 87 columns in 43 columns of code, 3 rows each.
-    const height = 60 * (3 + 2 * (1 + 4 * 3));
-    expect(box.scrollHeight).toBe(height);
-    for (let step = 0; step < 20; step++) {
-      box.scrollBy(150);
-      await screen.renderOnce();
-    }
-    expect(box.scrollHeight).toBe(height);
-    expect(box.scrollTop).toBe(height - 20);
+    await screen.renderOnce();
+    expect([column("context1"), column("old2"), column("old8"), column("new8")]).toEqual([6, 6, 6, 6]);
+    expect(box.scrollHeight).toBe(3 + 1 + 12 + 1 + 2);
+    // At 300 columns nothing wraps, and one digit is enough again.
+    screen.resize(300, 30);
+    await screen.renderOnce();
+    await screen.renderOnce();
+    expect([column("context1"), column("old2"), column("old8"), column("new8")]).toEqual([5, 5, 5, 5]);
+    expect(box.scrollHeight).toBe(3 + 1 + 4 + 1 + 2);
+  } finally { close(); }
+}, 20_000);
+
+test("a hunk that word wrapping makes taller than estimated widens its file's gutters once it is measured", async () => {
+  // 87 columns that fit 2 rows of 44 by characters but break into 3 at their spaces: the hunk's 9 estimated rows are 12.
+  const words = `${"x".repeat(40)} ${"y".repeat(40)} zzzzz`;
+  const text = `diff --git a/words.md b/words.md\n--- a/words.md\n+++ b/words.md\n@@ -1,5 +1,3 @@\n context1\n-${words}\n-${words}\n-${words}\n+short\n context5\n`
+    + "@@ -9,1 +7,1 @@\n-old9\n+new9\n";
+  const { screen, box, close } = await scrolled(text, { width: 50, height: 30 });
+  const column = (text: string) => visible(screen).find(line => line.includes(text))?.indexOf(text);
+  try {
+    await screen.waitForVisualIdle();
+    expect([column("context1"), column("short"), column("old9"), column("new9")]).toEqual([6, 6, 6, 6]);
+    expect(box.scrollHeight).toBe(3 + 1 + 12 + 1 + 2);
   } finally { close(); }
 }, 20_000);
