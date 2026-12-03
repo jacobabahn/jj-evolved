@@ -25,10 +25,45 @@ export async function remoteList(root: string): Promise<Remote[]> {
   });
 }
 
-// The remote `jj git push` uses without --remote: the git.push setting, else origin; a lone remote is unambiguous.
+/**
+ * The remote `jj git push` uses without --remote, when that is exactly one remote. Unset, git.push means the only
+ * remote, else origin. Set, it is a name pattern or a list of them (since jj 0.46), and pushes to every remote it
+ * matches; the one it matches is the default, and when it matches several, none, or is written in a form
+ * {@link namePatternMatcher} doesn't read, there is no default and the app asks.
+ */
 export async function defaultPushRemote(root: string, remotes: Remote[]): Promise<Remote | undefined> {
-  const configured = (await run(root, ["--ignore-working-copy", "config", "get", "git.push"]).catch(() => "")).trim();
-  return remotes.find(item => item.name === configured) ?? remotes.find(item => item.name === "origin") ?? (remotes.length === 1 ? remotes[0] : undefined);
+  const listed = await run(root, ["--ignore-working-copy", "config", "list", "git.push", "-T", 'json(value) ++ "\\n"']).catch(() => "");
+  const line = listed.trim().split("\n").at(-1);
+  if (!line) return remotes.length === 1 ? remotes[0] : remotes.find(item => item.name === "origin");
+  let value: unknown;
+  try { value = JSON.parse(line); } catch { return undefined; }
+  const patterns = typeof value === "string" ? [value] : Array.isArray(value) && value.every(item => typeof item === "string") ? value as string[] : [];
+  const matchers = patterns.map(namePatternMatcher);
+  if (!matchers.length || matchers.some(matcher => !matcher)) return undefined;
+  const matched = remotes.filter(remote => matchers.some(matcher => matcher!(remote.name)));
+  return matched.length === 1 ? matched[0] : undefined;
+}
+
+/**
+ * Reads one jj name pattern: `exact:`, `glob:` or `substring:` (each with an `-i` form that ignores case) followed by
+ * a name, quoted or bare, or a name alone, which jj treats as a glob. Anything else, such as `regex:`, `|`, `~`,
+ * parentheses or a glob character class, gives undefined rather than a guess.
+ */
+export function namePatternMatcher(text: string): ((name: string) => boolean) | undefined {
+  const parsed = /^\s*(?:(exact|glob|substring)(-i)?:)?("(?:[^"\\]|\\.)*"|'[^']*'|[^\s"'|&~(),:@]+)\s*$/.exec(text);
+  if (!parsed) return undefined;
+  const [, kind = "glob", insensitive, raw = ""] = parsed;
+  let value: string;
+  try { value = raw.startsWith('"') ? JSON.parse(raw) as string : raw.startsWith("'") ? raw.slice(1, -1) : raw; } catch { return undefined; }
+  const fold = (name: string) => insensitive ? name.toLowerCase() : name;
+  const wanted = fold(value);
+  if (kind === "exact") return name => fold(name) === wanted;
+  if (kind === "substring") return name => fold(name).includes(wanted);
+  // Only * and ? are read in a glob; character classes, braces and escapes are left to jj.
+  if (/[[\]{}\\]/.test(value)) return undefined;
+  const source = value.replace(/[.+^${}()|[\]\\/]/g, "\\$&").replaceAll("*", ".*").replaceAll("?", ".");
+  const glob = new RegExp(`^${source}$`, insensitive ? "i" : "");
+  return name => glob.test(name);
 }
 
 // Immutable ancestors are left out, so a change stacked on main is never offered "advance main and push". Conflicted

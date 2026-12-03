@@ -3,7 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Repository } from "../../src/repository/repository";
-import { fetchAllReport, fetchReport, newConflicts, pushCaution, pushChanges, remoteFailureHint, withConflicts } from "../../src/repository/remotes";
+import { fetchAllReport, fetchReport, namePatternMatcher, newConflicts, pushCaution, pushChanges, remoteFailureHint, withConflicts } from "../../src/repository/remotes";
 import { pushRoute } from "../../src/repository/model";
 import { newBookmarkName } from "../../src/repository/mutation";
 import { fixture } from "../fixture";
@@ -661,7 +661,8 @@ test("remotes that jj quotes have one unquoted name for push, fetch, track, untr
   try {
     expect(await f.repo.remotes()).toEqual([{ name: "origin", url: f.remote }, ...f.names.map((name, index) => ({ name, url: f.paths[index]! }))]
       .sort((left, right) => left.name < right.name ? -1 : left.name > right.name ? 1 : 0));
-    await f.jj("config", "set", "--repo", "git.push", JSON.stringify("my|origin"));
+    // git.push is a name pattern, where an unquoted `my|origin` would be the union of `my` and `origin`.
+    await f.jj("config", "set", "--repo", "git.push", JSON.stringify('exact:"my|origin"'));
     expect((await f.repo.defaultPushRemote(await f.repo.remotes()))?.name).toBe("my|origin");
     const target = (await f.repo.bookmarks()).find(item => item.name === "feature")!.targets[0]!;
     // jj refuses to push one new bookmark to a second remote, so each remote gets its own bookmark.
@@ -1002,5 +1003,69 @@ test("push, fetch, untrack and track work without a colocated Git checkout", asy
     expect((await tracking()).find(item => item.remote === "origin")).toMatchObject({ tracked: true, ahead: 0, behind: 0 });
   } finally {
     for (const directory of [path, remote, clone]) await rm(directory, { recursive: true, force: true });
+  }
+});
+
+// Since jj 0.46 git.push is a name pattern or a list of them, and a push goes to every remote they match. The app's
+// default is that remote when there is exactly one; otherwise, or for a form it doesn't read, it asks.
+test("the default push remote is the one remote git.push names, as jj resolves it", async () => {
+  const f = await remoteFixture();
+  const extra = await Promise.all(["upstream", "backup"].map(() => mkdtemp(join(tmpdir(), "jj-remote-test-"))));
+  try {
+    for (const [index, name] of ["upstream", "backup"].entries()) {
+      await Bun.$`git init --quiet --bare ${extra[index]!}`.quiet();
+      await f.jj("git", "remote", "add", name, extra[index]!);
+    }
+    const remotes = await f.repo.remotes();
+    // The remotes `jj git push` would push feature to, from its dry run.
+    const jjTargets = async () => {
+      // jj names the remotes on stderr.
+      const push = await Bun.$`jj --no-pager --color=never git push --dry-run --bookmark exact:feature`.cwd(f.path)
+        .env({ ...process.env, JJ_CONFIG: "" }).nothrow().quiet();
+      const output = push.stderr.toString();
+      return [...output.matchAll(/^Changes to push to (.+):$/gm)].map(match => match[1]);
+    };
+    // Each setting is a TOML value, as `jj config set` takes it.
+    const cases: [setting: string | undefined, app: string | undefined, jj: string[]][] = [
+      [undefined, "origin", ["origin"]],
+      ['"upstream"', "upstream", ["upstream"]],
+      ['"exact:upstream"', "upstream", ["upstream"]],
+      [`'exact:"upstream"'`, "upstream", ["upstream"]],
+      ['["upstream"]', "upstream", ["upstream"]],
+      ['"glob:up*"', "upstream", ["upstream"]],
+      ['"up*"', "upstream", ["upstream"]],
+      ['"exact-i:UPSTREAM"', "upstream", ["upstream"]],
+      ['"substring:ack"', "backup", ["backup"]],
+      // Several remotes, or none: jj pushes to all of them or refuses, so the app asks.
+      ['["origin", "upstream"]', undefined, ["origin", "upstream"]],
+      ['"glob:*"', undefined, ["backup", "origin", "upstream"]],
+      ['"nope"', undefined, []],
+      // Forms the app doesn't read: it asks rather than guess.
+      [`'regex:"^up"'`, undefined, ["upstream"]],
+      ['"upstream | backup"', undefined, ["backup", "upstream"]],
+    ];
+    for (const [setting, app, jj] of cases) {
+      if (setting === undefined) await f.jj("config", "unset", "--repo", "git.push").catch(() => "");
+      else await f.jj("config", "set", "--repo", "git.push", setting);
+      expect({ setting, app: (await f.repo.defaultPushRemote(remotes))?.name, jj: (await jjTargets()).sort() }).toEqual({ setting, app, jj });
+    }
+    // Unset, with one remote that isn't origin, jj pushes there, and so does the app.
+    await f.jj("config", "unset", "--repo", "git.push");
+    expect((await f.repo.defaultPushRemote(remotes.filter(remote => remote.name === "backup")))?.name).toBe("backup");
+  } finally {
+    await f.cleanup();
+    for (const path of extra) await rm(path, { recursive: true, force: true });
+  }
+}, 30_000);
+
+test("name patterns read quoted names whole and give up on forms they don't read", () => {
+  const matches = (pattern: string, name: string) => namePatternMatcher(pattern)?.(name);
+  expect(matches('exact:"x@y"', "x@y")).toBe(true);
+  expect(matches('"my|origin"', "my|origin")).toBe(true);
+  expect(matches("glob:'up*'", "upstream")).toBe(true);
+  expect(matches("glob-i:UP?TREAM", "upstream")).toBe(true);
+  expect(matches("exact:up", "upstream")).toBe(false);
+  for (const pattern of ["x@y", "regex:up", "up | origin", "~origin", "(origin)", "glob:up[st]*", "glob:{up,origin}", "exact:\"\\e\"", ""]) {
+    expect({ pattern, matcher: namePatternMatcher(pattern) }).toEqual({ pattern, matcher: undefined });
   }
 });
