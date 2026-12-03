@@ -1802,6 +1802,47 @@ test("a refresh that rewrites the shown diff paints it at the preview's scroll p
   } finally { gate.resolve(); await t.cleanup(); }
 }, 15_000);
 
+test("a refresh that moves the selection to another change shows its diff from the top from its first frame", async () => {
+  const t = await setup();
+  const long = (name: string) => Array.from({ length: 100 }, (_, i) => `${name} ${i}`).join("\n");
+  try {
+    // Third change, Doomed change and Next change each add a 100-line file.
+    await Bun.write(`${t.f.path}/mid.txt`, long("mid"));
+    await t.f.jj("new", "-m", "Doomed change");
+    await Bun.write(`${t.f.path}/long.txt`, long("line"));
+    await t.f.jj("new", "-m", "Third change");
+    await Bun.write(`${t.f.path}/other.txt`, long("other"));
+    t.screen.mockInput.pressKey("r", { ctrl: true });
+    await t.until("Third change");
+    await t.settled();
+    t.screen.mockInput.pressKey("j");
+    await t.until("+ line 0");
+    await t.settled();
+    t.screen.mockInput.pressKey("\x1b[6~");
+    t.screen.mockInput.pressKey("\x1b[6~");
+    await t.screen.waitForVisualIdle();
+    const preview = t.screen.renderer.root.findDescendantById("preview") as import("@opentui/core").ScrollBoxRenderable;
+    expect(preview.scrollTop).toBeGreaterThan(0);
+    // Doomed change goes away, so the refresh selects another change: the top of the graph (Third change), or Next
+    // change in its place if the automatic refresh gets there first.
+    await t.f.jj("abandon", "@-");
+    t.screen.renderer.emit("focus");
+    const other = /\+ (other|mid) /;
+    let frame = t.screen.captureCharFrame();
+    for (let attempt = 0; attempt < 300 && !other.test(frame); attempt++) {
+      await Bun.sleep(10);
+      await t.screen.renderOnce();
+      frame = t.screen.captureCharFrame();
+    }
+    expect(frame).toMatch(/\+ (other|mid) 0\b/);
+    expect(preview.scrollTop).toBe(0);
+    await t.settled();
+    await t.screen.waitForVisualIdle();
+    expect(preview.scrollTop).toBe(0);
+    expect(t.screen.captureCharFrame()).toMatch(/\+ (other|mid) 0\b/);
+  } finally { await t.cleanup(); }
+}, 15_000);
+
 test("focus refresh does not restore scroll over help opened during a pending diff", async () => {
   const t = await setup();
   const started = Promise.withResolvers<void>();
