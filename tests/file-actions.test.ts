@@ -31,6 +31,8 @@ async function escape(ui: Ui) { ui.key("ESCAPE"); await Bun.sleep(60); await ui.
 async function openFiles(ui: Ui) {
   await ui.until("Ready.");
   ui.key("l");
+  // The diff preview names the same files; the title appears with the file list.
+  await ui.until("files of");
   await ui.until("star*.txt");
 }
 
