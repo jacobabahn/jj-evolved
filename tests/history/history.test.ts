@@ -260,7 +260,7 @@ test("a replaced split description with a line starting JJ: is refused before jj
     const before = await t.repo.operationId();
     for (const [description, secondDescription] of [[separator, "Second"], ["First", `Second\n\n${separator}`], ["First", "JJ: note"]] as const) {
       await expect(t.repo.prepare({ kind: "split", revision, files: ["first.txt"], description, secondDescription }))
-        .rejects.toThrow('jj removes description lines that start with "JJ:"');
+        .rejects.toThrow('jj drops lines that start with "JJ:" from split descriptions');
     }
     expect(await t.repo.operationId()).toBe(before);
   } finally { await t.cleanup(); }
