@@ -1,14 +1,14 @@
 import { label, rebaseScopeSummary, rebaseTargetSummary, type RebaseMutation, isRealRemote, shortChangeId, type TrunkRebase, type Remote, type PublishBookmarks, type EvolutionEntry, type EvolutionPage, type Revision, type Snapshot, type Mutation, type InteractiveAction, type Operation, type Bookmark, type Resolution, type RevsetAlias, type ChangedFile, type PreparedMutation } from "./model";
 import { remoteList, defaultPushRemote, publishBookmarks, generatedBookmarkName, prepareRemote, prepareDeletion, applyRemote, prepareFetchAll, applyFetchAll, newConflicts, withConflicts, type NetworkScope } from "./remotes";
 import { read } from "./jj-helper";
-import { CancelledError, run } from "./jj-process";
+import { CancelledError, requireSupportedJj, run } from "./jj-process";
 import { logSnapshot, logRevisions } from "./log-snapshot";
 import { literalPath, mutationArgs } from "./mutation";
 import { projectedAbsorb } from "./projected-absorb";
 import { projectedRestore } from "./projected-restore";
 import { projectedTree } from "./projected-tree";
 import { runInteractive, openHunk, editDescription } from "./external-tools";
-import { runSplit } from "./split";
+import { runSplit, splitRefusal } from "./split";
 import { terminalText } from "../terminal-text";
 
 function string(value: unknown): string {
@@ -64,6 +64,7 @@ export class Repository {
   private constructor(readonly root: string) {}
 
   static async open(path: string): Promise<Repository> {
+    await requireSupportedJj();
     return new Repository((await run(path, ["root"])).trim());
   }
 
@@ -241,10 +242,11 @@ export class Repository {
   async bookmarks(): Promise<Bookmark[]> {
     // JJ counts from the remote's side, so its "behind" is how far the local bookmark is ahead. Only tracked remotes have counts.
     const template = (targets: string) => `'[' ++ json(name) ++ ',' ++ json(if(remote, stringify(remote), "")) ++ ',' ++ json(${targets}) ++ ',' ++ json(conflict) ++ ',' ++ json(tracked) ++ if(remote && tracked, ',' ++ json(tracking_behind_count.lower()) ++ ',' ++ json(tracking_ahead_count.lower())) ++ ']\n'`;
-    // The helper prints the same target IDs without loading each target commit; see native/PROTOCOL.md.
+    // The targets are the present ones: a conflicted bookmark deleted on one side lists that side as an unset target,
+    // which is left out. The helper prints the same target IDs without loading each target commit; see native/PROTOCOL.md.
     const [output, remotes] = await Promise.all([
       read(this.root, { kind: "bookmarks", template: template("jj_evolved_added_target_ids") },
-        () => run(this.root, ["--ignore-working-copy", "--at-op=@", "bookmark", "list", "--all-remotes", "-T", template("added_targets.map(|c| c.commit_id())")])),
+        () => run(this.root, ["--ignore-working-copy", "--at-op=@", "bookmark", "list", "--all-remotes", "-T", template("added_targets.filter(|c| c).map(|c| c.commit_id())")])),
       this.remotes().catch(() => [])]);
     const bookmarks = tuples(output).map(([name, remote, targets, conflict, tracked, ahead, behind]): Bookmark => ({
       tracked: boolean(tracked), name: string(name), remote: string(remote), targets: array(targets).map(string), conflict: boolean(conflict),
@@ -411,6 +413,8 @@ export class Repository {
       case "split": {
         const files = await this.files(action.revision);
         if (!action.files.length || action.files.length >= files.length || action.files.some(path => !files.some(file => file.path === path))) throw new Error("Select some, but not all, changed files to split.");
+        const refusal = splitRefusal(action);
+        if (refusal) throw new Error(refusal);
         summary = `Split ${label(action.revision)}\n\nFirst change: ${action.description}\n${action.files.join("\n")}\n\nSecond change: ${action.secondDescription}\n${files.filter(file => !action.files.includes(file.path)).map(file => file.path).join("\n")}\n\nThe combined file contents are preserved.`;
         break;
       }

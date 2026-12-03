@@ -30,7 +30,7 @@ function parseRevision(value: unknown): Revision {
     !("parents" in value) || !Array.isArray(value.parents) ||
     !("workingCopy" in value) || typeof value.workingCopy !== "boolean" ||
     !("conflict" in value) || typeof value.conflict !== "boolean"
-  ) throw new Error("Unexpected jj log output. This version was tested with jj 0.45.1.");
+  ) throw new Error("Unexpected jj log output. This version was tested with jj 0.47.1.");
   const parents: string[] = [];
   for (const parent of value.parents) {
     if (typeof parent !== "string" || !/^[0-9a-f]{40,64}$/.test(parent)) {

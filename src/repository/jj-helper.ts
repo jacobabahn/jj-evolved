@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
-import { CancelledError, jjEnv, run, timeoutMessage, type RunOptions } from "./jj-process";
+import { CancelledError, forgetInstalledJj, installedJjRelease, jjEnv, jjRelease, timeoutMessage, type RunOptions } from "./jj-process";
 
 /** The reads the helper can answer; see native/PROTOCOL.md. Revsets, templates and paths are the CLI's text, unchanged. */
 export type HelperRequest =
@@ -82,17 +82,6 @@ function parseHeader(bytes: Uint8Array): Header {
   return value as Header;
 }
 
-/** The release from `jj 0.45.1-<commit>`, or a bare `0.45.1`; the commit is not part of what the gate compares. */
-function release(version: string): string | undefined {
-  return /^(?:jj\s+)?(\d+\.\d+\.\d+)/.exec(version.trim())?.[1];
-}
-
-let installedVersion: Promise<string | undefined> | undefined;
-/** One spawn per process. It runs outside any repository, since it may outlive the root that first asked. */
-function jjVersion(): Promise<string | undefined> {
-  installedVersion ??= run("/", ["--version"]).then(release, () => undefined);
-  return installedVersion;
-}
 
 /** What became of a read: the payload, or undefined when the CLI must run it. Timeouts and cancellation reject. */
 type Pending = {
@@ -200,7 +189,7 @@ class Lane {
     proc.stdin.unref();
     const connection: Connection = { proc, ready: false };
     this.connection = connection;
-    void jjVersion();
+    void installedJjRelease();
     void this.follow(connection);
   }
 
@@ -239,9 +228,9 @@ class Lane {
         this.crashed();
         return;
       }
-      const version = await jjVersion();
+      const version = await installedJjRelease();
       if (connection !== this.connection) return;
-      if (header.protocol !== PROTOCOL || typeof header.jjVersion !== "string" || !version || release(header.jjVersion) !== version) {
+      if (header.protocol !== PROTOCOL || typeof header.jjVersion !== "string" || !version || jjRelease(header.jjVersion) !== version) {
         disableHelpers();
         return;
       }
@@ -347,5 +336,5 @@ export function resetHelpers() {
   for (const helpers of registry.values()) helpers.disable();
   registry.clear();
   sessionDisabled = false;
-  installedVersion = undefined;
+  forgetInstalledJj();
 }

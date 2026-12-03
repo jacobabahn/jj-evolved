@@ -31,6 +31,11 @@ async function history() {
   await writeFile(join(f.path, "hello.txt"), "right\n");
   await f.jj("new", "-m", "Conflicted merge", "description(substring:Left)", "description(substring:Right)");
   await f.jj("new", "-m", "Tip");
+  // Deleted on one side of concurrent operations and moved on the other: jj 0.47 lists the deleted side as absent.
+  await f.jj("bookmark", "create", "half-deleted", "-r", "feature");
+  const split = (await f.jj("op", "log", "--no-graph", "--limit", "1", "-T", "id")).trim();
+  await f.jj("bookmark", "delete", "half-deleted");
+  await f.jj("--ignore-working-copy", "--at-op", split, "bookmark", "set", "half-deleted", "-r", "@-", "--allow-backwards");
   await f.jj("tag", "set", "v1", "-r", "feature");
   await f.jj("tag", "set", "ünï-tag", "-r", "@-");
   await f.jj("git", "remote", "add", "origin", "https://example.com/origin.git");
@@ -96,6 +101,8 @@ test.skipIf(!existsSync(binary))("Repository reads agree with and without the he
       return helper;
     };
     const before = await compare();
+    const merge = (await repo.snapshot("@-")).revisions[0]!.commitId;
+    expect(before.bookmarks.find(bookmark => bookmark.name === "half-deleted")).toMatchObject({ conflict: true, targets: [merge] });
     await f.jj("describe", "-m", "Changed from another process");
     const after = await compare();
     expect(after.operation).not.toBe(before.operation);

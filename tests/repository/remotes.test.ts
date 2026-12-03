@@ -687,7 +687,7 @@ test("remotes that jj quotes have one unquoted name for push, fetch, track, untr
     try {
       await publisher.jj("git", "remote", "add", "my|origin", f.paths[2]!);
       await publisher.jj("bookmark", "create", "-r", "@", "--", "published");
-      await publisher.jj("git", "push", "--remote", "my|origin", "--bookmark", "exact:published");
+      await publisher.jj("git", "push", "--remote", 'exact:"my|origin"', "--bookmark", "exact:published");
     } finally { await publisher.cleanup(); }
     expect(await f.repo.apply(await f.repo.prepare({ kind: "git-fetch", remote: "my|origin" }))).toBe("Fetched my|origin · 1 bookmark changed\npublished new");
     expect((await f.repo.bookmarks()).find(item => item.remote === "my|origin" && item.name === "published")).toBeDefined();
@@ -951,4 +951,56 @@ test("untracking a bookmark deleted locally says it cancels the pending remote d
     await expect(f.repo.prepare({ kind: "git-push", remote: "origin", name: "feature" })).rejects.toThrow("No local or tracked deleted bookmark to push.");
     expect(await refs(f.remote)).toContain("refs/heads/feature");
   } finally { await f.cleanup(); }
+});
+
+// Since jj 0.47, fetch and push in a workspace without a colocated Git checkout leave Git's remote-tracking refs alone.
+// Bookmarks, tracking and the counts all come from jj's own view, so the flows are the same as in a colocated one.
+test("push, fetch, untrack and track work without a colocated Git checkout", async () => {
+  const path = await mkdtemp(join(tmpdir(), "jj-evolved-test-"));
+  const remote = await mkdtemp(join(tmpdir(), "jj-remote-test-"));
+  const clone = join(remote, "..", `${remote.split("/").pop()}-clone`);
+  const env = { ...process.env, JJ_CONFIG: "", JJ_USER: "Test User", JJ_EMAIL: "test@example.com" };
+  const jj = async (...args: string[]) => (await Bun.$`jj --no-pager --color=never ${args}`.cwd(path).env(env).quiet()).text();
+  const git = async (...args: string[]) => (await Bun.$`git ${args}`.quiet()).text();
+  try {
+    await git("init", "--bare", remote);
+    await jj("git", "init", "--no-colocate");
+    await Bun.write(join(path, "hello.txt"), "hello\n");
+    await jj("describe", "-m", "Initial feature");
+    await jj("bookmark", "create", "feature", "-r", "@");
+    await jj("new");
+    await jj("git", "remote", "add", "origin", remote);
+    const store = (await jj("git", "root")).trim();
+    expect(store).toBe(join(path, ".jj", "repo", "store", "git"));
+    const repo = await Repository.open(path);
+    const initial = (await repo.bookmarks()).find(item => item.name === "feature")!.targets[0]!;
+
+    await repo.apply(await repo.prepare({ kind: "git-push", remote: "origin", name: "feature" }));
+    expect(await refs(remote)).toBe(`refs/heads/feature ${initial}\n`);
+    const tracking = () => repo.bookmarks().then(items => items.filter(item => item.name === "feature" && item.remote !== "git"));
+    expect(await tracking()).toEqual([
+      { name: "feature", remote: "", targets: [initial], conflict: false, tracked: false },
+      { name: "feature", remote: "origin", targets: [initial], conflict: false, tracked: true, ahead: 0, behind: 0 },
+    ]);
+
+    // Someone else moves feature forward on the remote.
+    await git("clone", "--quiet", "--branch", "feature", remote, clone);
+    await git("-C", clone, "-c", "user.name=Other", "-c", "user.email=other@example.com", "commit", "--quiet", "--allow-empty", "-m", "Published elsewhere");
+    await git("-C", clone, "push", "--quiet", "origin", "feature");
+    const published = (await git("-C", clone, "rev-parse", "HEAD")).trim();
+    expect(await repo.apply(await repo.prepare({ kind: "git-fetch", remote: "origin" }))).toBe("Fetched origin · 1 bookmark changed\nfeature updated");
+    expect(await tracking()).toEqual([
+      { name: "feature", remote: "", targets: [published], conflict: false, tracked: false },
+      { name: "feature", remote: "origin", targets: [published], conflict: false, tracked: true, ahead: 0, behind: 0 },
+    ]);
+    // Git's own remote-tracking ref never got the fetched commit, so nothing above read it.
+    expect(await git("--git-dir", store, "for-each-ref", "--format=%(objectname)", "refs/remotes/origin/feature")).not.toContain(published);
+
+    await repo.apply(await repo.prepare({ kind: "bookmark-untrack", remote: "origin", name: "feature" }));
+    expect((await tracking()).find(item => item.remote === "origin")).toMatchObject({ tracked: false, targets: [published] });
+    await repo.apply(await repo.prepare({ kind: "bookmark-track", remote: "origin", name: "feature" }));
+    expect((await tracking()).find(item => item.remote === "origin")).toMatchObject({ tracked: true, ahead: 0, behind: 0 });
+  } finally {
+    for (const directory of [path, remote, clone]) await rm(directory, { recursive: true, force: true });
+  }
 });

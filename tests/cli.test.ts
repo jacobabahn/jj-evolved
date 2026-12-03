@@ -72,3 +72,20 @@ test("key presets validate before terminal startup and CLI overrides environment
   expect((await cli(["--keys"], env)).code).toBe(1);
   expect((await cli(["--help"], env)).stdout).toContain("--keys PRESET");
 });
+
+test("an older jj fails with the version it needs before entering the terminal", async () => {
+  const { mkdtemp, writeFile, chmod, rm } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const directory = await mkdtemp(join(tmpdir(), "jj-cli-version-"));
+  try {
+    // Answers every command as jj 0.45.1 would, so only the version can stop the app.
+    await writeFile(join(directory, "jj"), `#!/bin/sh\ncase " $* " in *" --version "*) echo 'jj 0.45.1-7c41cdeb';; *) exec ${JSON.stringify(Bun.which("jj"))} "$@";; esac\n`);
+    await chmod(join(directory, "jj"), 0o755);
+    const result = await cli([], { ...process.env, PATH: `${directory}:${process.env.PATH}` });
+    expect(result.code).toBe(1);
+    expect(result.stderr).toBe("jj-evolved: jj 0.45.1 is too old: jj-evolved needs jj 0.47.0 or later. Upgrade jj, then run jj-evolved again.\n");
+    expect(result.stdout).toBe("");
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});

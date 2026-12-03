@@ -222,7 +222,8 @@ async function network(root: string, args: string[], signal?: AbortSignal): Prom
   try { return await run(root, args, true, {}, { timeoutMs: NETWORK_TIMEOUT_MS, signal }); }
   catch (error) {
     if (error instanceof CancelledError) throw error;
-    const message = error instanceof Error ? error.message : String(error);
+    // jj announces a fetch on stderr before it starts ("Fetching from Git remotes: origin"); a failure is the rest.
+    const message = (error instanceof Error ? error.message : String(error)).replace(/^Fetching from Git remotes: .*\n/m, "");
     const hint = remoteFailureHint(message);
     throw new Error(hint ? `${message}\n${hint}` : message);
   }
