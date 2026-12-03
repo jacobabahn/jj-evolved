@@ -45,25 +45,27 @@ export async function defaultPushRemote(root: string, remotes: Remote[]): Promis
 }
 
 /**
- * Reads one jj name pattern: `exact:`, `glob:` or `substring:` (each with an `-i` form that ignores case) followed by
- * a name, quoted or bare, or a name alone, which jj treats as a glob. Anything else, such as `regex:`, `|`, `~`,
- * parentheses or a glob character class, gives undefined rather than a guess.
+ * Reads one jj name pattern: `exact:`, `glob:` or `substring:` (each with an `-i` form that ignores ASCII case, as jj
+ * does) followed by a name, quoted or bare, or a name alone, which jj treats as a glob. A bare name follows jj's
+ * identifier grammar, so text jj can't parse, such as an unquoted `?`, is not read. Anything else, such as `regex:`,
+ * `|`, `~`, parentheses or a glob character class, gives undefined rather than a guess.
  */
 export function namePatternMatcher(text: string): ((name: string) => boolean) | undefined {
-  const parsed = /^\s*(?:(exact|glob|substring)(-i)?:)?("(?:[^"\\]|\\.)*"|'[^']*'|[^\s"'|&~(),:@]+)\s*$/.exec(text);
+  const parsed = /^\s*(?:(exact|glob|substring)(-i)?:)?("(?:[^"\\]|\\.)*"|'[^']*'|[\p{XID_Continue}_*/]+(?:(?:\.|-+|\+)[\p{XID_Continue}_*/]+)*)\s*$/u.exec(text);
   if (!parsed) return undefined;
   const [, kind = "glob", insensitive, raw = ""] = parsed;
   let value: string;
   try { value = raw.startsWith('"') ? JSON.parse(raw) as string : raw.startsWith("'") ? raw.slice(1, -1) : raw; } catch { return undefined; }
-  const fold = (name: string) => insensitive ? name.toLowerCase() : name;
+  // jj folds ASCII letters only (str_util's eq_ignore_ascii_case), so é and É stay different.
+  const fold = (name: string) => insensitive ? name.replace(/[A-Z]/g, letter => letter.toLowerCase()) : name;
   const wanted = fold(value);
   if (kind === "exact") return name => fold(name) === wanted;
   if (kind === "substring") return name => fold(name).includes(wanted);
   // Only * and ? are read in a glob; character classes, braces and escapes are left to jj.
   if (/[[\]{}\\]/.test(value)) return undefined;
-  const source = value.replace(/[.+^${}()|[\]\\/]/g, "\\$&").replaceAll("*", ".*").replaceAll("?", ".");
-  const glob = new RegExp(`^${source}$`, insensitive ? "i" : "");
-  return name => glob.test(name);
+  const source = wanted.replace(/[.+^${}()|[\]\\/]/g, "\\$&").replaceAll("*", ".*").replaceAll("?", ".");
+  const glob = new RegExp(`^${source}$`, "su");
+  return name => glob.test(fold(name));
 }
 
 // Immutable ancestors are left out, so a change stacked on main is never offered "advance main and push". Conflicted
