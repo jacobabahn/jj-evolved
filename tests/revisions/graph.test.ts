@@ -327,3 +327,31 @@ test("a snapshot shorter than the scroll position is painted in its first frame"
     expect(frame).not.toContain("First");
   } finally { screen.renderer.destroy(); }
 });
+
+test("a theme change keeps the graph's scroll position in its first frame, with an expansion above the view", async () => {
+  // applyTheme rebuilds the rows, and the expansion and inline editor are taken out and put back.
+  const { BoxRenderable, TextRenderable } = await import("@opentui/core");
+  const { setTheme, themes } = await import("../../src/ui/theme");
+  const screen = await createTestRenderer({ width: 60, height: 20 });
+  const log = new RevisionLog(screen.renderer);
+  screen.renderer.root.add(log);
+  try {
+    log.setSnapshot(longSnapshot("Rev", 400), []);
+    log.expand(3, new BoxRenderable(screen.renderer, { id: "expansion", height: 12, flexShrink: 0 }));
+    log.attachInline(4, new TextRenderable(screen.renderer, { id: "inline", content: " editing", flexShrink: 0 }));
+    await screen.renderOnce();
+    // At the end of the graph, the expansion's rows are what keeps the scroll position in range.
+    for (const scroll of [300, 10_000]) {
+      log.scrollTop = scroll;
+      await screen.renderOnce();
+      const top = log.scrollTop;
+      const frame = screen.captureCharFrame();
+      expect(frame).not.toContain("Rev 3 ");
+      setTheme(screen.renderer, scroll > 300 ? themes.terminal : themes.light);
+      log.applyTheme();
+      await screen.renderOnce();
+      expect({ scroll, top: log.scrollTop }).toEqual({ scroll, top });
+      expect(screen.captureCharFrame()).toBe(frame);
+    }
+  } finally { screen.renderer.destroy(); }
+});

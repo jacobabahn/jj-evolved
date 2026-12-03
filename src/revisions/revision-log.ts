@@ -79,11 +79,7 @@ export class RevisionLog extends ScrollBoxRenderable {
   applyTheme() {
     this.backgroundColor = getTheme(this.ctx).panel;
     themeScrollbars(this, "panel");
-    if (this.snapshot) {
-      const top = this.scrollTop;
-      this.setSnapshot(this.snapshot.data, this.snapshot.bookmarks);
-      this.scrollTop = top;
-    }
+    if (this.snapshot) this.setSnapshot(this.snapshot.data, this.snapshot.bookmarks);
   }
 
   setSnapshot(snapshot: Snapshot, bookmarks: Bookmark[]) {
