@@ -1815,6 +1815,10 @@ test("a refresh that moves the selection to another change shows its diff from t
     t.screen.mockInput.pressKey("r", { ctrl: true });
     await t.until("Third change");
     await t.settled();
+    // Select the working copy (Third change), then the change below it.
+    t.screen.mockInput.pressKey("@");
+    await t.until("+ other 0");
+    await t.settled();
     t.screen.mockInput.pressKey("j");
     await t.until("+ line 0");
     await t.settled();
