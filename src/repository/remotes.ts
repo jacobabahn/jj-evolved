@@ -46,26 +46,32 @@ export async function defaultPushRemote(root: string, remotes: Remote[]): Promis
 
 /**
  * Reads one jj name pattern: `exact:`, `glob:` or `substring:` (each with an `-i` form that ignores ASCII case, as jj
- * does) followed by a name, quoted or bare, or a name alone, which jj treats as a glob. A bare name follows jj's
- * identifier grammar, so text jj can't parse, such as an unquoted `?`, is not read. Anything else, such as `regex:`,
- * `|`, `~`, parentheses or a glob character class, gives undefined rather than a guess.
+ * does) followed by a name, quoted or bare, or a name alone, which jj treats as a glob. It reads only what jj's grammar
+ * (jj-dsl's revset.pest) accepts: a bare name is a jj identifier, so an unquoted `?` is not read; surrounding
+ * whitespace is jj's (space, tab, CR, LF, form feed); a double-quoted name takes only the escapes `\"`, `\\`, `\t`,
+ * `\r` and `\n`. Anything else, such as `regex:`, `|`, `~`, parentheses, other escapes, or a glob with `**`, a
+ * character class or braces, gives undefined rather than a guess.
  */
 export function namePatternMatcher(text: string): ((name: string) => boolean) | undefined {
-  const parsed = /^\s*(?:(exact|glob|substring)(-i)?:)?("(?:[^"\\]|\\.)*"|'[^']*'|[\p{XID_Continue}_*/]+(?:(?:\.|-+|\+)[\p{XID_Continue}_*/]+)*)\s*$/u.exec(text);
+  const parsed = /^[ \t\r\n\f]*(?:(exact|glob|substring)(-i)?:)?("(?:[^"\\]|\\["\\trn])*"|'[^']*'|[\p{XID_Continue}_*/]+(?:(?:\.|-+|\+)[\p{XID_Continue}_*/]+)*)[ \t\r\n\f]*$/u.exec(text);
   if (!parsed) return undefined;
   const [, kind = "glob", insensitive, raw = ""] = parsed;
-  let value: string;
-  try { value = raw.startsWith('"') ? JSON.parse(raw) as string : raw.startsWith("'") ? raw.slice(1, -1) : raw; } catch { return undefined; }
+  const escapes: Record<string, string> = { t: "\t", r: "\r", n: "\n" };
+  const value = raw.startsWith('"') ? raw.slice(1, -1).replace(/\\(.)/gs, (_, char: string) => escapes[char] ?? char)
+    : raw.startsWith("'") ? raw.slice(1, -1) : raw;
   // jj folds ASCII letters only (str_util's eq_ignore_ascii_case), so é and É stay different.
   const fold = (name: string) => insensitive ? name.replace(/[A-Z]/g, letter => letter.toLowerCase()) : name;
   const wanted = fold(value);
   if (kind === "exact") return name => fold(name) === wanted;
   if (kind === "substring") return name => fold(name).includes(wanted);
-  // Only * and ? are read in a glob; character classes, braces and escapes are left to jj.
-  if (/[[\]{}\\]/.test(value)) return undefined;
-  const source = wanted.replace(/[.+^${}()|[\]\\/]/g, "\\$&").replaceAll("*", ".*").replaceAll("?", ".");
-  const glob = new RegExp(`^${source}$`, "su");
-  return name => glob.test(fold(name));
+  // Only * and ? are read in a glob; `**` (which may match nothing before a /), character classes, braces and
+  // escapes are left to jj.
+  if (/[[\]{}\\]|\*\*/.test(value)) return undefined;
+  // jj matches globs against UTF-8 bytes, so ? is one byte: both sides go through latin1, one character per byte.
+  const bytes = (name: string) => Buffer.from(name).toString("latin1");
+  const source = bytes(wanted).replace(/[.+^${}()|[\]\\/]/g, "\\$&").replaceAll("*", ".*").replaceAll("?", ".");
+  const glob = new RegExp(`^${source}$`, "s");
+  return name => glob.test(bytes(fold(name)));
 }
 
 // Immutable ancestors are left out, so a change stacked on main is never offered "advance main and push". Conflicted
