@@ -210,9 +210,9 @@ test("a refresh highlights a hunk that now fits the budget and skips one that no
 }, 20_000);
 
 // A preview inside a scroll box the way the app holds it, so only blocks near the viewport get renderables.
-const scrolled = async (text: string, { width = 80, height = 20 } = {}) => {
+const scrolled = async <Box extends ScrollBoxRenderable = ScrollBoxRenderable>(text: string, { width = 80, height = 20, Scroll = ScrollBoxRenderable as unknown as new (...args: ConstructorParameters<typeof ScrollBoxRenderable>) => Box } = {}) => {
   const screen = await createTestRenderer({ width, height });
-  const box = new ScrollBoxRenderable(screen.renderer, { id: "preview", width: "100%", height: "100%", scrollY: true, contentOptions: { width: "100%", minHeight: 0 } });
+  const box = new Scroll(screen.renderer, { id: "preview", width: "100%", height: "100%", scrollY: true, contentOptions: { width: "100%", minHeight: 0 } });
   const preview = new ChangePreview(screen.renderer, "window", text);
   box.add(preview);
   screen.renderer.root.add(box);
@@ -268,6 +268,41 @@ test("scrolling moves the text one row at a time while blocks above the viewport
     }
     // The blocks created on the way up were taller than estimated.
     expect(box.scrollHeight).toBeGreaterThan(estimated);
+  } finally { close(); }
+}, 30_000);
+
+// A scroll box that moves itself during each frame, after the preview's lifecycle pass and before the measured blocks
+// report their heights, as a drag selection's auto-scroll does.
+class DriftingScrollBox extends ScrollBoxRenderable {
+  step = 0;
+  protected override onUpdate(deltaTime: number) {
+    super.onUpdate(deltaTime);
+    if (this.step) this.scrollTop += this.step;
+  }
+}
+
+test("a scroll made during the frame is kept while blocks above the viewport are created with their real heights", async () => {
+  const words = Array.from({ length: 6 }, (_, word) => `${word}`.padEnd(30, "w")).join(" ");
+  const file = (index: number) => `diff --git a/f${index}.txt b/f${index}.txt\n--- a/f${index}.txt\n+++ b/f${index}.txt\n@@ -0,0 +1,4 @@\n`
+    + Array.from({ length: 4 }, (_, line) => `+${index}:${line} ${words}\n`).join("");
+  const { screen, box, close } = await scrolled(Array.from({ length: 120 }, (_, index) => file(index)).join(""),
+    { width: 50, height: 16, Scroll: DriftingScrollBox });
+  try {
+    box.live = true;
+    box.scrollTo(box.scrollHeight);
+    await screen.renderOnce();
+    await screen.renderOnce();
+    const measured = box.scrollHeight;
+    let before = visible(screen);
+    box.step = -3;
+    for (let frame = 0; frame < 30; frame++) {
+      await screen.renderOnce();
+      const after = visible(screen);
+      expect(after.slice(3, 15)).toEqual(before.slice(0, 12));
+      before = after;
+    }
+    // Blocks above the viewport were measured on the way up.
+    expect(box.scrollHeight).toBeGreaterThan(measured);
   } finally { close(); }
 }, 30_000);
 
