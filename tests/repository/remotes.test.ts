@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Repository } from "../../src/repository/repository";
 import { fetchAllReport, fetchReport, namePatternMatcher, newConflicts, pushCaution, pushChanges, remoteFailureHint, withConflicts } from "../../src/repository/remotes";
-import { pushRoute } from "../../src/repository/model";
+import { pushRoute, type Remote } from "../../src/repository/model";
 import { newBookmarkName } from "../../src/repository/mutation";
 import { fixture } from "../fixture";
 
@@ -1023,7 +1023,8 @@ test("the default push remote is the one remote git.push names, as jj resolves i
       const push = await Bun.$`jj --no-pager --color=never git push --dry-run --bookmark exact:feature`.cwd(f.path)
         .env({ ...process.env, JJ_CONFIG: "" }).nothrow().quiet();
       const output = push.stderr.toString();
-      return [...output.matchAll(/^Changes to push to (.+):$/gm)].map(match => match[1]);
+      // A non-ASCII name is printed as a quoted string literal.
+      return [...output.matchAll(/^Changes to push to (.+):$/gm)].map(match => match[1]!.replace(/^"(.*)"$/, "$1"));
     };
     // Each setting is a TOML value, as `jj config set` takes it.
     const cases: [setting: string | undefined, app: string | undefined, jj: string[]][] = [
@@ -1050,12 +1051,36 @@ test("the default push remote is the one remote git.push names, as jj resolves i
       // Forms the app doesn't read: it asks rather than guess.
       [`'regex:"^up"'`, undefined, ["upstream"]],
       ['"upstream | backup"', undefined, ["backup", "upstream"]],
+      // ** may match nothing before a /, so jj pushes to upstream too; the app doesn't read **.
+      ['["origin", "**/upstream"]', undefined, ["origin", "upstream"]],
+      // Whitespace other than jj's (space, tab, CR, LF, form feed) around a name: jj can't parse it.
+      ['"\\tupstream\\n"', "upstream", ["upstream"]],
+      ['"\\u00a0upstream"', undefined, []],
+      ['"\\ufeffupstream"', undefined, []],
+      ['"upstream\\u000b"', undefined, []],
+      ['"exact:upstream\\u3000"', undefined, []],
+      // Escapes jj's string literals don't have, such as \u and \/: jj can't parse them.
+      [`'"\\u0075pstream"'`, undefined, []],
+      [`'exact:"\\u0075pstream"'`, undefined, []],
+      [`'glob:"\\u0075pstream"'`, undefined, []],
+      [`'exact:"up\\/stream"'`, undefined, []],
     ];
-    for (const [setting, app, jj] of cases) {
-      if (setting === undefined) await f.jj("config", "unset", "--repo", "git.push").catch(() => "");
-      else await f.jj("config", "set", "--repo", "git.push", setting);
-      expect({ setting, app: (await f.repo.defaultPushRemote(remotes))?.name, jj: (await jjTargets()).sort() }).toEqual({ setting, app, jj });
-    }
+    const check = async (cases: [setting: string | undefined, app: string | undefined, jj: string[]][], remotes: Remote[]) => {
+      for (const [setting, app, jj] of cases) {
+        if (setting === undefined) await f.jj("config", "unset", "--repo", "git.push").catch(() => "");
+        else await f.jj("config", "set", "--repo", "git.push", setting);
+        expect({ setting, app: (await f.repo.defaultPushRemote(remotes))?.name, jj: (await jjTargets()).sort() }).toEqual({ setting, app, jj });
+      }
+    };
+    await check(cases, remotes);
+    // jj matches a glob against UTF-8 bytes, so ? is one byte and é (two bytes) takes ??.
+    await f.jj("git", "remote", "add", "é", extra[0]!);
+    await check([
+      [`'glob:"?"'`, undefined, []],
+      [`'glob:"??"'`, "é", ["é"]],
+      [`['origin', 'glob:"??"']`, undefined, ["origin", "é"]],
+      ['"exact-i:É"', undefined, []],
+    ], await f.repo.remotes());
     // Unset, with one remote that isn't origin, jj pushes there, and so does the app.
     await f.jj("config", "unset", "--repo", "git.push");
     expect((await f.repo.defaultPushRemote(remotes.filter(remote => remote.name === "backup")))?.name).toBe("backup");
@@ -1079,8 +1104,18 @@ test("name patterns read quoted names whole and give up on forms they don't read
   expect(matches("exact-i:é", "É")).toBe(false);
   expect(matches("substring-i:é", "xÉ")).toBe(false);
   expect(matches("glob-i:é*", "É")).toBe(false);
-  // Bare text must follow jj's identifier grammar, which has no `?` and no leading or trailing `.`, `-` or `+`.
-  for (const pattern of ["up?tream", "glob:up?tream", "glob-i:UP?TREAM", "upstrea?", "up..x", "-up", "up+", "x y"]) {
+  // A quoted name takes jj's escapes, and jj's whitespace around a pattern is skipped.
+  expect(matches('exact:"a\\tb\\"\\\\"', 'a\tb"\\')).toBe(true);
+  expect(matches(" \t\r\n\fupstream\f", "upstream")).toBe(true);
+  // A glob's ? is one UTF-8 byte, as in jj.
+  expect(matches('glob:"?"', "é")).toBe(false);
+  expect(matches('glob:"??"', "é")).toBe(true);
+  expect(matches('glob:"*é"', "xé")).toBe(true);
+  // Text jj can't parse: bare text outside jj's identifier grammar (no `?`, no leading or trailing `.`, `-` or `+`),
+  // whitespace jj doesn't skip, and escapes jj doesn't have. And a glob with **, which may match nothing before a /.
+  for (const pattern of ["up?tream", "glob:up?tream", "glob-i:UP?TREAM", "upstrea?", "up..x", "-up", "up+", "x y",
+    "\u00a0upstream", "\ufeffupstream", "upstream\v", 'exact:"\\u0075p"', '"up\\/stream"', '"\\b"', '"\\x41"',
+    "**/upstream", "glob:'up**'"]) {
     expect({ pattern, matcher: namePatternMatcher(pattern) }).toEqual({ pattern, matcher: undefined });
   }
   for (const pattern of ["x@y", "regex:up", "up | origin", "~origin", "(origin)", "glob:up[st]*", "glob:{up,origin}", "exact:\"\\e\"", ""]) {
