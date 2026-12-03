@@ -51,6 +51,8 @@ export class ChangePreview extends BoxRenderable {
   private above: BoxRenderable;
   private below: BoxRenderable;
   private spaced = [0, 0];
+  // The scroll position before this frame's layout, and how far blocks above it measured this frame have moved it.
+  private anchor = { top: 0, shift: 0 };
 
   private createSyntax() { return SyntaxStyle.fromStyles({
     default: { fg: getTheme(this.ctx).text }, keyword: { fg: getTheme(this.ctx).changeId, bold: true },
@@ -120,6 +122,7 @@ export class ChangePreview extends BoxRenderable {
     // The previous layout places this preview inside the scrolled content; any siblings above it scroll too.
     const offset = scroll ? this.y - scroll.content.y : 0;
     const top = (scroll ? scroll.scrollTop : 0) - offset;
+    this.anchor = { top: scroll ? scroll.scrollTop : 0, shift: 0 };
     let start = this.items.length, end = this.items.length, y = 0;
     for (const [index, block] of this.items.entries()) {
       const bottom = y + height(block);
@@ -163,14 +166,17 @@ export class ChangePreview extends BoxRenderable {
   // the viewport that is taller or shorter than assumed moves what is on screen by the difference, so the scroll moves by
   // as much and the view stays put. Whether it is above is decided now, not when it was created: new text is laid out at
   // the old text's scroll position, and a caller that then shows it from the top has nothing above to keep in place.
+  // Both the check and the move start from the scroll position before this frame's layout, which the lifecycle pass
+  // records after any scrollTo of the caller's. By the time this runs, the layout may already have clamped the scroll to
+  // shrunken content, and moving from there would take the same shrink off twice.
   private measure(created: Renderable, block: Block, width: number, assumed: number, scroll: ScrollBoxRenderable | undefined) {
     created.onSizeChange = () => {
       created.onSizeChange = undefined;
       const value = created.getLayout().height;
       if (this.shown.get(created) !== block || !Number.isFinite(value)) return;
       this.heights.set(block, { width, value, measured: true });
-      const above = !!scroll && created.y - scroll.content.y < scroll.scrollTop;
-      if (scroll && above && value !== assumed) scroll.scrollTop += value - assumed;
+      const above = !!scroll && created.y - scroll.content.y < this.anchor.top;
+      if (scroll && above && value !== assumed) scroll.scrollTop = this.anchor.top + (this.anchor.shift += value - assumed);
       // The block's real height can move the window, so the next frame works it out again.
       this.requestRender();
     };

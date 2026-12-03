@@ -271,6 +271,23 @@ test("scrolling moves the text one row at a time while blocks above the viewport
   } finally { close(); }
 }, 30_000);
 
+test("jumping to the bottom reaches the end while blocks above it turn out shorter than estimated", async () => {
+  // Combining marks are counted as characters by the estimate but drawn in the cell before them, so every block is
+  // shorter than assumed. Measuring the blocks near the end shrinks the content under the scroll position.
+  const marks = "é".repeat(30);
+  const file = (index: number) => `diff --git a/f${index}.txt b/f${index}.txt\n--- a/f${index}.txt\n+++ b/f${index}.txt\n@@ -0,0 +1,8 @@\n`
+    + Array.from({ length: 8 }, (_, line) => `+${index}:${line} ${marks}\n`).join("");
+  const { screen, box, close } = await scrolled(Array.from({ length: 60 }, (_, index) => file(index)).join(""), { width: 50, height: 16 });
+  try {
+    const estimated = box.scrollHeight;
+    box.scrollTo(box.scrollHeight);
+    for (let frame = 0; frame < 5; frame++) await screen.renderOnce();
+    expect(box.scrollHeight).toBeLessThan(estimated);
+    expect(box.scrollTop).toBe(box.scrollHeight - box.viewport.height);
+    expect(visible(screen).at(-2)).toContain("+ 59:7");
+  } finally { close(); }
+}, 20_000);
+
 test("new text shown from the top stays at the top while blocks that were above the old position are measured", async () => {
   // The new text's blocks are created while the box still has the old text's scroll position, so they count as above the
   // viewport. Word wrapping makes them taller than estimated; once the caller scrolls back to the top, measuring them
