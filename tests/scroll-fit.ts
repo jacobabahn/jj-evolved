@@ -26,7 +26,7 @@ export function scrollBoxMisfits(ui: UiFixture, id: string) {
     }
     for (const child of node.getChildren()) walk(child);
   };
-  walk(box.content);
+  walk(box); // A scroll box's children are its scrolled content.
   if (!checked) throw new Error(`${id} has no wrapped text to check`);
   return misfits;
 }

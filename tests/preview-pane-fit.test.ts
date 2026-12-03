@@ -17,7 +17,7 @@ function overflowing(ui: UiFixture) {
     }
     for (const child of node.getChildren()) walk(child);
   };
-  walk(preview.content);
+  walk(preview); // A scroll box's children are its scrolled content.
   expect(checked).toBeGreaterThan(0);
   return found;
 }

@@ -28,7 +28,7 @@ export async function createUiFixture(options: FixtureOptions = {}) {
     await options.prepare?.(f);
     const screen = await createTestRenderer({
       width: options.width ?? 100, height: options.height ?? 30,
-      kittyKeyboard: options.kittyKeyboard ?? false, useThread: false,
+      kittyKeyboard: options.kittyKeyboard ?? false,
     });
     const recording = recordScreen(screen);
     let app: ReturnType<typeof createApp> | undefined;

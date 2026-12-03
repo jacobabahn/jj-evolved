@@ -72,6 +72,8 @@ export class RevisionLog extends ScrollBoxRenderable {
       backgroundColor: getTheme(context).panel, contentOptions: { flexDirection: "column" },
     });
     themeScrollbars(this, "panel");
+    // Runs before layout each frame, so rows scrolled into view by input are painted in the same frame.
+    this.onLifecyclePass = () => this.paintStale();
   }
 
   applyTheme() {
@@ -319,8 +321,6 @@ export class RevisionLog extends ScrollBoxRenderable {
     return row.position >= top - expansion - overscan && row.position < top + height + overscan;
   }
 
-  // Runs before layout each frame, so rows scrolled into view by input are painted in the same frame.
-  override onLifecyclePass = () => this.paintStale();
   // Scrolling applied during the frame (scroll acceleration) is caught up here.
   protected override onUpdate(deltaTime: number) {
     super.onUpdate(deltaTime);

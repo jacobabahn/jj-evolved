@@ -36,22 +36,6 @@ const rows = (text: string, width: number) => {
 const margin = 1;
 // Columns a unified diff spends on line numbers and signs, besides the digits of its last line number.
 const GUTTER = 3;
-// opentui gives a diff's code 100% of the row beside its gutter. Yoga then measures the code's height at the width left
-// beside the gutter but lays it out a column wider, where its text wraps to fewer rows, leaving blank rows under the hunk.
-// The full preview used to hide this because the overflow also squeezed the scroll bar out of the layout. Giving the code
-// exactly the width beside the gutter keeps measuring and drawing in step. Returns whether the width changed.
-const pointUnit = 1; // Yoga's unit for a width in cells, as opposed to a percentage or auto.
-const fitCode = (diff: Renderable) => {
-  const side = diff.findDescendantById(`${diff.id}-left`);
-  const gutter = diff.findDescendantById(`${diff.id}-left-gutter`);
-  const code = diff.findDescendantById(`${diff.id}-left-code`);
-  if (!side || !gutter || !code) return false;
-  const width = side.getLayoutNode().getComputedWidth() - gutter.getLayoutNode().getComputedWidth();
-  const style = code.getLayoutNode().getWidth();
-  if (!(width > 0) || (style.unit === pointUnit && style.value === width)) return false;
-  code.width = width;
-  return true;
-};
 
 export class ChangePreview extends BoxRenderable {
   prefixes: ReadonlyMap<string, string> = new Map();
@@ -74,7 +58,7 @@ export class ChangePreview extends BoxRenderable {
     number: { fg: getTheme(this.ctx).number }, boolean: { fg: getTheme(this.ctx).number }, constant: { fg: getTheme(this.ctx).number },
     function: { fg: getTheme(this.ctx).commit }, type: { fg: getTheme(this.ctx).accent }, property: { fg: getTheme(this.ctx).property },
     operator: { fg: getTheme(this.ctx).operator }, punctuation: { fg: getTheme(this.ctx).operator },
-  }); }
+  }, this.ctx.nativeScene); }
 
   applyTheme() {
     for (const child of this.getChildren()) if (this.shown.has(child)) child.destroyRecursively();
@@ -90,6 +74,9 @@ export class ChangePreview extends BoxRenderable {
     this.add(this.above);
     this.add(this.below);
     this.content = content;
+    // Only blocks near the viewport have renderables; two spacers stand in for the rest. It runs before every layout, so
+    // scrolling, resizing and new text all move the window.
+    this.onLifecyclePass = () => { this.layoutWindow(); };
   }
 
   get content() { return this.value; }
@@ -109,19 +96,14 @@ export class ChangePreview extends BoxRenderable {
     this.layoutWindow();
   }
 
-  // Only blocks near the viewport have renderables; two spacers stand in for the rest. It runs before every layout, so
-  // scrolling, resizing and new text all move the window.
-  override onLifecyclePass = () => { this.layoutWindow(); };
-
   private layoutWindow() {
-    const laidOut = this.getLayoutNode().getComputedWidth();
+    const laidOut = this.getLayout().width;
     const width = laidOut > 0 ? Math.round(laidOut) : this.ctx.width;
     let changed = false;
     for (const child of this.getChildren()) {
       const block = this.shown.get(child);
-      const value = child.getLayoutNode().getComputedHeight();
+      const value = child.getLayout().height;
       if (!block || !(laidOut > 0) || !Number.isFinite(value)) continue;
-      if (child instanceof DiffRenderable && fitCode(child)) changed = true;
       const height = this.heights.get(block);
       if (height?.width !== width || height.value !== value || !height.measured) changed = true;
       this.heights.set(block, { width, value, measured: true });
@@ -137,50 +119,36 @@ export class ChangePreview extends BoxRenderable {
     const view = this.ctx.height;
     // The previous layout places this preview inside the scrolled content; any siblings above it scroll too.
     const offset = scroll ? this.y - scroll.content.y : 0;
-    let start = 0, end = 0;
-    // Creating a block above the viewport replaces its estimated height with a measured one, so the window is worked out again.
-    for (let pass = 0; pass < 4; pass++) {
-      const top = (scroll ? scroll.scrollTop : 0) - offset;
-      let y = 0;
-      start = this.items.length; end = this.items.length;
-      for (const [index, block] of this.items.entries()) {
-        const bottom = y + height(block);
-        if (start === this.items.length && bottom > top - margin * view) start = index;
-        if (y >= top + (1 + margin) * view) { end = index; break; }
-        y = bottom;
+    const top = (scroll ? scroll.scrollTop : 0) - offset;
+    let start = this.items.length, end = this.items.length, y = 0;
+    for (const [index, block] of this.items.entries()) {
+      const bottom = y + height(block);
+      if (start === this.items.length && bottom > top - margin * view) start = index;
+      if (y >= top + (1 + margin) * view) { end = index; break; }
+      y = bottom;
+    }
+    let at = 0;
+    for (let index = 0; index < start; index++) at += height(this.items[index]!);
+    for (const child of this.getChildren()) {
+      const position = this.positions.get(child.id);
+      if (this.shown.has(child) && (position === undefined || position < start || position >= end)) child.destroyRecursively();
+    }
+    for (let index = start; index < end; index++) {
+      const block = this.items[index]!;
+      const assumed = height(block);
+      let existing = this.getRenderable(block.id);
+      if (existing && this.shown.get(existing) !== block) {
+        if (block.update(existing)) this.shown.set(existing, block);
+        else { existing.destroyRecursively(); existing = undefined; }
       }
-      let shift = 0, at = 0;
-      for (let index = 0; index < start; index++) at += height(this.items[index]!);
-      for (const child of this.getChildren()) {
-        const position = this.positions.get(child.id);
-        if (this.shown.has(child) && (position === undefined || position < start || position >= end)) child.destroyRecursively();
+      if (!existing) {
+        const created = block.create();
+        this.shown.set(created, block);
+        if (laidOut > 0) this.measure(created, block, width, assumed, at < top ? scroll : undefined);
+        else changed = true;
+        this.add(created, index - start + 1);
       }
-      for (let index = start; index < end; index++) {
-        const block = this.items[index]!;
-        const assumed = height(block);
-        let existing = this.getRenderable(block.id);
-        if (existing && this.shown.get(existing) !== block) {
-          if (block.update(existing)) this.shown.set(existing, block);
-          else { existing.destroyRecursively(); existing = undefined; }
-        }
-        if (!existing) {
-          const created = block.create();
-          this.shown.set(created, block);
-          if (laidOut > 0) {
-            // Laying out the new child on its own gives its height now, before the frame that draws it.
-            created.getLayoutNode().calculateLayout(width, undefined);
-            if (created instanceof DiffRenderable && fitCode(created)) created.getLayoutNode().calculateLayout(width, undefined);
-            const value = created.getLayoutNode().getComputedHeight();
-            this.heights.set(block, { width, value, measured: true });
-            if (at < top) shift += value - assumed;
-          } else changed = true;
-          this.add(created, index - start + 1);
-        }
-        at += assumed;
-      }
-      if (!shift || !scroll) break;
-      // Content above the viewport grew or shrank; scrolling by as much keeps what is on screen in place.
-      scroll.scrollTop += shift;
+      at += assumed;
     }
     let before = 0, after = 0;
     for (const [index, block] of this.items.entries()) {
@@ -192,6 +160,21 @@ export class ChangePreview extends BoxRenderable {
     if (this.spaced[1] !== after) this.below.height = this.spaced[1] = after;
     // A child laid out at a new height can move the window, so the next frame checks again until heights settle.
     if (changed) this.requestRender();
+  }
+
+  // A new block's first layout, in the frame that adds it, gives its real height before that frame paints. A block above
+  // the viewport that is taller or shorter than assumed moves what is on screen by the difference, so the scroll moves by
+  // as much and the view stays put.
+  private measure(created: Renderable, block: Block, width: number, assumed: number, scroll: ScrollBoxRenderable | undefined) {
+    created.onSizeChange = () => {
+      created.onSizeChange = undefined;
+      const value = created.getLayout().height;
+      if (this.shown.get(created) !== block || !Number.isFinite(value)) return;
+      this.heights.set(block, { width, value, measured: true });
+      if (scroll && value !== assumed) scroll.scrollTop += value - assumed;
+      // The block's real height can move the window, so the next frame works it out again.
+      this.requestRender();
+    };
   }
 
   private scrollBox() {
