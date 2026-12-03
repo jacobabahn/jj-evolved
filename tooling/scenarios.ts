@@ -146,6 +146,10 @@ export const scenarios: Scenario[] = [
       ui.key("r", { ctrl: true });
       await ui.until("Third change");
       await ui.settled();
+      // Select the working copy (Third change), then the change below it.
+      ui.key("@");
+      await ui.until("+ other 0");
+      await ui.settled();
       ui.key("j");
       await ui.until("+ line 0");
       await ui.settled();
