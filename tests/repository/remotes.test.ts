@@ -1036,6 +1036,13 @@ test("the default push remote is the one remote git.push names, as jj resolves i
       ['"up*"', "upstream", ["upstream"]],
       ['"exact-i:UPSTREAM"', "upstream", ["upstream"]],
       ['"substring:ack"', "backup", ["backup"]],
+      [`'glob:"up?tream"'`, "upstream", ["upstream"]],
+      [`'glob-i:"UP?TREAM"'`, "upstream", ["upstream"]],
+      // Bare text outside jj's identifier grammar: jj can't parse it, so the app has no default either.
+      ['"up?tream"', undefined, []],
+      ['"glob:up?tream"', undefined, []],
+      ['"glob-i:UP?TREAM"', undefined, []],
+      ['"upstrea?"', undefined, []],
       // Several remotes, or none: jj pushes to all of them or refuses, so the app asks.
       ['["origin", "upstream"]', undefined, ["origin", "upstream"]],
       ['"glob:*"', undefined, ["backup", "origin", "upstream"]],
@@ -1063,8 +1070,19 @@ test("name patterns read quoted names whole and give up on forms they don't read
   expect(matches('exact:"x@y"', "x@y")).toBe(true);
   expect(matches('"my|origin"', "my|origin")).toBe(true);
   expect(matches("glob:'up*'", "upstream")).toBe(true);
-  expect(matches("glob-i:UP?TREAM", "upstream")).toBe(true);
+  expect(matches('glob-i:"UP?TREAM"', "upstream")).toBe(true);
+  expect(matches("glob:'upstrea?'", "upstream")).toBe(true);
+  expect(matches("my-remote.v2+x/y", "my-remote.v2+x/y")).toBe(true);
   expect(matches("exact:up", "upstream")).toBe(false);
+  // The -i forms fold ASCII letters only, as jj does.
+  expect(matches("exact-i:ORIGIN", "origin")).toBe(true);
+  expect(matches("exact-i:é", "É")).toBe(false);
+  expect(matches("substring-i:é", "xÉ")).toBe(false);
+  expect(matches("glob-i:é*", "É")).toBe(false);
+  // Bare text must follow jj's identifier grammar, which has no `?` and no leading or trailing `.`, `-` or `+`.
+  for (const pattern of ["up?tream", "glob:up?tream", "glob-i:UP?TREAM", "upstrea?", "up..x", "-up", "up+", "x y"]) {
+    expect({ pattern, matcher: namePatternMatcher(pattern) }).toEqual({ pattern, matcher: undefined });
+  }
   for (const pattern of ["x@y", "regex:up", "up | origin", "~origin", "(origin)", "glob:up[st]*", "glob:{up,origin}", "exact:\"\\e\"", ""]) {
     expect({ pattern, matcher: namePatternMatcher(pattern) }).toEqual({ pattern, matcher: undefined });
   }
