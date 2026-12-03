@@ -2,7 +2,7 @@ import type { Keybindings, Keymap } from "../src/ui/keybindings";
 import type { RevsetHistoryStore } from "../src/revisions/revset-history";
 import { mkdir, mkdtemp } from "node:fs/promises";
 import { resolve, join } from "node:path";
-import { SelectRenderable, type Renderable, type SelectOption } from "@opentui/core";
+import { SelectRenderable, type CliRenderer, type Renderable, type SelectOption } from "@opentui/core";
 import { createTestRenderer, type MockInput } from "@opentui/core/testing";
 import { createApp } from "../src/app";
 import { Repository } from "../src/repository/repository";
@@ -22,6 +22,15 @@ type FixtureOptions = {
   prepare?: (repository: Awaited<ReturnType<typeof fixture>>) => Promise<void>;
 };
 
+/**
+ * OpenTUI refuses to suspend a test renderer, which never set up a terminal, and the app does not launch an editor or
+ * Hunk without suspending. There is no terminal to hand over here, so suspending does nothing and the program runs.
+ */
+export function withoutTerminalHandover(renderer: CliRenderer) {
+  renderer.suspend = async () => {};
+  return renderer;
+}
+
 export async function createUiFixture(options: FixtureOptions = {}) {
   const f = await fixture();
   try {
@@ -34,7 +43,7 @@ export async function createUiFixture(options: FixtureOptions = {}) {
     let app: ReturnType<typeof createApp> | undefined;
     try {
       const repo = await Repository.open(f.path);
-      app = createApp(screen.renderer, repo, themes[options.theme ?? "terminal"], undefined, options.bindings, { revsetHistory: options.revsetHistory });
+      app = createApp(withoutTerminalHandover(screen.renderer), repo, themes[options.theme ?? "terminal"], undefined, options.bindings, { revsetHistory: options.revsetHistory });
       await app.start();
       await screen.renderOnce();
       let disposed = false;

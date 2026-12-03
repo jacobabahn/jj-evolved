@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { SelectRenderable } from "@opentui/core";
 import { createTestRenderer } from "@opentui/core/testing";
 import { createApp } from "../../src/app";
+import { withoutTerminalHandover } from "../../tooling/ui";
 import { Repository } from "../../src/repository/repository";
 import { fixture } from "../fixture";
 
@@ -44,7 +45,7 @@ for (const kind of ["describe", "resolve"] as const) {
         const repo = await Repository.open(f.path);
         const target = (await repo.snapshot(kind === "describe" ? "feature" : "merge")).revisions[0]!;
         const workingCopy = (await repo.snapshot("@")).revisions[0]!.changeId;
-        app = createApp(screen.renderer, repo);
+        app = createApp(withoutTerminalHandover(screen.renderer), repo);
         await app.start();
         // Use a filtered view of a non-working-copy revision to verify it stays selected.
         screen.mockInput.pressKey("L");

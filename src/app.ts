@@ -1950,15 +1950,13 @@ export function createApp(renderer: CliRenderer, repository: Repository, theme: 
       const failed = (error: unknown) => {
         throw new Error(`Refreshing after ${name} failed. Press ${actionKeys("refresh")} to reload before repeating the action. ${errorText(error)}`);
       };
-      // suspend() throws at once when the renderer never set up a terminal, as the test renderer does: there is nothing to
-      // hand over, so the program runs beside it. A suspension that fails on the way still stops the launch.
-      let suspension: Promise<void> | undefined;
+      // A suspension that fails stops the launch: the program would share the terminal with the app. Only a renderer that
+      // was suspended is resumed, so a failed suspension's error is the one reported.
       try {
-        try { suspension = renderer.suspend(); } catch { suspension = undefined; }
-        await suspension;
+        await renderer.suspend();
         await launch();
       } finally {
-        if (suspension && renderer.controlState === RendererControlState.EXPLICIT_SUSPENDED) await renderer.resume();
+        if (renderer.controlState === RendererControlState.EXPLICIT_SUSPENDED) await renderer.resume();
         const follow = !preserveSelection && !back;
         await refresh(follow ? defaultRevset : revset, follow).catch(failed);
         if (back && revisions.some(item => item.commitId === back.revision.commitId)) reopenFiles(back);

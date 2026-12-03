@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { SelectRenderable } from "@opentui/core";
 import { createTestRenderer } from "@opentui/core/testing";
 import { createApp } from "../../src/app";
+import { withoutTerminalHandover } from "../../tooling/ui";
 import { Repository } from "../../src/repository/repository";
 import { fixture } from "../fixture";
 
@@ -15,7 +16,7 @@ for (const code of [0, 1]) {
     const originalPath = process.env.PATH;
     const screen = await createTestRenderer({ width: 120, height: 32 });
     const repo = await Repository.open(f.path);
-    const app = createApp(screen.renderer, repo);
+    const app = createApp(withoutTerminalHandover(screen.renderer), repo);
     try {
       const calls = join(directory, "calls.json");
       const executable = join(directory, "hunk");
@@ -54,6 +55,44 @@ for (const code of [0, 1]) {
     }
   }, 15_000);
 }
+
+// The test renderer never set up a terminal, so OpenTUI refuses to suspend it, as it would a real terminal mid-transition.
+test("a terminal that cannot be suspended keeps Hunk from starting and says why", async () => {
+  const f = await fixture();
+  const directory = await mkdtemp(join(tmpdir(), "jj-evolved-hunk-"));
+  const originalPath = process.env.PATH;
+  const screen = await createTestRenderer({ width: 120, height: 32 });
+  const repo = await Repository.open(f.path);
+  const app = createApp(screen.renderer, repo);
+  try {
+    const calls = join(directory, "calls.json");
+    const executable = join(directory, "hunk");
+    await Bun.write(executable, `#!${process.execPath}\nrequire("node:fs").writeFileSync(${JSON.stringify(calls)}, "[]");\n`);
+    await chmod(executable, 0o755);
+    process.env.PATH = `${directory}:${originalPath ?? ""}`;
+    await app.start();
+    screen.mockInput.pressKey(" ");
+    const choices = screen.renderer.root.findDescendantById("action-choices");
+    if (!(choices instanceof SelectRenderable)) throw new Error("Missing action menu");
+    choices.setSelectedIndex(choices.options.findIndex(option => option.value === "Open in Hunk"));
+    screen.mockInput.pressEnter();
+    let reported = false;
+    for (let attempt = 0; attempt < 400 && !reported; attempt++) {
+      await screen.renderOnce();
+      reported = screen.captureCharFrame().includes("Native scene suspension");
+      if (!reported) await Bun.sleep(10);
+    }
+    expect(reported).toBe(true);
+    expect(await Bun.file(calls).exists()).toBe(false);
+  } finally {
+    if (originalPath === undefined) delete process.env.PATH;
+    else process.env.PATH = originalPath;
+    app.stop();
+    screen.renderer.destroy();
+    await f.cleanup();
+    await rm(directory, { recursive: true, force: true });
+  }
+}, 15_000);
 
 test("missing Hunk reports installation instructions", async () => {
   const f = await fixture();

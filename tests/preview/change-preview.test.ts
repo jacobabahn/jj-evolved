@@ -271,6 +271,30 @@ test("scrolling moves the text one row at a time while blocks above the viewport
   } finally { close(); }
 }, 30_000);
 
+test("new text shown from the top stays at the top while blocks that were above the old position are measured", async () => {
+  // The new text's blocks are created while the box still has the old text's scroll position, so they count as above the
+  // viewport. Word wrapping makes them taller than estimated; once the caller scrolls back to the top, measuring them
+  // must not move the view.
+  const words = Array.from({ length: 6 }, (_, word) => `${word}`.padEnd(30, "w")).join(" ");
+  const wrapped = (index: number) => `diff --git a/w${index}.txt b/w${index}.txt\n--- a/w${index}.txt\n+++ b/w${index}.txt\n@@ -0,0 +1,2 @@\n`
+    + Array.from({ length: 2 }, (_, line) => `+${index}:${line} ${words}\n`).join("");
+  const { screen, box, preview, close } = await scrolled(plainFile(0, 200), { width: 50, height: 16 });
+  try {
+    for (const depth of [20, 50, 65]) {
+      preview.content = plainFile(0, 200);
+      await screen.renderOnce();
+      box.scrollTo(depth);
+      await screen.renderOnce();
+      // What a new preview does: set the text, then show it from the top.
+      preview.content = `A change\n\n${Array.from({ length: 30 }, (_, index) => wrapped(index)).join("")}`;
+      box.scrollTo(0);
+      for (let frame = 0; frame < 4; frame++) await screen.renderOnce();
+      expect({ depth, top: box.scrollTop }).toEqual({ depth, top: 0 });
+      expect(visible(screen)[0]).toContain("A change");
+    }
+  } finally { close(); }
+}, 20_000);
+
 test("a reload keeps the scroll position and updates a hunk in view in place", async () => {
   const files = Array.from({ length: 200 }, (_, index) => plainFile(index, 10));
   const { screen, box, preview, close } = await scrolled(files.join(""));
