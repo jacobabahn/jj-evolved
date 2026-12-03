@@ -41,8 +41,8 @@ export function mutationArgs(action: Mutation): string[] {
     // One `jj git fetch` per remote, so a failure or cancel can say which remotes were fetched; see applyFetchAll.
     case "git-fetch-all": throw new Error("A fetch from every remote is not a single jj command.");
     case "git-publish":
-    // Push's --remote takes a plain remote name, not a pattern, so it needs no quoting.
-    case "git-push": args = ["git", "push", "--remote", action.remote, "--bookmark", exactName(action.name)]; break;
+    // Since jj 0.46 push's --remote is a pattern too, which could name several remotes, so it is the one remote exactly.
+    case "git-push": args = ["git", "push", "--remote", exactName(action.remote), "--bookmark", exactName(action.name)]; break;
     case "bookmark-track":
     case "bookmark-untrack": args = ["bookmark", action.kind === "bookmark-track" ? "track" : "untrack", "--remote", exactName(action.remote), "--", exactName(action.name)]; break;
     case "describe": args = ["describe", action.revision.commitId, "--message", action.description]; break;

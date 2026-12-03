@@ -45,6 +45,37 @@ export async function run(path: string, args: string[], diagnostics = false, env
   } finally { clearTimeout(timer); signal?.removeEventListener("abort", stop); }
 }
 
+/**
+ * The oldest jj whose output and behaviour this app handles. jj 0.46 opens one editor for both split descriptions, and
+ * jj 0.47 lists absent targets of conflicted bookmarks, which an older jj's templates can't spell the same way.
+ */
+export const MINIMUM_JJ = "0.47.0";
+
+/** The release from `jj 0.47.1-<commit>`, or a bare `0.47.1`; the commit is not part of it. */
+export function jjRelease(version: string): string | undefined {
+  return /^(?:jj\s+)?(\d+\.\d+\.\d+)/.exec(version.trim())?.[1];
+}
+
+let installedRelease: Promise<string | undefined> | undefined;
+/** The installed jj's release, from one `jj --version` per process, run outside any repository. */
+export function installedJjRelease(): Promise<string | undefined> {
+  installedRelease ??= run("/", ["--version"]).then(jjRelease, () => undefined);
+  return installedRelease;
+}
+/** Reads `jj --version` again on the next call. For tests. */
+export function forgetInstalledJj() { installedRelease = undefined; }
+
+/** Refuses a jj older than {@link MINIMUM_JJ}. A version it can't read, such as a custom build's, is let through. */
+export async function requireSupportedJj(): Promise<void> {
+  const release = await installedJjRelease();
+  if (!release) return;
+  const [found, minimum] = [release, MINIMUM_JJ].map(version => version.split(".").map(Number)) as [number[], number[]];
+  const older = found.findIndex((part, index) => part !== minimum[index]);
+  if (older >= 0 && found[older]! < minimum[older]!) {
+    throw new Error(`jj ${release} is too old: jj-evolved needs jj ${MINIMUM_JJ} or later. Upgrade jj, then run jj-evolved again.`);
+  }
+}
+
 /** Thrown when a command was stopped through its abort signal; `started` is false when it was cancelled before it ran. */
 export class CancelledError extends Error {
   constructor(readonly started: boolean) { super("Cancelled."); this.name = "CancelledError"; }

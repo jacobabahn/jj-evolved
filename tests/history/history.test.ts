@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import { Repository } from "../../src/repository/repository";
 import type { Mutation } from "../../src/repository/model";
@@ -31,6 +32,36 @@ test("bookmark create, move, rename and exact deletion preserve other bookmarks"
     expect((await t.repo.bookmarks()).some(b => b.name === "renamed")).toBe(false);
     expect((await t.repo.bookmarks()).some(b => b.name === "feature")).toBe(true);
   } finally { await t.cleanup(); }
+});
+
+test("a bookmark deleted on one side of a conflict lists only its present target", async () => {
+  const t = await setup();
+  try {
+    const current = await t.revision("@");
+    await t.apply({ kind: "bookmark-create", name: "half-deleted", revision: current });
+    const split = await t.repo.operationId();
+    await t.apply({ kind: "bookmark-delete", name: "half-deleted" });
+    const parent = await t.revision("@-");
+    await t.jj("--ignore-working-copy", "--at-op", split, "bookmark", "set", "half-deleted", "-r", parent.commitId, "--allow-backwards");
+    // Any plain jj command reconciles the two operations, which conflicts the bookmark.
+    await t.jj("log", "-r", "root()");
+    expect((await t.repo.bookmarks()).filter(bookmark => bookmark.name === "half-deleted"))
+      .toEqual([{ name: "half-deleted", remote: "", targets: [parent.commitId], conflict: true, tracked: false }]);
+  } finally { await t.cleanup(); }
+});
+
+test("undo takes back an operation made in another workspace, which jj undo refuses", async () => {
+  const t = await setup();
+  const other = `${t.path}-other`;
+  try {
+    await t.jj("workspace", "add", "--name", "other", other);
+    const feature = await t.revision("feature");
+    await t.jj("-R", other, "describe", "-r", feature.commitId, "-m", "Described in the other workspace");
+    expect((await t.revision(feature.changeId)).description).toBe("Described in the other workspace\n");
+    await expect(t.jj("undo")).rejects.toThrow("performed in workspace other");
+    await t.apply({ kind: "undo", operation: (await t.repo.operations(1))[0]! });
+    expect((await t.revision(feature.changeId)).description).toBe(feature.description);
+  } finally { await t.cleanup(); await rm(other, { recursive: true, force: true }); }
 });
 
 test("operation inspection does not write, undo reverses a bookmark and restore recovers it", async () => {
@@ -186,3 +217,51 @@ for (const originalDescription of ["", "Original subject\n\nOriginal body", "Cle
     } finally { await t.cleanup(); }
   });
 }
+
+// jj opens one editor file for both descriptions, headed by `JJ: describe <commit> -------` lines. Descriptions that
+// mention that header, or whose original holds a line just like it, still come out exactly as reviewed.
+const separator = "JJ: describe 0123456789ab -------";
+const original = `Original subject\n\n${separator}\nOriginal body`;
+const splits = [
+  { name: "replaced second description", description: `First subject\n\nIt mentions ${separator} inline.\n  ${separator}`, secondDescription: `Second subject\n\nSecond body,\nover two lines.` },
+  // As "Keep original description" does, the second description is the revision's own.
+  { name: "original second description kept", description: separator, secondDescription: undefined },
+];
+for (const { name, description, secondDescription: replaced } of splits) {
+  test(`split writes exactly the reviewed descriptions: ${name}`, async () => {
+    const t = await setup();
+    try {
+      await t.jj("describe", "-m", original);
+      await Bun.write(join(t.path, "first.txt"), "first\n");
+      await Bun.write(join(t.path, "second.txt"), "second\n");
+      const revision = await t.revision("@");
+      expect(revision.description).toBe(`${original}\n`);
+      await t.apply({ kind: "split", revision, files: ["first.txt"], description, secondDescription: replaced ?? revision.description });
+      const first = await t.revision(revision.changeId);
+      const second = await t.revision(`${first.commitId}+`);
+      expect(first.description).toBe(`${description}\n`);
+      expect(second.description).toBe(`${replaced ?? original}\n`);
+      expect((await t.repo.files(first)).map(file => file.path)).toEqual(["first.txt"]);
+      expect((await t.repo.files(second)).map(file => file.path)).toEqual(["second.txt"]);
+      // One operation holds both descriptions, so one undo takes back the whole split.
+      await t.apply({ kind: "undo", operation: (await t.repo.operations(1))[0]! });
+      expect((await t.revision("@")).commitId).toBe(revision.commitId);
+      expect((await t.repo.snapshot(`present(${second.changeId})`)).revisions).toHaveLength(0);
+    } finally { await t.cleanup(); }
+  });
+}
+
+test("a replaced split description with a line starting JJ: is refused before jj drops it", async () => {
+  const t = await setup();
+  try {
+    await Bun.write(join(t.path, "first.txt"), "first\n");
+    await Bun.write(join(t.path, "second.txt"), "second\n");
+    const revision = await t.revision("@");
+    const before = await t.repo.operationId();
+    for (const [description, secondDescription] of [[separator, "Second"], ["First", `Second\n\n${separator}`], ["First", "JJ: note"]] as const) {
+      await expect(t.repo.prepare({ kind: "split", revision, files: ["first.txt"], description, secondDescription }))
+        .rejects.toThrow('jj removes description lines that start with "JJ:"');
+    }
+    expect(await t.repo.operationId()).toBe(before);
+  } finally { await t.cleanup(); }
+});
