@@ -102,7 +102,7 @@ test("a failed refresh preserves write success and cannot repeat the operation",
     const action: Mutation = { kind: "bookmark-rename", name: "feature", newName: "completed" };
     await review.prepare(action);
     const result = await review.apply();
-    expect(result).toEqual({ kind: "applied", action, refreshError: "Operation succeeded, but refresh failed. Press r; do not repeat the action. Cannot reload graph" });
+    expect(result).toEqual({ kind: "applied", action, refreshError: "Cannot reload graph" });
     expect((await repo.bookmarks()).some(bookmark => bookmark.name === "completed")).toBe(true);
     const operation = await repo.operationId();
     expect(await review.apply()).toEqual({ kind: "not-ready" });

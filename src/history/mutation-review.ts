@@ -6,6 +6,8 @@ type ReviewState =
   | { kind: "idle" | "preparing" | "applying" | "applied" | "disposed" }
   | { kind: "ready"; prepared: PreparedMutation };
 
+// refreshError is the refresh's error text when the write succeeded but the refresh after it failed; the caller words
+// the message, since only it knows which key refreshes.
 type ApplyResult =
   | { kind: "not-ready" | "disposed" }
   | { kind: "applied"; action: Mutation; refreshError: string | null; report?: string };
@@ -55,8 +57,7 @@ export class MutationReview {
     try {
       await this.refresh(prepared.action);
     } catch (error) {
-      const message = terminalText(error instanceof Error ? error.message : String(error));
-      refreshError = `Operation succeeded, but refresh failed. Press r; do not repeat the action. ${message}`;
+      refreshError = terminalText(error instanceof Error ? error.message : String(error));
     }
     if (this.state !== applying) return { kind: "disposed" };
     this.state = { kind: "applied" };

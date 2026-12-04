@@ -1147,7 +1147,10 @@ export function createApp(renderer: CliRenderer, repository: Repository, theme: 
     }
     if (outcome.kind !== "applied" || stopped) return;
     closePrompt();
-    if (outcome.refreshError) throw new Error(outcome.refreshError);
+    if (outcome.refreshError) {
+      const retry = bindings.refresh.length ? `Press ${keyLabel(bindings, "refresh", true)}; do not repeat the action.` : "Do not repeat the action.";
+      throw new Error(`Operation succeeded, but refresh failed. ${retry} ${outcome.refreshError}`);
+    }
     // What happened goes in the message slot, the one place status is shown; a next step's note replaces it.
     if (outcome.report) remoteReport = sentences(outcome.report);
     return await then?.() ?? (outcome.report ? remoteReport : completedText(outcome.action));
