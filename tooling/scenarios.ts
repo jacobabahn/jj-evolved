@@ -1024,6 +1024,9 @@ export const scenarios: Scenario[] = [
       await useTheme("Light");
       await selectHunk();
       await ui.capture("Light theme: the same selection");
+      await useTheme("Tokyo Night");
+      await selectHunk();
+      await ui.capture("Tokyo Night: the same selection, over the removed and added lines' tints");
     },
   },
   {

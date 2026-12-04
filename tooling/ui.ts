@@ -151,8 +151,8 @@ export async function createUiFixture(options: FixtureOptions = {}) {
         },
         /**
          * Drags the mouse from the first cell of the on-screen text `from` to the last cell of `to` (by default the
-         * same text), selecting what lies between. Columns count characters, so the texts and whatever precedes them
-         * on their rows must be one cell per character.
+         * same text), selecting what lies between. Each text is found on the first row that contains it. Columns count
+         * characters, so the texts and whatever precedes them on their rows must be one cell per character.
          */
         async selectText(from: string, to = from) {
           const lines = screen.captureCharFrame().split("\n");

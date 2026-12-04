@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { TextRenderable, DiffRenderable, RGBA, parseColor, type TerminalColors } from "@opentui/core";
+import { TextRenderable, DiffRenderable, RGBA, parseColor, type ColorInput, type TerminalColors } from "@opentui/core";
+import { join } from "node:path";
 import { createTestRenderer } from "@opentui/core/testing";
 import { ActionOverlay } from "../../src/ui/action-overlay";
 import { ChangePreview } from "../../src/preview/change-preview";
@@ -202,37 +203,52 @@ function contrast(a: RGBA, b: RGBA) {
   return (light! + 0.05) / (dark! + 0.05);
 }
 
+// Every background a mouse selection can sit on: the screen, the panel, diff line tints, and the selected-row colours
+// of menus and the bookmark field.
+const selectionBackdrops = ["bg", "panel", "addedBg", "removedBg", "selected", "graphSelected"] as const;
+
 for (const name of themeNames) {
-  test(`${name} mouse selections are readable`, () => {
-    const background = parseColor(themes[name].selected), text = parseColor(themes[name].selectedText);
-    // The terminal theme selects with palette colours, bright white on blue, which the terminal decides.
-    if (background.intent !== "rgb" || text.intent !== "rgb") return expect([background.slot, text.slot]).toEqual([4, 15]);
-    expect(contrast(text, background)).toBeGreaterThanOrEqual(4.5);
+  test(`${name} mouse selections are readable and stand out from what they cover`, () => {
+    const theme = themes[name];
+    const band = parseColor(theme.selection), text = parseColor(theme.selectionText);
+    if (band.intent !== "rgb" || text.intent !== "rgb") {
+      // The terminal theme selects with palette colours, black on white, which the terminal decides; its menus select
+      // in blue and its bookmark field sits on the terminal's background or a tint of it.
+      expect([band.slot, text.slot]).toEqual([7, 0]);
+      for (const backdrop of selectionBackdrops) expect({ backdrop, color: parseColor(theme[backdrop]) }).not.toEqual({ backdrop, color: band });
+      return;
+    }
+    expect(contrast(text, band)).toBeGreaterThanOrEqual(4.5);
+    for (const backdrop of selectionBackdrops) {
+      expect({ backdrop, contrast: contrast(band, parseColor(theme[backdrop])) >= 1.3 }).toEqual({ backdrop, contrast: true });
+    }
   });
 }
 
 // Without its own colours, a mouse selection inverts its cells, which on the terminal's own background can be black text
-// on a dark screen. The app gives the renderer the theme's selected-row colours, and keeps them in step with the theme.
-test("text selected with the mouse takes the theme's selected colours, and follows a theme change", () => withUiFixture("selection-colours", async ui => {
+// on a dark screen. The app gives the renderer the theme's selection colours, and keeps them in step with the theme.
+test("text selected with the mouse takes the theme's selection colours, and follows a theme change", () => withUiFixture("selection-colours", async ui => {
   const { renderer } = ui.screen;
   const expectSelection = (theme: Theme) => {
-    expect(renderer.selectionBg).toEqual(parseColor(theme.selected));
-    expect(renderer.selectionFg).toEqual(parseColor(theme.selectedText));
+    expect(renderer.selectionBg).toEqual(parseColor(theme.selection));
+    expect(renderer.selectionFg).toEqual(parseColor(theme.selectionText));
   };
-  // The cells of `text` in the frame, which must be selected and painted in `theme`'s selected colours.
-  const expectPainted = (text: string, theme: Theme) => {
-    const lines = ui.screen.captureSpans().lines;
-    const row = lines.find(line => line.spans.map(span => span.text).join("").includes(text));
-    const span = row?.spans.find(span => span.text === text);
-    expect({ text: span?.text, fg: span?.fg, bg: span?.bg }).toEqual({ text, fg: parseColor(theme.selectedText), bg: parseColor(theme.selected) });
+  // The selected cells of `text`, painted in `theme`'s selection colours, then the unselected cells after it, on `rest`,
+  // which the selection's band must differ from.
+  const expectPainted = (text: string, theme: Theme, rest: ColorInput) => {
+    const row = ui.screen.captureSpans().lines.find(line => line.spans.some(span => span.text === text));
+    const at = row?.spans.findIndex(span => span.text === text) ?? -1;
+    const selected = row?.spans[at], after = row?.spans[at + 1];
+    expect({ text: selected?.text, fg: selected?.fg, bg: selected?.bg }).toEqual({ text, fg: parseColor(theme.selectionText), bg: parseColor(theme.selection) });
+    expect(after?.bg).toEqual(parseColor(rest));
+    expect(after?.bg).not.toEqual(selected?.bg);
   };
-  await ui.until("Empty change.");
+  await ui.until("console.log(message);");
   expectSelection(themes.terminal);
-  ui.key("j");
-  await ui.until("hello from jj-evolved");
-  await ui.selectText("hello from");
-  expect(renderer.getSelection()?.getSelectedText()).toBe("hello from");
-  expectPainted("hello from", themes.terminal);
+  // An added line of the working copy's new file, not its hunk header.
+  await ui.selectText("console.log");
+  expect(renderer.getSelection()?.getSelectedText()).toBe("console.log");
+  expectPainted("console.log", themes.terminal, themes.terminal.addedBg);
   // The terminal theme's tints arrive with the terminal's colours; the selection keeps the theme's colours.
   renderer.emit("palette", { palette: ["#000000", "#ff0000", "#00ff00"], defaultBackground: "#000000", defaultForeground: "#ffffff" } as TerminalColors);
   expectSelection(getTheme(renderer));
@@ -246,6 +262,17 @@ test("text selected with the mouse takes the theme's selected colours, and follo
   expectSelection(themes.light);
   ui.key("RETURN");
   await ui.until("Theme: Light");
-  await ui.selectText("hello from");
-  expectPainted("hello from", themes.light);
+  await ui.selectText("console.log");
+  expectPainted("console.log", themes.light, themes.light.addedBg);
+  // The inline bookmark field sits on the graph's selection band, which the selection must not blend into.
+  ui.key(" ");
+  ui.choose("Set bookmark");
+  await ui.until("Set bookmark ─");
+  await ui.type("topic-branch");
+  await ui.until("topic-branch");
+  await ui.selectText("topic-bra");
+  expect(renderer.getSelection()?.getSelectedText()).toBe("topic-bra");
+  expectPainted("topic-bra", themes.light, themes.light.graphSelected);
+}, {
+  prepare: f => Bun.write(join(f.path, "greet.ts"), ["export function greet(name: string) {", "  const message = \"Hello, \" + name;", "  console.log(message);", "  return message;", "}", ""].join("\n")).then(() => {}),
 }), 15_000);

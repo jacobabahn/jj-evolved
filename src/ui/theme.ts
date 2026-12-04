@@ -7,6 +7,9 @@ export const darkTheme = {
   conflict: "#ffad9e", number: "#e5a478", property: "#a9c7ef", operator: "#b6c5d3",
   hunk: "#9ebdf5", addedBg: "#18382e", removedBg: "#402a2b", added: "#8cddb0", mode: "#e6c384",
   addedGutter: "#3b6a55", removedGutter: "#79514e", addedSign: "#8cddb0", removedSign: "#ffad9e",
+  // Text dragged over with the mouse. The band stands out from every background a selection can sit on: the screen,
+  // the panel, diff line tints, and the selected-row colours of menus and the bookmark field.
+  selection: "#436375", selectionText: "#ffffff",
 };
 export type Theme = { readonly [K in keyof typeof darkTheme]: ColorInput };
 
@@ -21,6 +24,7 @@ export const themes = {
     operator: RGBA.defaultForeground(), hunk: RGBA.fromIndex(12),
     addedBg: RGBA.defaultBackground(), removedBg: RGBA.defaultBackground(), added: RGBA.fromIndex(2), mode: RGBA.fromIndex(3),
     addedGutter: RGBA.fromIndex(2), removedGutter: RGBA.fromIndex(1), addedSign: RGBA.defaultForeground(), removedSign: RGBA.defaultForeground(),
+    selection: RGBA.fromIndex(7), selectionText: RGBA.fromIndex(0),
   },
   dark: darkTheme,
   light: {
@@ -30,6 +34,7 @@ export const themes = {
     conflict: "#b42318", number: "#934b12", property: "#245780", operator: "#405466",
     hunk: "#345da7", addedBg: "#e2f3e5", removedBg: "#fbe5e5", added: "#176b36", mode: "#825500",
     addedGutter: "#a5cab1", removedGutter: "#e6aba8", addedSign: "#176b36", removedSign: "#b42318",
+    selection: "#9eb8db", selectionText: "#172b3a",
   },
   gruvbox: {
     bg: "#282828", panel: "#282828", text: "#ebdbb2", muted: "#a89984",
@@ -38,6 +43,7 @@ export const themes = {
     conflict: "#fb4934", number: "#fe8019", property: "#83a598", operator: "#a89984",
     hunk: "#83a598", addedBg: "#323b26", removedBg: "#442b28", added: "#b8bb26", mode: "#fabd2f",
     addedGutter: "#5a6126", removedGutter: "#7b342c", addedSign: "#b8bb26", removedSign: "#fb4934",
+    selection: "#5f655e", selectionText: "#fbf1c7",
   },
   tokyonight: {
     bg: "#1a1b26", panel: "#16161e", text: "#c0caf5", muted: "#a9b1d6",
@@ -46,6 +52,7 @@ export const themes = {
     conflict: "#f7768e", number: "#ff9e64", property: "#73daca", operator: "#89ddff",
     hunk: "#7aa2f7", addedBg: "#20332d", removedBg: "#3b2637", added: "#9ece6a", mode: "#e0af68",
     addedGutter: "#46623f", removedGutter: "#733e51", addedSign: "#9ece6a", removedSign: "#f7768e",
+    selection: "#3b486a", selectionText: "#c0caf5",
   },
   catppuccin: {
     bg: "#1e1e2e", panel: "#181825", text: "#cdd6f4", muted: "#a6adc8",
@@ -54,6 +61,7 @@ export const themes = {
     conflict: "#f38ba8", number: "#fab387", property: "#89dceb", operator: "#bac2de",
     hunk: "#89b4fa", addedBg: "#2b3835", removedBg: "#402d3e", added: "#a6e3a1", mode: "#f9e2af",
     addedGutter: "#506b55", removedGutter: "#76495e", addedSign: "#a6e3a1", removedSign: "#f38ba8",
+    selection: "#556180", selectionText: "#f5e0dc",
   },
   vesper: {
     bg: "#101010", panel: "#161616", text: "#ffffff", muted: "#a0a0a0",
@@ -62,6 +70,7 @@ export const themes = {
     conflict: "#ff8080", number: "#ffc799", property: "#99ffe4", operator: "#a0a0a0",
     hunk: "#ffc799", addedBg: "#1b2421", removedBg: "#241919", added: "#99ffe4", mode: "#99ffe4",
     addedGutter: "#41665c", removedGutter: "#663838", addedSign: "#99ffe4", removedSign: "#ff8080",
+    selection: "#463d36", selectionText: "#ffc799",
   },
 } satisfies Record<string, Theme>;
 

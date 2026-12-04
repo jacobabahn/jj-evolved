@@ -1244,11 +1244,11 @@ export function createApp(renderer: CliRenderer, repository: Repository, theme: 
   function ask(label: string, value: string, accept: (value: string) => void) {
     openPrompt({ kind: "text", label, accept }, label, value);
   }
-  // Text dragged over with the mouse takes the theme's selected-row colours. Left to OpenTUI, a selection inverts its
+  // Text dragged over with the mouse takes the theme's selection colours. Left to OpenTUI, a selection inverts its
   // cells, which on the terminal's own background can give black text on a dark screen.
   function paintSelection() {
     const resolved = getTheme(renderer);
-    renderer.setSelectionColors(resolved.selected, resolved.selectedText);
+    renderer.setSelectionColors(resolved.selection, resolved.selectionText);
   }
   function applyTheme(theme: Theme) {
     colors = theme;

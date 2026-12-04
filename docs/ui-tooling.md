@@ -77,6 +77,7 @@ The shared fixture exposes these operations:
 | `resize(width, height)` | Resize the renderer and render a frame. |
 | `target(id)` | Save a renderable ID and its instance identity. |
 | `click(target)`, `drag(from, to)`, `scroll(target, direction)` | Send mouse input using current element bounds. Accept IDs or saved targets. |
+| `selectText(from, to?)` | Drag the mouse from the first cell of the on-screen text `from` to the last cell of `to` (by default `from`), selecting what lies between. Each text is found on the first row that contains it. Columns count characters, so the texts and whatever precedes them on their rows must take one cell per character. |
 | `inspect()` | List visible renderable IDs, types, focus, and bounds. |
 | `capture(label)` | Capture styled output and add a checkpoint to the recording. |
 | `repo`, `f` | Inspect the repository, run jj commands, or create fixture files. |
