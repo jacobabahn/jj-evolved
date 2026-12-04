@@ -149,6 +149,23 @@ export async function createUiFixture(options: FixtureOptions = {}) {
           await screen.mockMouse.drag(start.x, start.y, end.x, end.y);
           await screen.renderOnce();
         },
+        /**
+         * Drags the mouse from the first cell of the on-screen text `from` to the last cell of `to` (by default the
+         * same text), selecting what lies between. Columns count characters, so the texts and whatever precedes them
+         * on their rows must be one cell per character.
+         */
+        async selectText(from: string, to = from) {
+          const lines = screen.captureCharFrame().split("\n");
+          const find = (text: string) => {
+            const y = lines.findIndex(line => line.includes(text));
+            if (y < 0) throw new Error(`Expected screen to contain ${JSON.stringify(text)}:\n${lines.join("\n")}`);
+            return { x: lines[y]!.indexOf(text), y };
+          };
+          const start = find(from), end = find(to);
+          recording.mark(`select ${JSON.stringify(from)}${to === from ? "" : ` to ${JSON.stringify(to)}`}`);
+          await screen.mockMouse.drag(start.x, start.y, end.x + to.length - 1, end.y);
+          await screen.renderOnce();
+        },
         async scroll(target: string | Target, direction: "up" | "down" | "left" | "right") {
           const { x, y } = point(target);
           recording.mark(`scroll ${typeof target === "string" ? target : target.id} ${direction}`);

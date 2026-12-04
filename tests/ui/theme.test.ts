@@ -3,7 +3,8 @@ import { TextRenderable, DiffRenderable, RGBA, parseColor, type TerminalColors }
 import { createTestRenderer } from "@opentui/core/testing";
 import { ActionOverlay } from "../../src/ui/action-overlay";
 import { ChangePreview } from "../../src/preview/change-preview";
-import { getTheme, hasSelectionBand, matchTint, setTerminalColors, setTheme, themes, themeNames } from "../../src/ui/theme";
+import { getTheme, hasSelectionBand, matchTint, setTerminalColors, setTheme, themes, themeNames, type Theme } from "../../src/ui/theme";
+import { withUiFixture } from "../../tooling/ui";
 
 test("terminal defaults retain terminal color intent", () => {
   expect(themes.terminal.bg.intent).toBe("default");
@@ -190,3 +191,61 @@ test("failed theme saves stay in the picker and Escape restores the previous the
     await f.cleanup();
   }
 });
+
+// WCAG contrast between two opaque colours: 4.5 is the minimum for body text.
+function contrast(a: RGBA, b: RGBA) {
+  const luminance = (color: RGBA) => {
+    const [r, g, b] = [color.r, color.g, color.b].map(c => c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
+    return 0.2126 * r! + 0.7152 * g! + 0.0722 * b!;
+  };
+  const [light, dark] = [luminance(a), luminance(b)].sort((x, y) => y - x);
+  return (light! + 0.05) / (dark! + 0.05);
+}
+
+for (const name of themeNames) {
+  test(`${name} mouse selections are readable`, () => {
+    const background = parseColor(themes[name].selected), text = parseColor(themes[name].selectedText);
+    // The terminal theme selects with palette colours, bright white on blue, which the terminal decides.
+    if (background.intent !== "rgb" || text.intent !== "rgb") return expect([background.slot, text.slot]).toEqual([4, 15]);
+    expect(contrast(text, background)).toBeGreaterThanOrEqual(4.5);
+  });
+}
+
+// Without its own colours, a mouse selection inverts its cells, which on the terminal's own background can be black text
+// on a dark screen. The app gives the renderer the theme's selected-row colours, and keeps them in step with the theme.
+test("text selected with the mouse takes the theme's selected colours, and follows a theme change", () => withUiFixture("selection-colours", async ui => {
+  const { renderer } = ui.screen;
+  const expectSelection = (theme: Theme) => {
+    expect(renderer.selectionBg).toEqual(parseColor(theme.selected));
+    expect(renderer.selectionFg).toEqual(parseColor(theme.selectedText));
+  };
+  // The cells of `text` in the frame, which must be selected and painted in `theme`'s selected colours.
+  const expectPainted = (text: string, theme: Theme) => {
+    const lines = ui.screen.captureSpans().lines;
+    const row = lines.find(line => line.spans.map(span => span.text).join("").includes(text));
+    const span = row?.spans.find(span => span.text === text);
+    expect({ text: span?.text, fg: span?.fg, bg: span?.bg }).toEqual({ text, fg: parseColor(theme.selectedText), bg: parseColor(theme.selected) });
+  };
+  await ui.until("Empty change.");
+  expectSelection(themes.terminal);
+  ui.key("j");
+  await ui.until("hello from jj-evolved");
+  await ui.selectText("hello from");
+  expect(renderer.getSelection()?.getSelectedText()).toBe("hello from");
+  expectPainted("hello from", themes.terminal);
+  // The terminal theme's tints arrive with the terminal's colours; the selection keeps the theme's colours.
+  renderer.emit("palette", { palette: ["#000000", "#ff0000", "#00ff00"], defaultBackground: "#000000", defaultForeground: "#ffffff" } as TerminalColors);
+  expectSelection(getTheme(renderer));
+  expectSelection(themes.terminal);
+  ui.key("t");
+  ui.key("j");
+  await ui.until("Previewing Dark");
+  expectSelection(themes.dark);
+  ui.key("j");
+  await ui.until("Previewing Light");
+  expectSelection(themes.light);
+  ui.key("RETURN");
+  await ui.until("Theme: Light");
+  await ui.selectText("hello from");
+  expectPainted("hello from", themes.light);
+}), 15_000);

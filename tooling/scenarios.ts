@@ -962,6 +962,42 @@ export const scenarios: Scenario[] = [
     },
   },
   {
+    name: "mouse-selection", title: "Text dragged over in a diff takes the theme's selected colours, at 80x24",
+    async run(ui) {
+      const lines = (greeting: string) => ["export function greet(name: string) {", `  const message = "${greeting}, " + name;`, "  console.log(message);", "  return message;", "}", ""].join("\n");
+      await Bun.write(`${ui.f.path}/greet.ts`, lines("Hello"));
+      await ui.f.jj("new", "-m", "Friendlier greeting");
+      await Bun.write(`${ui.f.path}/greet.ts`, lines("Welcome back"));
+      await ui.resize(80, 24);
+      // Scenarios start in Dark; each theme here is picked by name.
+      async function useTheme(label: string) {
+        ui.key("t");
+        await ui.until("Previewing");
+        ui.choose(label);
+        await ui.until(`Theme: ${label}`);
+      }
+      async function selectHunk() {
+        await ui.selectText("const message = \"Hello", "console.log");
+        assert.match(ui.screen.renderer.getSelection()?.getSelectedText() ?? "", /^const message = "Hello[^]*console\.log$/);
+      }
+      await useTheme("Terminal");
+      ui.key("r", { ctrl: true });
+      await ui.until("Friendlier greeting");
+      await ui.settled();
+      ui.key("@");
+      await ui.until("Welcome back");
+      await ui.settled();
+      // Scroll the change's details away so the whole hunk shows.
+      for (let row = 0; row < 4; row++) ui.key("n", { ctrl: true });
+      await ui.screen.waitForVisualIdle();
+      await selectHunk();
+      await ui.capture("Terminal theme: lines of the diff selected with the mouse");
+      await useTheme("Light");
+      await selectHunk();
+      await ui.capture("Light theme: the same selection");
+    },
+  },
+  {
     name: "unicode", title: "Unicode description via bracketed paste",
     async run(ui) {
       const description = "日本語 café 👩‍💻";
