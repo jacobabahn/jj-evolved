@@ -6,7 +6,7 @@ import { applyCompletion, bookmarkNameCompletions, historyCompletions, revsetCom
 import { memoryRevsetHistory, recordRevset, type RevsetHistoryStore } from "./revisions/revset-history";
 import { MutationReview } from "./history/mutation-review";
 import { PreviewSession } from "./preview/preview-session";
-import { setTerminalColors, setTheme, themeScrollbars, themes, themeNames, themeLabels, type ThemeName, type Theme } from "./ui/theme";
+import { getTheme, setTerminalColors, setTheme, themeScrollbars, themes, themeNames, themeLabels, type ThemeName, type Theme } from "./ui/theme";
 import { highlightJjText, revisionPrefixes } from "./ui/jj-highlighting";
 import { ChangePreview } from "./preview/change-preview";
 import {
@@ -242,6 +242,7 @@ export function createApp(renderer: CliRenderer, repository: Repository, theme: 
   const sequence = new KeySequence();
   let keyAction: Action | undefined;
   setTheme(renderer, theme);
+  paintSelection();
   let colors = theme;
   const applyTerminalColors = (detected: TerminalColors) => { setTerminalColors(renderer, detected); applyTheme(colors); };
   const app = new BoxRenderable(renderer, { id: "app", width: "100%", height: "100%", flexDirection: "column", backgroundColor: colors.bg });
@@ -1243,9 +1244,16 @@ export function createApp(renderer: CliRenderer, repository: Repository, theme: 
   function ask(label: string, value: string, accept: (value: string) => void) {
     openPrompt({ kind: "text", label, accept }, label, value);
   }
+  // Text dragged over with the mouse takes the theme's selected-row colours. Left to OpenTUI, a selection inverts its
+  // cells, which on the terminal's own background can give black text on a dark screen.
+  function paintSelection() {
+    const resolved = getTheme(renderer);
+    renderer.setSelectionColors(resolved.selected, resolved.selectedText);
+  }
   function applyTheme(theme: Theme) {
     colors = theme;
     setTheme(renderer, theme);
+    paintSelection();
     const themed: [object[], (colors: Theme) => object][] = [
       [[app], c => ({ backgroundColor: c.bg })],
       [[suggestions], c => ({ fg: c.text })],
