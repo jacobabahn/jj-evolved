@@ -1333,11 +1333,12 @@ for (const flow of ["new menu", "form"] as const) {
 }
 
 const refreshKeys: [string, Keybindings, string][] = [
-  ["jjui", jjuiBindings, "^R"],
-  ["legacy", legacyBindings, "r"],
-  ["custom", { ...jjuiBindings, refresh: ["r", "ctrl+r"], rebase: ["R"] }, "r"],
+  ["jjui", jjuiBindings, "refresh failed. Press ^R; do not repeat"],
+  ["legacy", legacyBindings, "refresh failed. Press r; do not repeat"],
+  ["custom", { ...jjuiBindings, refresh: ["r", "ctrl+r"], rebase: ["R"] }, "refresh failed. Press r; do not repeat"],
+  ["unbound", { ...jjuiBindings, refresh: [] }, "refresh failed. Do not repeat the action."],
 ];
-for (const [preset, bindings, key] of refreshKeys) {
+for (const [preset, bindings, hint] of refreshKeys) {
   test(`a failed refresh after a write names the ${preset} refresh key`, async () => {
     const t = await setup(false, bindings);
     let reload: ReturnType<typeof spyOn<typeof t.repo, "snapshot">> | undefined;
@@ -1351,8 +1352,26 @@ for (const [preset, bindings, key] of refreshKeys) {
       t.screen.mockInput.pressKey(" ");
       await t.until("── Edit ──");
       t.choose("New child");
-      await t.until(`refresh failed. Press ${key}; do not repeat`);
+      await t.until(hint);
     } finally { write.mockRestore(); reload?.mockRestore(); await t.cleanup(); }
+  }, 15_000);
+}
+
+const saveKeys: [string, Keybindings, string][] = [
+  ["jjui", jjuiBindings, "Esc again discards, ^S saves."],
+  ["custom", { ...jjuiBindings, saveDescription: ["f2"] }, "Esc again discards, f2 saves."],
+  ["unbound", { ...jjuiBindings, saveDescription: [] }, "Esc again discards."],
+];
+for (const [preset, bindings, hint] of saveKeys) {
+  test(`leaving the description editor with unsaved text names the ${preset} save key`, async () => {
+    const t = await setup(false, bindings);
+    try {
+      t.screen.mockInput.pressEnter();
+      await t.until("Enter newline");
+      await t.screen.mockInput.typeText("draft");
+      t.screen.mockInput.pressEscape();
+      await t.until(`Unsaved changes. ${hint}`);
+    } finally { await t.cleanup(); }
   }, 15_000);
 }
 

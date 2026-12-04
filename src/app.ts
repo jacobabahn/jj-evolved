@@ -2418,7 +2418,7 @@ export function createApp(renderer: CliRenderer, repository: Repository, theme: 
   function describeKey(key: KeyEvent, state: Extract<Prompt, { kind: "describe" }>) {
     if (isBusy()) { key.preventDefault(); return; }
     if (state.discard && key.name !== "escape") { state.discard = false; overlay.report(""); }
-    if (key.name === "escape" && !state.discard && descriptionInput.plainText !== state.original) { key.preventDefault(); state.discard = true; report("Unsaved changes. Esc again discards, ^S saves.", true); }
+    if (key.name === "escape" && !state.discard && descriptionInput.plainText !== state.original) { key.preventDefault(); state.discard = true; report(`Unsaved changes. Esc again discards${tables.prompt.saveDescription.length ? `, ${promptKey("saveDescription")} saves` : ""}.`, true); }
     else if (key.name === "escape") { key.preventDefault(); goBack(); }
     else if (key.name === "return") { key.preventDefault(); descriptionInput.newLine(); }
     else if (keyAction === "saveDescription" && !key.shift) { key.preventDefault(); void submit(); }
