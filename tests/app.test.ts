@@ -3,7 +3,7 @@ import { InputRenderable, SelectRenderable, TextRenderable, TextareaRenderable }
 import { createTestRenderer } from "@opentui/core/testing";
 import { createApp } from "../src/app";
 import { Repository } from "../src/repository/repository";
-import { parseKeybindings, type Keybindings } from "../src/ui/keybindings";
+import { jjuiBindings, legacyBindings, parseKeybindings, type Keybindings } from "../src/ui/keybindings";
 import { fixture } from "./fixture";
 
 async function setup(kittyKeyboard = false, bindings?: Keybindings) {
@@ -1329,6 +1329,29 @@ for (const flow of ["new menu", "form"] as const) {
         expect(write).toHaveBeenCalledTimes(1);
       } finally { write.mockRestore(); }
     } finally { reload?.mockRestore(); await t.cleanup(); }
+  }, 15_000);
+}
+
+for (const [preset, bindings, key] of [
+  ["jjui", jjuiBindings, "^R"],
+  ["legacy", legacyBindings, "r"],
+  ["custom", { ...jjuiBindings, refresh: ["r", "ctrl+r"], rebase: ["R"] }, "r"],
+] as const) {
+  test(`a failed refresh after a write names the ${preset} refresh key`, async () => {
+    const t = await setup(false, bindings);
+    let reload: ReturnType<typeof spyOn<typeof t.repo, "snapshot">> | undefined;
+    const apply = t.repo.apply.bind(t.repo);
+    const write = spyOn(t.repo, "apply").mockImplementation(async prepared => {
+      await apply(prepared);
+      reload = spyOn(t.repo, "snapshot").mockRejectedValue(new Error("Graph unavailable"));
+      return null;
+    });
+    try {
+      t.screen.mockInput.pressKey(" ");
+      await t.until("── Edit ──");
+      t.choose("New child");
+      await t.until(`refresh failed. Press ${key}; do not repeat`);
+    } finally { write.mockRestore(); reload?.mockRestore(); await t.cleanup(); }
   }, 15_000);
 }
 
