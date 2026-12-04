@@ -41,6 +41,20 @@ for (const width of [80, 120]) {
   }, { theme: "dark", width, height: 30 }), 15_000);
 }
 
+test("key() rejects an unknown key name instead of typing its letters", () => withUiFixture("unknown-key-name", async ui => {
+  await ui.until("Empty change.");
+  const before = ui.screen.captureCharFrame();
+  // @ts-expect-error A literal that is not one character or a KeyCodes name is a type error too.
+  expect(() => ui.key("PAGEDOWN")).toThrow("Unknown key name: PAGEDOWN");
+  const name: string = "PAGEDOWN";
+  expect(() => ui.key(name)).toThrow("Unknown key name: PAGEDOWN");
+  await ui.screen.renderOnce();
+  expect(ui.screen.captureCharFrame()).toBe(before);
+  expect(() => ui.key("j")).not.toThrow();
+  expect(() => ui.key("RETURN")).not.toThrow();
+  expect(() => ui.key("\x1b[6~")).not.toThrow();
+}), 15_000);
+
 test("element IDs drive clicks and saved targets reject a replaced renderable", () => withUiFixture("targets", async ui => {
   const snapshot = await ui.repo.snapshot("all()");
   const row = snapshot.graph.findIndex(row => row.kind === "description" && row.revision.description.trim() === "Initial feature");
