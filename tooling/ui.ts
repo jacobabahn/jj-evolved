@@ -3,7 +3,7 @@ import type { RevsetHistoryStore } from "../src/revisions/revset-history";
 import { mkdir, mkdtemp } from "node:fs/promises";
 import { resolve, join } from "node:path";
 import { SelectRenderable, type CliRenderer, type Renderable, type SelectOption } from "@opentui/core";
-import { createTestRenderer, type MockInput } from "@opentui/core/testing";
+import { createTestRenderer, KeyCodes, type MockInput } from "@opentui/core/testing";
 import { createApp } from "../src/app";
 import { Repository } from "../src/repository/repository";
 import { themes, type ThemeName } from "../src/ui/theme";
@@ -11,6 +11,23 @@ import { fixture } from "../tests/fixture";
 import { recordScreen, styledFrame, writeRecording } from "./recording";
 
 type Target = { id: string; instance: number };
+type KeyModifiers = Parameters<MockInput["pressKey"]>[1];
+/**
+ * What `key()` accepts: one character, a `KeyCodes` name such as `RETURN`, or a raw escape sequence such as
+ * `"\x1b[6~"` for a key `KeyCodes` lacks. OpenTUI types any other string as text, so a literal that is none of
+ * these, like `"PAGEDOWN"`, is a type error here; a plain `string` is checked when the key is pressed.
+ */
+type KeyName<K extends string> = string extends K ? K
+  : K extends keyof typeof KeyCodes | `\u001b${string}` ? K
+  : K extends `${string}${infer Rest}` ? Rest extends "" ? K : never
+  : never;
+
+/** Rejects a key name OpenTUI would type as letters, so a misspelt or missing name fails instead of pressing them. */
+function checkKeyName(name: string) {
+  if (Array.from(name).length > 1 && !Object.hasOwn(KeyCodes, name) && !name.startsWith("\x1b")) {
+    throw new Error(`Unknown key name: ${name}`);
+  }
+}
 type FixtureOptions = {
   bindings?: Keybindings | Keymap;
   revsetHistory?: RevsetHistoryStore;
@@ -73,9 +90,10 @@ export async function createUiFixture(options: FixtureOptions = {}) {
         return { x, y };
       }
 
-      function key(...args: Parameters<MockInput["pressKey"]>) {
-        recording.mark(`key ${args[0]}${args[1] ? ` ${JSON.stringify(args[1])}` : ""}`);
-        screen.mockInput.pressKey(...args);
+      function key<K extends string>(name: KeyName<K>, modifiers?: KeyModifiers) {
+        checkKeyName(name);
+        recording.mark(`key ${name}${modifiers ? ` ${JSON.stringify(modifiers)}` : ""}`);
+        screen.mockInput.pressKey(name, modifiers);
       }
 
       async function until(text: string) {
