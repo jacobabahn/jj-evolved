@@ -1332,11 +1332,12 @@ for (const flow of ["new menu", "form"] as const) {
   }, 15_000);
 }
 
-for (const [preset, bindings, key] of [
+const refreshKeys: [string, Keybindings, string][] = [
   ["jjui", jjuiBindings, "^R"],
   ["legacy", legacyBindings, "r"],
   ["custom", { ...jjuiBindings, refresh: ["r", "ctrl+r"], rebase: ["R"] }, "r"],
-] as const) {
+];
+for (const [preset, bindings, key] of refreshKeys) {
   test(`a failed refresh after a write names the ${preset} refresh key`, async () => {
     const t = await setup(false, bindings);
     let reload: ReturnType<typeof spyOn<typeof t.repo, "snapshot">> | undefined;
