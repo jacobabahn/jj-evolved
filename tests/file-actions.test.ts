@@ -26,8 +26,7 @@ async function highlight(ui: Ui, path: string) {
 async function mark(ui: Ui, ...paths: string[]) {
   for (const path of paths) { await highlight(ui, path); ui.key(" "); await ui.settled(); }
 }
-// A lone Escape reaches the app after the terminal parser's escape delay.
-async function escape(ui: Ui) { ui.key("ESCAPE"); await Bun.sleep(60); await ui.settled(); }
+async function escape(ui: Ui) { await ui.escape(); await ui.settled(); }
 async function openFiles(ui: Ui) {
   await ui.until("Ready.");
   ui.key("l");

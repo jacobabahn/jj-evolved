@@ -71,6 +71,7 @@ The shared fixture exposes these operations:
 | Operation | Purpose |
 | --- | --- |
 | `key(name, modifiers?)` | Send a key through OpenTUI's input parser. Named keys include `RETURN`, `ESCAPE`, and `ARROW_DOWN`. |
+| `escape()` | Press Escape and wait until the app has it. Without the Kitty keyboard protocol a lone Escape arrives late, from OpenTUI's escape timeout, so wait with `escape()` (or `pressEscape(screen)` from `tooling/ui.ts` in a test with its own renderer), not a sleep. |
 | `type(text)`, `paste(text)` | Type text or send bracketed paste. Use paste for Unicode graphemes. |
 | `prompt(text)` | Replace the focused prompt, submit, and wait for `Ready.` |
 | `choose(name, id?)` | Navigate a focused selection menu by item name and press Enter. |

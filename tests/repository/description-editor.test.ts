@@ -24,8 +24,7 @@ for (const mode of ["save", "unchanged", "fail"] as const) {
       ui.key("RETURN");
       await ui.until("Enter newline");
       expect((ui.node("description-input") as TextareaRenderable).plainText).toBe((mode === "save" ? replacement : original).trimEnd());
-      ui.key("ESCAPE");
-      await Bun.sleep(60);
+      await ui.escape();
       ui.key("?");
       await ui.until("Help · ");
     } finally { await editor.cleanup(); }

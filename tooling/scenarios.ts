@@ -549,14 +549,14 @@ export const scenarios: Scenario[] = [
       await ui.until("Split files · 2 selected");
       assert(ui.screen.captureCharFrame().includes("[x] A docs/release notes.md"));
       await ui.capture("Split opens the file chooser with the selected files ticked");
-      ui.key("ESCAPE"); await Bun.sleep(60);
+      await ui.escape();
       await ui.until("File actions · 2 selected");
-      ui.key("ESCAPE"); await Bun.sleep(60);
+      await ui.escape();
       await ui.until("m actions · 2 selected");
       ui.key("S");
       await ui.until("Files: 2 selected");
       await ui.capture("S opens the squash form with the selected files as its files");
-      ui.key("ESCAPE"); await Bun.sleep(60);
+      await ui.escape();
       await ui.until("m actions · 2 selected");
       assert(ui.screen.captureCharFrame().includes("✓ A scripts/build*.sh"));
       await ui.capture("Escape returns to the files with the selection kept");
@@ -690,9 +690,9 @@ export const scenarios: Scenario[] = [
       await ui.until("Absorbed changes into 1 revisions");
       assert(ui.screen.captureCharFrame().includes("Only these 2 files' edits can move"));
       await ui.capture("The preview absorbs only the two selected files");
-      ui.key("ESCAPE"); await Bun.sleep(60);
+      await ui.escape();
       await ui.until("File actions · 2 selected");
-      ui.key("ESCAPE"); await Bun.sleep(60);
+      await ui.escape();
       await ui.until("m actions · 2 selected");
       assert(ui.screen.captureCharFrame().includes("✓ M scripts/build*.sh"));
       await ui.capture("Escape returns to the files with the selection kept");
@@ -728,9 +728,9 @@ export const scenarios: Scenario[] = [
       await ui.until("Changes to");
       assert(ui.screen.captureCharFrame().includes("Overwrites these 2 paths in"));
       await ui.capture("The preview names the source, the destination and the paths it overwrites");
-      ui.key("ESCAPE"); await Bun.sleep(60);
+      await ui.escape();
       await ui.until("File actions · 2 selected");
-      ui.key("ESCAPE"); await Bun.sleep(60);
+      await ui.escape();
       await ui.until("m actions · 2 selected");
       assert(ui.screen.captureCharFrame().includes("✓ M scripts/build*.sh"));
       await ui.capture("Escape returns to the files with the selection kept");
@@ -1008,7 +1008,7 @@ export const scenarios: Scenario[] = [
       await ui.until("Review before applying");
       await ui.capture("Bookmark move preview");
       assert.equal(await ui.repo.operationId(), before);
-      ui.key("ESCAPE");
+      await ui.escape();
       await ui.capture("Cancelled bookmark move");
       assert.deepEqual(await ui.repo.bookmarks(), bookmarks);
     },
@@ -1025,7 +1025,7 @@ export const scenarios: Scenario[] = [
       ui.key("j");
       await ui.until("Previewing Gruvbox Dark");
       await ui.capture("Gruvbox theme dialog");
-      ui.key("ESCAPE");
+      await ui.escape();
       await ui.capture("Restored the original theme");
     },
   },

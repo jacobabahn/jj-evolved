@@ -5,6 +5,7 @@ import { createApp } from "../src/app";
 import { Repository } from "../src/repository/repository";
 import { RevisionLog } from "../src/revisions/revision-log";
 import { fixture } from "./fixture";
+import { pressEscape } from "../tooling/ui";
 import { writeFileSync } from "node:fs";
 
 async function setup(prepare: (f: Awaited<ReturnType<typeof fixture>>) => Promise<void> = async () => {}, interval = 0, snapshotInterval?: number) {
@@ -30,7 +31,7 @@ async function setup(prepare: (f: Awaited<ReturnType<typeof fixture>>) => Promis
     choices.setSelectedIndex(choices.options.findIndex(option => (option.value ?? option.name) === name));
     screen.mockInput.pressEnter();
   }
-  async function escape() { screen.mockInput.pressEscape(); await Bun.sleep(60); }
+  async function escape() { await pressEscape(screen); }
   async function searchDestination(query: string, id = "destination-search") {
     screen.mockInput.pressKey("/");
     await until(() => Boolean(node<InputRenderable>(id)?.visible));

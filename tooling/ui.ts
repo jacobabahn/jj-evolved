@@ -118,6 +118,12 @@ export async function createUiFixture(options: FixtureOptions = {}) {
         screen.mockInput.pressKey(name, modifiers);
       }
 
+      /** Presses Escape and resolves once the app has it; see `pressEscape` for why a lone Escape arrives late. */
+      async function escape() {
+        recording.mark("key ESCAPE");
+        await pressEscape(screen);
+      }
+
       async function until(text: string) {
         const deadline = performance.now() + (options.timeoutMs ?? 3000);
         do {
@@ -154,7 +160,7 @@ export async function createUiFixture(options: FixtureOptions = {}) {
       }
 
       return {
-        f, screen, repo, app, recording, key, until, choose, node, cleanup,
+        f, screen, repo, app, recording, key, escape, until, choose, node, cleanup,
         async settled() { await app!.settled(); await screen.renderOnce(); },
         [Symbol.asyncDispose]: cleanup,
         target(id: string): Target { return { id, instance: node(id).num }; },
