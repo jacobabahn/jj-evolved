@@ -592,7 +592,7 @@ export const scenarios: Scenario[] = [
     },
   },
   {
-    name: "hunk-gutters", title: "Hunks either side of line 100 start their code in the same column, at 80x24",
+    name: "hunk-gutters", title: "Hunks either side of line 100 start their code in the same column, and scrolling across a gutter that widens keeps the view, at 80x24",
     async run(ui) {
       const lines = Array.from({ length: 120 }, (_, index) => `line ${index + 1}`);
       await Bun.write(`${ui.f.path}/numbers.txt`, lines.join("\n") + "\n");
@@ -618,6 +618,45 @@ export const scenarios: Scenario[] = [
       assert.equal(column("line 99"), column("line 103"));
       assert.equal(column("line 106 edited"), column("line 103"));
       await ui.capture("Lines 99 and 103 start in the same column, though their hunks end either side of line 100");
+
+      // A file whose short hunks' lines fill 3 rows of the code column beside a 2-digit gutter, then a hunk of 34 removed
+      // lines that word wrapping breaks into 3 rows each. Once that hunk is measured, its rows need a third digit, and every
+      // line of the short hunks rewraps to 4 rows. Scrolling down across that change must not move the view back.
+      const code = ui.node("preview-text").width - 2 - 4;
+      const narrower = code - 1;
+      const words = (at: number) => `W${at} `.padEnd(Math.round(narrower * 0.55), "x") + " " + "y".repeat(Math.round(narrower * 0.7)) + " " + "z".repeat(Math.round(narrower * 0.45));
+      const wide = (label: string) => label.padEnd(3 * code, ".");
+      const original = Array.from({ length: 99 }, (_, index) => index < 62 ? wide(`L${index + 1}`) : index < 96 ? words(index + 1) : `line ${index + 1}`);
+      await ui.f.jj("new", "-m", "Add wide");
+      await Bun.write(`${ui.f.path}/wide.txt`, original.join("\n") + "\n");
+      await ui.f.jj("new", "-m", "Edit wide lines");
+      const edited = original.flatMap((line, index) => index >= 62 && index < 96 ? [] : [[3, 13, 23, 33, 43, 53].includes(index) ? wide(`E${index + 1}`) : line]);
+      await Bun.write(`${ui.f.path}/wide.txt`, edited.join("\n") + "\n");
+      ui.key("r", { ctrl: true });
+      await ui.until("Edit wide lines");
+      await ui.settled();
+      ui.key("@");
+      await ui.settled();
+      await ui.until("@@ -1,7 +1,7 @@");
+      // The preview's rows that start a line: its number, and the column its code starts in.
+      const preview = ui.node("preview");
+      const numbered = () => ui.screen.captureCharFrame().split("\n").slice(preview.screenY + 1, preview.screenY + preview.height - 1)
+        .map(row => /^(\s*(\d+) [-+ ] )/.exec(row.slice(preview.screenX + 1))).filter(match => match !== null)
+        .map(match => ({ line: Number(match[2]), column: match[1]!.length }));
+      // Most of the way to where the long hunk is laid out, then a wheel step at a time.
+      (preview as ScrollBoxRenderable).scrollTo(115);
+      await ui.settled();
+      let before = numbered()[0]!;
+      const narrow = before.column;
+      for (let tick = 0, after = 0; tick < 200 && after < 12; tick++) {
+        await ui.scroll("preview", "down");
+        const now = numbered()[0]!;
+        assert.ok(now.line >= before.line, `Scrolling down moved the view back from line ${before.line} to line ${now.line}:\n${ui.screen.captureCharFrame()}`);
+        if (now.column > before.column || after) after++;
+        before = now;
+      }
+      assert.equal(before.column, narrow + 1);
+      await ui.capture("Scrolled down past the hunk whose rows gave the file a third digit, without moving back");
     },
   },
   {

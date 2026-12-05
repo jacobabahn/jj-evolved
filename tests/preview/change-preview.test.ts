@@ -516,3 +516,59 @@ test("a hunk that word wrapping makes taller than estimated widens its file's gu
     expect(box.scrollHeight).toBe(3 + 1 + 12 + 1 + 2);
   } finally { close(); }
 }, 20_000);
+
+// Finding 1 and 2 of BP-26's review: 20 hunks whose 43 columns of code fit one row beside a 2-digit gutter, then a hunk of
+// 40 lines that word wrapping breaks into 3 rows each at 50 columns. Measured, that hunk's 121 rows need a 3-digit gutter,
+// which leaves the code 42 columns wide, and every short hunk rewraps to 2 rows a line.
+const growingFile = (first = "A0old") => "diff --git a/p.md b/p.md\n--- a/p.md\n+++ b/p.md\n"
+  + Array.from({ length: 20 }, (_, index) => `@@ -${index + 10},1 +${index + 10},1 @@\n-${(index ? `A${index}old` : first).padEnd(43, "x")}\n+${`A${index}new`.padEnd(43, "x")}\n`).join("")
+  + "@@ -50,40 +50,1 @@\n" + Array.from({ length: 40 }, (_, index) => `-${`W${index}`.padEnd(4)}${"x".repeat(26)} ${"y".repeat(30)} ${"z".repeat(20)}\n`).join("")
+  + "+END\n";
+// The column a short hunk's code starts in, or undefined when none is on screen.
+const codeColumn = (rows: string[]) => rows.map(row => row.search(/A\d+(?:old|new)/)).find(column => column >= 0);
+
+test("scrolling a row at a time moves the view one row while a hunk further down widens its file's gutter", async () => {
+  const { screen, box, close } = await scrolled(growingFile(), { width: 50, height: 20 });
+  // A row without its run of x, which differs when the row is wrapped at a different width.
+  const line = (row: string) => row.trim().replace(/x+$/, "");
+  try {
+    let before = visible(screen);
+    const columns: number[] = [];
+    for (let step = 0; step < 40; step++) {
+      box.scrollBy(1);
+      await screen.renderOnce();
+      const after = visible(screen);
+      // The row below the top moves up to it. The rows under it are the same unless the hunks on screen rewrapped.
+      expect({ step, top: line(after[0]!) }).toEqual({ step, top: line(before[1]!) });
+      if (codeColumn(after) === codeColumn(before)) expect(after.slice(0, 19)).toEqual(before.slice(1, 20));
+      columns.push(codeColumn(after) ?? 0);
+      before = after;
+    }
+    // The gutter grew from 2 digits to 3 on the way down.
+    expect(columns[0]).toBe(6);
+    expect(columns.at(-1)).toBe(7);
+    expect(box.scrollHeight).toBe(3 + 20 * 5 + 1 + 121);
+  } finally { close(); }
+}, 30_000);
+
+test("a reload that keeps the hunk which widened a file's gutter draws the file as before", async () => {
+  const { screen, box, preview, close } = await scrolled(growingFile(), { width: 50, height: 20 });
+  try {
+    for (let step = 0; step < 100; step++) {
+      box.scrollBy(1);
+      await screen.renderOnce();
+    }
+    box.scrollTo(30);
+    await screen.renderOnce();
+    const frame = screen.captureCharFrame();
+    expect(codeColumn(visible(screen))).toBe(7);
+    expect(box.scrollHeight).toBe(3 + 20 * 5 + 1 + 121);
+    // The first hunk, above the view, changes; the 40-line hunk that needed the third digit does not.
+    preview.content = growingFile("A0OLD");
+    for (let frameIndex = 0; frameIndex < 4; frameIndex++) {
+      await screen.renderOnce();
+      expect({ frameIndex, height: box.scrollHeight, top: box.scrollTop }).toEqual({ frameIndex, height: 3 + 20 * 5 + 1 + 121, top: 30 });
+      expect(screen.captureCharFrame()).toBe(frame);
+    }
+  } finally { close(); }
+}, 30_000);
