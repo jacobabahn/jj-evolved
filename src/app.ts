@@ -21,7 +21,7 @@ import { RevisionLog } from "./revisions/revision-log";
 import { FileList, statusLetter, type FileListState, type FileTargets } from "./revisions/file-list";
 import { Repository, fileHistoryRevset } from "./repository/repository";
 import { terminalText } from "./terminal-text";
-import { EllipsisText, fitText, textWidth } from "./ui/ellipsis-text";
+import { EllipsisText, fitText, padText, textWidth } from "./ui/ellipsis-text";
 import { homedir } from "node:os";
 import { isRealRemote, pushRoute, sameTarget, shortChangeId, rebaseTargets, rebaseTargetName, rebaseTargetText, type RebaseTarget, type InteractiveAction, type Mutation, type PreparedMutation, type Revision, type Snapshot, type Bookmark, type ChangedFile, type Remote, type RevsetAlias } from "./repository/model";
 
@@ -920,15 +920,19 @@ export function createApp(renderer: CliRenderer, repository: Repository, theme: 
     if (!completionItems.length) { suggestions.content = "No suggestions"; return; }
     const first = Math.max(0, completionIndex - 3);
     const visible = completionItems.slice(first, first + 4);
-    const width = Math.min(36, Math.max(...visible.map(item => item.label.length)));
+    const width = labelWidth(visible);
     const recent = completionItems[0]!.kind === "history" && completionItems.every(item => item.kind === "history");
     suggestions.content = new StyledText([
       ...visible.flatMap((item, index) => [
-        fg(colors.text)(terminalText(`${first + index === completionIndex ? ">" : " "} ${item.label.padEnd(width)}  `)),
+        fg(colors.text)(`${first + index === completionIndex ? ">" : " "} ${padText(terminalText(item.label), width, renderer.widthMethod)}  `),
         fg(colors.muted)(terminalText(item.detail) + "\n"),
       ]),
       fg(colors.muted)(`${completionItems.length} ${recent ? "recent revset" : "suggestion"}${completionItems.length === 1 ? "" : "s"}`),
     ]);
+  }
+  // The label column is as wide as the widest label shown, in the columns OpenTUI draws it in, up to 36; a wider label is cut.
+  function labelWidth(items: readonly Completion[]) {
+    return Math.min(36, Math.max(...items.map(item => textWidth(terminalText(item.label), renderer.widthMethod))));
   }
   // Up to four names under the row, continuing the graph's lanes, with the one Tab chose highlighted.
   function renderBookmarkSuggestions(revision: Revision) {
@@ -937,12 +941,12 @@ export function createApp(renderer: CliRenderer, repository: Repository, theme: 
     const first = Math.max(0, completionIndex - 3);
     const visible = completionItems.slice(first, first + 4);
     const more = completionItems.length - first - visible.length;
-    const width = Math.min(36, Math.max(...visible.map(item => item.label.length)));
+    const width = labelWidth(visible);
     const lane = terminalText(`  ${list.continuationPrefix(index)}`);
     bookmarkSuggestions.height = visible.length + (more > 0 ? 1 : 0);
     bookmarkSuggestions.content = new StyledText([
       ...visible.flatMap((item, offset) => {
-        const name = terminalText(` ${item.label.padEnd(width)} `);
+        const name = ` ${padText(terminalText(item.label), width, renderer.widthMethod)} `;
         return [
           fg(colors.muted)(lane),
           first + offset === completionIndex ? bg(colors.selected)(fg(colors.selectedText)(name)) : fg(colors.bookmark)(name),
@@ -1350,12 +1354,12 @@ export function createApp(renderer: CliRenderer, repository: Repository, theme: 
     // The chooser fills the overlay inside its border, and draws text after a column of padding and the "▶ " indicator.
     const room = overlay.innerWidth - 3;
     // The key column is as wide as the widest key in the whole list, so filtering does not move the names.
-    const width = Math.max(0, ...prompt.all.map(choice => choice.key?.length ?? 0));
+    const width = Math.max(0, ...prompt.all.map(choice => textWidth(terminalText(choice.key ?? ""), renderer.widthMethod)));
     // Every row is two lines, name and description. A header is drawn on its second line, so the blank line above
     // separates it from the group before rather than from its own first item.
     chooser.options = prompt.choices.map(choice => choice.header ? { value: choice.name, name: "", description: fitText(terminalText(`── ${choice.name} ──`), room, renderer.widthMethod) } : {
       value: choice.name,
-      name: fitText(terminalText(width ? `${(choice.key ?? "").padEnd(width)}  ${choice.name}` : choice.name), room, renderer.widthMethod),
+      name: fitText(terminalText(width ? `${padText(terminalText(choice.key ?? ""), width, renderer.widthMethod)}  ${choice.name}` : choice.name), room, renderer.widthMethod),
       description: fitText(terminalText(width ? `${" ".repeat(width + 2)}${choice.description}` : choice.description), room, renderer.widthMethod),
     });
   }
@@ -2190,13 +2194,14 @@ export function createApp(renderer: CliRenderer, repository: Repository, theme: 
     if (prompt.kind === "files") list.afterLayout(() => { if (prompt.kind === "files") fileList.setMaxRows(maxFileRows()); });
   }
   // The renderer picks its width method for the terminal, and can change it once the terminal's replies arrive. OpenTUI
-  // measures its own text again; the strings the app cut itself (titles, the status message, choices, the shortcut bar)
-  // are cut again here, as after a resize. Overlays cut their own titles and rows again.
+  // measures its own text again; the strings the app cut or padded itself (titles, the status message, choices,
+  // completion rows, the shortcut bar) are fitted again here, as after a resize. Overlays cut their own titles and rows again.
   let widthMethod = renderer.widthMethod;
   function onCapabilities() {
     if (renderer.widthMethod === widthMethod) return;
     widthMethod = renderer.widthMethod;
     onResize(renderer.width);
+    if (prompt.kind === "revset" || prompt.kind === "bookmark") renderCompletions();
   }
   // Arrow keys always move; the bound up/down keys move too.
   function moveKey(key: KeyEvent): -1 | 0 | 1 {

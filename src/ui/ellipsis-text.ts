@@ -101,3 +101,13 @@ export function fitText(text: string, width: number, widthMethod: WidthMethod, k
   }
   return cut(low);
 }
+
+/**
+ * `text` in exactly `width` drawn columns, for a column the text after it lines up on: cut by `fitText`'s rule when it
+ * is wider, and padded with spaces to the width OpenTUI draws it in, which a wide character or a combining mark makes
+ * differ from its length.
+ */
+export function padText(text: string, width: number, widthMethod: WidthMethod): string {
+  const fitted = fitText(text, width, widthMethod);
+  return fitted + " ".repeat(Math.max(0, width - textWidth(fitted, widthMethod)));
+}
