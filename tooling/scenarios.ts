@@ -3,7 +3,7 @@ import { ScrollBoxRenderable, SelectRenderable, type TextareaRenderable } from "
 import { strict as assert } from "node:assert";
 import { TextRenderable } from "@opentui/core";
 import { descriptionEditor } from "../tests/description-editor";
-import type { UiFixture } from "./ui";
+import { pressEscape, type UiFixture } from "./ui";
 
 type Scenario = { bindings?: Keybindings | Keymap; name: string; title: string; run: (ui: UiFixture) => Promise<void> };
 
@@ -385,6 +385,31 @@ export const scenarios: Scenario[] = [
       await ui.capture("Recent revsets on reopening");
       ui.key("ESCAPE");
       await ui.until("revset: descendants(@)");
+    },
+  },
+  {
+    name: "wide-completions", title: "Completion rows line up their details after wide and combining labels, at 80x24",
+    async run(ui) {
+      await ui.resize(80, 24);
+      for (const name of ["y日本", '"ye\u0301"', "yab"]) await ui.f.jj("bookmark", "create", name, "-r", "feature");
+      ui.screen.renderer.emit("focus");
+      await ui.until("[yab]");
+      await ui.settled();
+      ui.key("L");
+      ui.key("a", { ctrl: true }); ui.key("k", { ctrl: true });
+      await ui.type("y");
+      await ui.until("6 suggestions");
+      // Tab steps down the list, so the four rows shown hold an ASCII, a combining and a wide name.
+      for (let i = 0; i < 5; i++) ui.key("TAB");
+      await ui.until("> y日本");
+      await ui.capture("Revset suggestions for wide and combining bookmark names at 80x24");
+      await pressEscape(ui.screen);
+      await ui.until("j/k move");
+      ui.key("B");
+      await ui.until("Set bookmark ─");
+      await ui.type("y");
+      await ui.until("yab");
+      await ui.capture("Bookmark name suggestions for wide and combining names at 80x24");
     },
   },
   {
