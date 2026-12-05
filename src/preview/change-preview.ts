@@ -17,6 +17,9 @@ type Block = {
 // width: digits is the count at width, and only grows while the width stays the same. shape is the file's text.
 type Gutter = { shape: string; lines: number; hunks: Block[]; width: number; digits: number };
 type Height = { width: number; digits: number; value: number; measured: boolean };
+// A row of a hunk: its index among the hunk's rows, and the line of the hunk it shows with how many rows of that line
+// come before it.
+type Row = { index: number; line: number; wrap: number };
 const signatures = new WeakMap<Renderable, string>();
 // Applying tree-sitter highlights stalls the main thread for about 1.65 ms per KB of highlighted text, plus a few ms per hunk,
 // however the text is split into hunks: a 12 MB diff across 400 files froze the app for about 19 seconds. The budget caps that
@@ -40,6 +43,25 @@ const GUTTER = 4;
 const digits = (value: number) => String(Math.max(1, value)).length;
 // The digits a child's gutter was given; other blocks have none.
 const drawnDigits = (child: Renderable) => child instanceof DiffRenderable ? child.gutter.minDigits ?? 0 : 0;
+// The line of the hunk each of its first rows shows, as now laid out; the code's rows are the hunk's rows. lineInfo would
+// say the same, but a diff's code caches it until its own resize, which comes after the hunk's.
+const rowLines = (child: Renderable, rows: number) => {
+  const code = child.findDescendantById(`${child.id}-left-code`);
+  return code instanceof CodeRenderable ? code.getLineSources(0, rows) : undefined;
+};
+// The row of a hunk at index, by the line it shows and how many rows of that line come before it.
+const rowAt = (child: Renderable, index: number): Row | undefined => {
+  const lines = rowLines(child, index + 1);
+  const line = lines?.[index];
+  return lines && line !== undefined ? { index, line, wrap: index - lines.indexOf(line) } : undefined;
+};
+// The index of the row that shows row's part of its line in the hunk as now laid out, or of that line's last row once
+// the line takes fewer rows.
+const rowNow = (child: Renderable, row: Row, rows: number) => {
+  const lines = rowLines(child, rows) ?? [];
+  const first = lines.indexOf(row.line);
+  return first < 0 ? row.index : Math.min(first + row.wrap, lines.lastIndexOf(row.line));
+};
 const RANGE = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))?/;
 
 export class ChangePreview extends BoxRenderable {
@@ -56,9 +78,9 @@ export class ChangePreview extends BoxRenderable {
   private above: BoxRenderable;
   private below: BoxRenderable;
   private spaced = [0, 0];
-  // The scroll position before this frame's layout, with other moves made during the frame, and how far blocks above it
-  // measured this frame have moved it.
-  private anchor = { top: 0, shift: 0 };
+  // The scroll position before this frame's layout, with other moves made during the frame; how far this frame has moved
+  // it to keep the view in place; and the position this preview last left the scroll at.
+  private anchor = { top: 0, shift: 0, last: 0 };
 
   private createSyntax() { return SyntaxStyle.fromStyles({
     default: { fg: getTheme(this.ctx).text }, keyword: { fg: getTheme(this.ctx).changeId, bold: true },
@@ -125,16 +147,26 @@ export class ChangePreview extends BoxRenderable {
       return known?.width === width && known.digits === count ? known.value : block.estimate(width, count);
     };
     const settled = new Set<Gutter>();
+    // Gutters whose digits grew at the width they were already laid out at. Their hunks rewrap where they are.
+    const grown = new Set<Gutter>();
     const digitsOf = (block: Block) => {
       const gutter = block.gutter;
       if (!gutter || settled.has(gutter)) return gutter?.digits ?? 0;
       settled.add(gutter);
-      if (gutter.width !== width) Object.assign(gutter, { width, digits: gutter.lines });
+      const from = gutter.width === width ? gutter.digits : undefined;
+      // A hunk measured at some digits that needs at least as many for its rows keeps the gutter from starting below them,
+      // so that height stays valid: a reload of a file that keeps the hunk which made its gutter grow draws it as before.
+      if (from === undefined) Object.assign(gutter, { width, digits: Math.max(gutter.lines, ...gutter.hunks.map(hunk => {
+        const known = this.heights.get(hunk);
+        return known?.measured && known.width === width && digits(known.value) >= known.digits ? known.digits : 0;
+      })) });
       // More digits leave the code narrower, and wrapping it can take more rows and so more digits. The count only grows
       // and the rows are finite, so this ends.
       for (let need = gutter.digits; ; gutter.digits = need) {
         for (const hunk of gutter.hunks) need = Math.max(need, digits(rowsAt(hunk, gutter.digits)));
-        if (need === gutter.digits) return need;
+        if (need !== gutter.digits) continue;
+        if (from !== undefined && need > from) grown.add(gutter);
+        return need;
       }
     };
     const height = (block: Block) => {
@@ -149,8 +181,12 @@ export class ChangePreview extends BoxRenderable {
     const view = this.ctx.height;
     // The previous layout places this preview inside the scrolled content; any siblings above it scroll too.
     const offset = scroll ? this.y - scroll.content.y : 0;
-    const top = (scroll ? scroll.scrollTop : 0) - offset;
-    this.anchor = { top: scroll ? scroll.scrollTop : 0, shift: 0 };
+    const scrolled = scroll ? scroll.scrollTop : 0;
+    let top = scrolled - offset;
+    this.anchor = { top: scrolled, shift: 0, last: scrolled };
+    for (const block of this.items) digitsOf(block);
+    const kept = scroll && laidOut > 0 && grown.size > 0 ? this.keepRows(scroll, top, width, grown, height) : undefined;
+    if (kept) top += this.anchor.shift;
     let start = this.items.length, end = this.items.length, y = 0;
     for (const [index, block] of this.items.entries()) {
       const bottom = y + height(block);
@@ -158,6 +194,7 @@ export class ChangePreview extends BoxRenderable {
       if (y >= top + (1 + margin) * view) { end = index; break; }
       y = bottom;
     }
+    kept?.move(start, end);
     for (const child of this.getChildren()) {
       const position = this.positions.get(child.id);
       if (this.shown.has(child) && (position === undefined || position < start || position >= end)) child.destroyRecursively();
@@ -168,8 +205,11 @@ export class ChangePreview extends BoxRenderable {
       const count = digitsOf(block);
       let existing = this.getRenderable(block.id);
       if (existing && (this.shown.get(existing) !== block || drawnDigits(existing) !== count)) {
-        if (block.update(existing, count)) this.shown.set(existing, block);
-        else { existing.destroyRecursively(); existing = undefined; }
+        const rewrapped = this.shown.get(existing) === block && !!block.gutter && grown.has(block.gutter);
+        if (block.update(existing, count)) {
+          this.shown.set(existing, block);
+          if (kept && rewrapped) this.measure(existing, block, width, count, assumed, kept.scroll, block === kept.block ? kept.row : undefined);
+        } else { existing.destroyRecursively(); existing = undefined; }
       }
       if (!existing) {
         const created = block.create(count);
@@ -195,26 +235,91 @@ export class ChangePreview extends BoxRenderable {
   // the viewport that is taller or shorter than assumed moves what is on screen by the difference, so the scroll moves by
   // as much and the view stays put. Whether it is above is decided now, not when it was created: new text is laid out at
   // the old text's scroll position, and a caller that then shows it from the top has nothing above to keep in place.
-  // Both the check and the move start from the scroll position before this frame's layout, which the lifecycle pass
-  // records after any scrollTo of the caller's. By the time this runs, the layout may already have clamped the scroll to
-  // shrunken content, and moving from there would take the same shrink off twice. Any other move since then, such as a
-  // drag selection's auto-scroll step, is kept: whatever the clamp alone does not explain moves the position too.
-  private measure(created: Renderable, block: Block, width: number, count: number, assumed: number, scroll: ScrollBoxRenderable | undefined) {
+  // A hunk whose gutter grew is laid out again at its new digits the same way, and blocks above the viewport rewrapped
+  // move the view as new ones do. The hunk at the top of the view instead keeps the row it showed there: that row's part
+  // of its line, at the index it has once the hunk's code has rewrapped, which happens after the hunk is resized.
+  private measure(created: Renderable, block: Block, width: number, count: number, assumed: number, scroll: ScrollBoxRenderable | undefined, row?: Row) {
     created.onSizeChange = () => {
       created.onSizeChange = undefined;
       const value = created.getLayout().height;
-      if (this.shown.get(created) !== block || !Number.isFinite(value)) return;
+      if (this.shown.get(created) !== block || drawnDigits(created) !== count || !Number.isFinite(value)) return;
       this.heights.set(block, { width, digits: count, value, measured: true });
-      if (scroll) {
-        const kept = this.anchor.top + this.anchor.shift;
-        const limit = Math.max(0, scroll.scrollHeight - scroll.viewport.height);
-        this.anchor.top += scroll.scrollTop - Math.max(0, Math.min(kept, limit));
-        const above = created.y - scroll.content.y < this.anchor.top + this.anchor.shift;
-        if (above && value !== assumed) scroll.scrollTop = this.anchor.top + (this.anchor.shift += value - assumed);
-      }
+      if (scroll && !row) this.hold(scroll, kept => created.y - scroll.content.y < kept && value !== assumed ? value - assumed : 0);
       // The block's real height can move the window, so the next frame works it out again.
       this.requestRender();
     };
+    if (!row || !scroll) return;
+    const code = created.findDescendantById(`${created.id}-left-code`);
+    if (!code) return;
+    const anchor = this.anchor;
+    const rewrapped = () => {
+      code.off("line-info-change", rewrapped);
+      if (this.anchor !== anchor || this.shown.get(created) !== block) return;
+      this.hold(scroll, () => rowNow(created, row, created.getLayout().height) - row.index);
+    };
+    code.on("line-info-change", rewrapped);
+  }
+
+  // Moves the scroll by what move returns, given the position this frame keeps, on top of what this frame has already
+  // moved it. Both start from the scroll position before this frame's layout, which the lifecycle pass records after any
+  // scrollTo of the caller's. By the time this runs, the layout may already have clamped the scroll to shrunken content,
+  // and moving from there would take the same shrink off twice. Any other move since then, such as a drag selection's
+  // auto-scroll step, is kept: whatever the clamp alone does not explain moves the position too.
+  private hold(scroll: ScrollBoxRenderable, move: (kept: number) => number) {
+    const limit = Math.max(0, scroll.scrollHeight - scroll.viewport.height);
+    this.anchor.top += scroll.scrollTop - Math.max(0, Math.min(this.anchor.last, limit));
+    this.anchor.shift += move(this.anchor.top + this.anchor.shift);
+    const kept = this.anchor.top + this.anchor.shift;
+    if (scroll.scrollTop !== Math.max(0, Math.min(kept, limit))) scroll.scrollTop = kept;
+    this.anchor.last = scroll.scrollTop;
+  }
+
+  // When a file's gutter grows, its hunks rewrap where they are, and the rows above the view change height. This keeps
+  // the row at the top of the view there: it moves the scroll by how much taller the blocks above that row's block are
+  // now, as far as this frame knows, and returns that block and row so that their layout can finish the move. Hunks
+  // already on screen are assumed to keep their heights until they are laid out again, so the window and the move agree;
+  // move, given the window, counts the ones that leave it at their estimates instead and moves the scroll.
+  private keepRows(scroll: ScrollBoxRenderable, top: number, width: number, grown: Set<Gutter>, height: (block: Block) => number) {
+    if (top < 0) return undefined;
+    const old = this.items.map(block => this.heights.get(block));
+    let index = 0, y = 0;
+    for (; index < this.items.length; index++) {
+      const known = old[index];
+      if (known?.width !== width) return undefined;
+      if (y + known.value > top) break;
+      y += known.value;
+    }
+    const assumed = new Map<Block, number>();
+    for (const child of this.getChildren()) {
+      const block = this.shown.get(child);
+      const known = block && this.heights.get(block);
+      if (!block?.gutter || !grown.has(block.gutter) || !known) continue;
+      assumed.set(block, known.value);
+      this.heights.set(block, { width, digits: block.gutter.digits, value: known.value, measured: false });
+    }
+    for (let at = 0; at < index; at++) this.anchor.shift += height(this.items[at]!) - old[at]!.value;
+    const block = this.items[index];
+    const child = block && this.getRenderable(block.id);
+    const row = child && this.shown.get(child) === block && block.gutter && grown.has(block.gutter) ? rowAt(child, top - y) : undefined;
+    const move = (start: number, end: number) => {
+      for (const [hunk, value] of assumed) {
+        const position = this.positions.get(hunk.id)!;
+        if (position >= start && position < end) continue;
+        this.heights.delete(hunk);
+        if (position < index) this.anchor.shift += height(hunk) - value;
+      }
+      if (this.anchor.shift) {
+        scroll.scrollTop = this.anchor.top + this.anchor.shift;
+        this.anchor.last = scroll.scrollTop;
+      }
+      // Setting the scroll before layout is clamped to the content as it was; a growth this frame lays out lets it go further.
+      const anchor = this.anchor;
+      this.onSizeChange = () => {
+        this.onSizeChange = undefined;
+        if (this.anchor === anchor) this.hold(scroll, () => 0);
+      };
+    };
+    return { scroll, block, row, move };
   }
 
   private scrollBox() {
