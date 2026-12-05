@@ -37,7 +37,26 @@ export class ActionOverlay extends BoxRenderable {
     this.body = new BoxRenderable(ctx, { id: `${id}-body`, marginBottom: 1, height: 0, flexGrow: 1, minHeight: 1, flexDirection: "column" });
     for (const child of [this.context, this.fields, this.feedback, this.body]) this.add(child);
     this.place(this.rows);
-    ctx.on("resize", () => this.place(this.rows));
+    ctx.on("resize", this.onWidths);
+    ctx.on("capabilities", this.onWidths);
+  }
+
+  /**
+   * The screen's size or the renderer's width method changed (the terminal's replies can change it after startup), so
+   * the overlay is placed again and the strings cut to its width are cut again.
+   */
+  private readonly onWidths = () => {
+    this.place(this.rows);
+    this.refit();
+  };
+
+  /** Cuts again the rows a subclass draws itself and cut to the overlay's width. */
+  protected refit() {}
+
+  protected override destroySelf() {
+    this.ctx.off("resize", this.onWidths);
+    this.ctx.off("capabilities", this.onWidths);
+    super.destroySelf();
   }
 
   /** The border title, cut with … to the placed width: OpenTUI drops a title that does not fit rather than cutting it. */
@@ -49,7 +68,7 @@ export class ActionOverlay extends BoxRenderable {
   private fitTitle() {
     const text = this.heading?.trim();
     // The border draws "─ " before the title and " ─" after it, inside its corners.
-    super.title = text ? ` ${fitText(text, Math.max(1, this.columns - 6))} ` : this.heading;
+    super.title = text ? ` ${fitText(text, Math.max(1, this.columns - 6), this.ctx.widthMethod)} ` : this.heading;
   }
 
   override get visible() { return super.visible; }

@@ -1,14 +1,72 @@
 import { expect, test } from "bun:test";
-import { createTestRenderer } from "@opentui/core/testing";
-import { BoxRenderable, RGBA, StyledText, fg } from "@opentui/core";
+import { createTestRenderer, setRendererCapabilities } from "@opentui/core/testing";
+import { BoxRenderable, RGBA, StyledText, TextRenderable, fg } from "@opentui/core";
 import { EllipsisText, fitText } from "../../src/ui/ellipsis-text";
+import { ActionOverlay } from "../../src/ui/action-overlay";
 import { homePath } from "../../src/app";
 
 test("fitText keeps the start and ends a cut with one ellipsis column", () => {
-  expect(fitText("Validate retry on network failures", 12)).toBe("Validate re…");
-  expect(fitText("fits", 4)).toBe("fits");
-  expect(fitText("日本語のテキスト", 7)).toBe("日本語…");
-  expect(fitText("anything", 0)).toBe("");
+  expect(fitText("Validate retry on network failures", 12, "unicode")).toBe("Validate re…");
+  expect(fitText("fits", 4, "unicode")).toBe("fits");
+  expect(fitText("日本語のテキスト", 7, "unicode")).toBe("日本語…");
+  expect(fitText("anything", 0, "unicode")).toBe("");
+  // A path keeps its end, where the file name is.
+  expect(fitText("src/revisions/revision-log.ts", 12, "unicode", "end")).toBe("…sion-log.ts");
+  expect(fitText("docs/日本語/読む.md", 9, "unicode", "end")).toBe("…/読む.md");
+});
+
+// Each fitted line must take exactly the width OpenTUI lays it out in, with the … in its last column. The last three
+// rows are where Bun.stringWidth measured differently: it counts a tab, a soft hyphen and a spacing mark such as
+// Devanagari visarga as no columns, so the cut came too late and the line ran past its width.
+test("fitText cuts where OpenTUI draws: wide emoji, one-cell symbols, invisible and odd-width code points", async () => {
+  const screen = await createTestRenderer({ width: 30, height: 8 });
+  try {
+    const cases: [text: string, fitted: string][] = [
+      ["fix 😀 the build", "fix 😀 th…"],
+      ["‼ urgent: retry", "‼ urgent:…"],
+      ["🗑 ⚛ trash atoms", "🗑 ⚛ trash…"],
+      ["zero\u200bwidth\u2060 joins", "zero\u200bwidth\u2060…"],
+      ["a\tb\tc defgh", "a\tb\tc d…"],
+      ["co\u00adoperate now", "co\u00adoperat…"],
+      ["dux\u0903 fourths", "dux\u0903 fourt…"],
+    ];
+    const rows = cases.map(([text]) => new TextRenderable(screen.renderer, { content: fitText(text, 10, screen.renderer.widthMethod) }));
+    for (const row of rows) screen.renderer.root.add(row);
+    await screen.renderOnce();
+    expect(rows.map(row => row.plainText)).toEqual(cases.map(([, fitted]) => fitted));
+    expect(rows.map(row => row.lineInfo.lineWidthCols[0])).toEqual(cases.map(() => 10));
+  } finally {
+    screen.renderer.destroy();
+  }
+});
+
+// Under wcwidth, which OpenTUI picks for xterm, Alacritty, GNOME Terminal and VS Code, an emoji with a skin tone takes
+// four columns; under unicode it takes two.
+test("fitText measures with the width method it is given", () => {
+  expect(fitText("ok 👍🏽 ship it", 8, "unicode")).toBe("ok 👍🏽 s…");
+  expect(fitText("ok 👍🏽 ship it", 8, "wcwidth")).toBe("ok 👍🏽…");
+});
+
+// The terminal's replies can change the renderer's width method after startup; strings the app cut itself are cut again.
+test("a change of width method cuts an overlay title again", async () => {
+  const screen = await createTestRenderer({ width: 30, height: 10 });
+  try {
+    setRendererCapabilities(screen.renderer, { unicode: "unicode" });
+    const overlay = new ActionOverlay(screen.renderer, "overlay");
+    screen.renderer.root.add(overlay);
+    // 30 columns, less the corners, the "─ " and " ─" beside the title and its own spaces, leaves 24.
+    overlay.title = "Describe 👍🏽👍🏽 ready to ship now";
+    const titleRow = () => screen.captureCharFrame().split("\n").find(line => line.includes("Describe"));
+    await screen.renderOnce();
+    expect(titleRow()).toContain(" Describe 👍🏽👍🏽 ready to … ");
+
+    screen.renderer.emit("capabilities", setRendererCapabilities(screen.renderer, { unicode: "wcwidth" }));
+    await screen.renderOnce();
+    expect(screen.renderer.widthMethod).toBe("wcwidth");
+    expect(titleRow()).toContain(" Describe 👍🏽👍🏽 ready… ");
+  } finally {
+    screen.renderer.destroy();
+  }
 });
 
 test("EllipsisText cuts at its own edge and at the edge of a clipping row, and grows back", async () => {
@@ -55,7 +113,7 @@ test("EllipsisText draws the … in the colour of the text it replaces", async (
   }
 });
 
-test("EllipsisText counts a tab as the two columns it is drawn in when colouring the …", async () => {
+test("EllipsisText measures a tab as the two columns it is drawn in when colouring the …", async () => {
   const screen = await createTestRenderer({ width: 20, height: 1 });
   const purple = RGBA.fromHex("#7540a0");
   try {

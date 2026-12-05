@@ -1,6 +1,17 @@
-import { BoxRenderable, ScrollBoxRenderable, TextRenderable, type OptimizedBuffer, type RenderContext, type Renderable, type TextOptions } from "@opentui/core";
+import { BoxRenderable, ScrollBoxRenderable, TextRenderable, measureEditText, type OptimizedBuffer, type RenderContext, type Renderable, type TextOptions, type WidthMethod } from "@opentui/core";
 
 export const ELLIPSIS = "…";
+
+/**
+ * The columns OpenTUI draws one line of text in, under `widthMethod`: the renderer's `widthMethod`, which it picks for
+ * the terminal and can change after startup, when the terminal's replies arrive (the renderer's `capabilities` event).
+ * Anything the app measures or fits itself goes through this, so it agrees with what OpenTUI draws: a tab takes two
+ * columns, and some symbols, emoji sequences and invisible code points take other widths than `Bun.stringWidth` gives
+ * them. Pass text without control characters (see `terminalText`), which the editor measure would count as `^X`.
+ */
+export function textWidth(text: string, widthMethod: WidthMethod): number {
+  return measureEditText(text, { widthMethod });
+}
 
 /** The screen column just past the area where `node` shows its children: inside its right border, or its scroll viewport. */
 function clipRight(node: Renderable) {
@@ -55,8 +66,7 @@ export class EllipsisText extends TextRenderable {
       for (const [index, part] of chunk.text.split("\n").entries()) {
         if (index > 0) { row++; start = 0; }
         if (row > line) return last;
-        // OpenTUI draws a tab two columns wide, where Bun.stringWidth counts none.
-        const width = Bun.stringWidth(part.replaceAll("\t", "  "));
+        const width = textWidth(part, this.ctx.widthMethod);
         if (row === line && width) {
           if (column < start + width) return chunk.fg ?? this.fg;
           last = chunk.fg ?? this.fg;
@@ -69,14 +79,23 @@ export class EllipsisText extends TextRenderable {
   }
 }
 
-/** Cuts a string to `width` terminal columns by the same rule, for widgets that draw their strings themselves. */
-export function fitText(text: string, width: number): string {
-  if (Bun.stringWidth(text) <= width) return text;
+/**
+ * Cuts a string to `width` terminal columns by the same rule, for widgets that draw their strings themselves. It
+ * measures with `widthMethod` (the renderer's), so a caller re-fits its strings when that changes. `keep: "end"` cuts
+ * the start instead, with the … first, for paths whose file name matters most.
+ */
+export function fitText(text: string, width: number, widthMethod: WidthMethod, keep: "start" | "end" = "start"): string {
+  if (textWidth(text, widthMethod) <= width) return text;
   if (width <= 0) return "";
-  let kept = "";
-  for (const { segment } of new Intl.Segmenter().segment(text)) {
-    if (Bun.stringWidth(kept + segment) > width - 1) break;
-    kept += segment;
+  // Each grapheme adds columns and never takes any away, so the longest part that fits is found by bisection over
+  // grapheme boundaries: a handful of measures, even for the long rows of a destination list.
+  const bounds = [0, ...[...new Intl.Segmenter().segment(text)].map(({ index, segment }) => index + segment.length)];
+  const part = (count: number) => keep === "start" ? text.slice(0, bounds[count]) : text.slice(bounds[bounds.length - 1 - count]);
+  let low = 0, high = bounds.length - 1;
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    if (textWidth(part(mid), widthMethod) <= width - 1) low = mid;
+    else high = mid - 1;
   }
-  return kept + ELLIPSIS;
+  return keep === "start" ? part(low) + ELLIPSIS : ELLIPSIS + part(low);
 }

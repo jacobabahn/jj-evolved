@@ -11,7 +11,7 @@ import { highlightJjText, revisionPrefixes } from "./ui/jj-highlighting";
 import { ChangePreview } from "./preview/change-preview";
 import {
   BorderChars, BoxRenderable, RendererControlState, TextAttributes, InputRenderable, ScrollBoxRenderable, SelectRenderable, StyledText,
-  TextRenderable, TextareaRenderable, bg, fg, type BorderSides, type CliRenderer, type KeyEvent, type TerminalColors,
+  TextRenderable, TextareaRenderable, bg, fg, type BorderSides, type CliRenderer, type KeyEvent, type TerminalColors, type WidthMethod,
 } from "@opentui/core";
 import { TreeComparisonView } from "./history/tree-comparison";
 import { ActionOverlay } from "./ui/action-overlay";
@@ -21,7 +21,7 @@ import { RevisionLog } from "./revisions/revision-log";
 import { FileList, statusLetter, type FileListState, type FileTargets } from "./revisions/file-list";
 import { Repository, fileHistoryRevset } from "./repository/repository";
 import { terminalText } from "./terminal-text";
-import { EllipsisText, fitText } from "./ui/ellipsis-text";
+import { EllipsisText, fitText, textWidth } from "./ui/ellipsis-text";
 import { homedir } from "node:os";
 import { isRealRemote, pushRoute, sameTarget, shortChangeId, rebaseTargets, rebaseTargetName, rebaseTargetText, type RebaseTarget, type InteractiveAction, type Mutation, type PreparedMutation, type Revision, type Snapshot, type Bookmark, type ChangedFile, type Remote, type RevsetAlias } from "./repository/model";
 
@@ -61,13 +61,13 @@ type FilesReturn = FileListState & { revision: Revision; files: ChangedFile[]; p
 
 const noRemotes = "No Git remotes are configured. Add one in your terminal with jj git remote add <name> <url>.";
 // How many rows `text` takes when wrapped at word boundaries to `width` columns.
-function wrappedLines(text: string, width: number) {
+function wrappedLines(text: string, width: number, widthMethod: WidthMethod) {
   let rows = 0;
   for (const line of text.split("\n")) {
     let used = 0;
     rows++;
     for (const word of line.split(" ")) {
-      const size = Bun.stringWidth(word);
+      const size = textWidth(word, widthMethod);
       if (used && used + 1 + size > width) { rows++; used = 0; }
       used = used ? used + 1 + size : size;
       while (used > width) { rows++; used -= width; }
@@ -80,7 +80,7 @@ function wrappedLines(text: string, width: number) {
  * the feedback rows, so the caret goes under the field, with jj's note beside it and the error on the next row; the
  * full text stays one key away. Other errors are shown as they are.
  */
-export function revsetErrorFeedback(text: string, query: string, indent = 0, width = Infinity) {
+export function revsetErrorFeedback(text: string, query: string, widthMethod: WidthMethod, indent = 0, width = Infinity) {
   const column = /--> 1:(\d+)/.exec(text)?.[1];
   const marker = /^\s*\|\s(\s*)(\^-*\^?)\s*$/m.exec(text);
   const mark = marker?.[2];
@@ -90,10 +90,10 @@ export function revsetErrorFeedback(text: string, query: string, indent = 0, wid
   const extra = note && !summary.endsWith(note) ? note : "";
   // jj counts characters; the field draws wide ones in two cells. A caret that would fall past the field's edge, where
   // the field scrolls, has nothing to point at, so the column goes into the message instead.
-  const at = indent + Bun.stringWidth([...query].slice(0, Number(column) - 1).join(""));
-  if (indent + Bun.stringWidth(query) > width || at + mark.length > width) return `${summary} at column ${column}${extra ? `: ${extra}` : ""}`;
+  const at = indent + textWidth([...query].slice(0, Number(column) - 1).join(""), widthMethod);
+  if (indent + textWidth(query, widthMethod) > width || at + mark.length > width) return `${summary} at column ${column}${extra ? `: ${extra}` : ""}`;
   const caret = `${" ".repeat(at)}${mark}`;
-  return `${caret}${extra ? fitText(` ${extra}`, width - Bun.stringWidth(caret)) : ""}\n${summary}`;
+  return `${caret}${extra ? fitText(` ${extra}`, width - textWidth(caret, widthMethod), widthMethod) : ""}\n${summary}`;
 }
 const menuActions = new Set<Action>(["edit", "new", "describe", "describeExternal", "rebase", "squash", "split", "git", "publish", "abandon", "files", "absorb", "evolution", "status", "undo", "loadMore"]);
 function helpSections(scopes: Record<Scope, Keybindings>): { title: string; rows: [string, string][] }[] {
@@ -413,7 +413,7 @@ export function createApp(renderer: CliRenderer, repository: Repository, theme: 
   // An error, or what a fetch or push reported, takes the room it needs and the revset gives way, as before. Other
   // messages, such as what a local action did, fit beside the revset and are cut with … instead.
   function fitMessage() {
-    const used = Bun.stringWidth(filter.plainText) + [searchStatus, fileFilterStatus].reduce((total, status) => total + (status.visible ? 2 + Bun.stringWidth(status.plainText) : 0), 0);
+    const used = textWidth(filter.plainText, renderer.widthMethod) + [searchStatus, fileFilterStatus].reduce((total, status) => total + (status.visible ? 2 + textWidth(status.plainText, renderer.widthMethod) : 0), 0);
     const wide = shownError || (remoteReport !== "" && shown === remoteReport);
     message.maxWidth = wide ? statusWidth() : Math.max(8, Math.min(statusWidth(), renderer.width - used - 2));
   }
@@ -428,14 +428,14 @@ export function createApp(renderer: CliRenderer, repository: Repository, theme: 
     const suffix = `  ${actionKeys("lastError")} full error`;
     const line = text.split("\n")[0] ?? "";
     const room = Math.max(8, statusWidth() - suffix.length);
-    return `${line.length > room ? `${line.slice(0, room - 1)}…` : line}${suffix}`;
+    return `${fitText(terminalText(line), room, renderer.widthMethod)}${suffix}`;
   }
   function report(text: string, error = false) {
     if (stopped) return;
     if (error) lastError = text;
     if (overlay.visible) {
       setMessage("");
-      overlay.report(error && prompt.kind === "revset" ? revsetErrorFeedback(text, input.value, Bun.stringWidth(promptGlyph.plainText), overlay.innerWidth) : text, error);
+      overlay.report(error && prompt.kind === "revset" ? revsetErrorFeedback(text, input.value, renderer.widthMethod, textWidth(promptGlyph.plainText, renderer.widthMethod), overlay.innerWidth) : text, error);
       // The overlay keeps what it shows as the last error; the full-error key shows jj's whole message.
       if (error) lastError = text;
       return;
@@ -460,11 +460,11 @@ export function createApp(renderer: CliRenderer, repository: Repository, theme: 
     // Actions a user has unbound drop out of the footer rather than reading "unbound".
     const bound = (items: Shortcut[] = []) => items.filter(([keys]) => !keys.includes("unbound"));
     const lines = shortcutLines().map(({ left, right }) => ({ left: bound(left), right: bound(right) }));
-    const signature = JSON.stringify([lines, renderer.width]);
+    const signature = JSON.stringify([lines, renderer.width, renderer.widthMethod]);
     if (footer?.signature === signature && footer.colors === colors) return;
     footer = { signature, colors };
     shortcuts.height = lines.length;
-    shortcuts.content = shortcutBar(lines, renderer.width, colors);
+    shortcuts.content = shortcutBar(lines, renderer.width, colors, renderer.widthMethod);
   }
   // A pair with one unbound half still shows the half that works; a fully unbound pair reads "unbound" and is dropped.
   function bothKeys(first: string, second: string) {
@@ -556,7 +556,7 @@ export function createApp(renderer: CliRenderer, repository: Repository, theme: 
     chooser.visible = false;
     overlay.context.visible = false;
     // The box fits the wrapped message: its lines, the border and the margin below them.
-    overlay.place(wrappedLines(text, overlay.innerWidth) + 3);
+    overlay.place(wrappedLines(text, overlay.innerWidth, renderer.widthMethod) + 3);
     // The message is the whole overlay, so it goes without a box of its own.
     overlayPreview.visible = true;
     overlayPreview.border = false;
@@ -1353,10 +1353,10 @@ export function createApp(renderer: CliRenderer, repository: Repository, theme: 
     const width = Math.max(0, ...prompt.all.map(choice => choice.key?.length ?? 0));
     // Every row is two lines, name and description. A header is drawn on its second line, so the blank line above
     // separates it from the group before rather than from its own first item.
-    chooser.options = prompt.choices.map(choice => choice.header ? { value: choice.name, name: "", description: fitText(terminalText(`── ${choice.name} ──`), room) } : {
+    chooser.options = prompt.choices.map(choice => choice.header ? { value: choice.name, name: "", description: fitText(terminalText(`── ${choice.name} ──`), room, renderer.widthMethod) } : {
       value: choice.name,
-      name: fitText(terminalText(width ? `${(choice.key ?? "").padEnd(width)}  ${choice.name}` : choice.name), room),
-      description: fitText(terminalText(width ? `${" ".repeat(width + 2)}${choice.description}` : choice.description), room),
+      name: fitText(terminalText(width ? `${(choice.key ?? "").padEnd(width)}  ${choice.name}` : choice.name), room, renderer.widthMethod),
+      description: fitText(terminalText(width ? `${" ".repeat(width + 2)}${choice.description}` : choice.description), room, renderer.widthMethod),
     });
   }
   function moveChoice(direction: 1 | -1) {
@@ -1582,8 +1582,7 @@ export function createApp(renderer: CliRenderer, repository: Repository, theme: 
   }
   function fitTitle(text: string, width: number, keepEnd = false) {
     text = terminalText(text).replace(/\n/g, " ");
-    const max = Math.max(6, width - 6);
-    return text.length <= max ? text : keepEnd ? `…${text.slice(text.length - max + 1)}` : `${text.slice(0, max - 1)}…`;
+    return fitText(text, Math.max(6, width - 6), renderer.widthMethod, keepEnd ? "end" : "start");
   }
   function paneWidth(total = renderer.width, previewVisible = preview.visible) { return previewVisible ? Math.max(26, Math.floor(total * 0.42)) : total; }
   function fileTitle(path: string, total = renderer.width) { return fitTitle(path, total - paneWidth(total, true), true); }
@@ -2190,6 +2189,15 @@ export function createApp(renderer: CliRenderer, repository: Repository, theme: 
     // The graph's new height is known once layout runs; the cap follows then, before the frame paints.
     if (prompt.kind === "files") list.afterLayout(() => { if (prompt.kind === "files") fileList.setMaxRows(maxFileRows()); });
   }
+  // The renderer picks its width method for the terminal, and can change it once the terminal's replies arrive. OpenTUI
+  // measures its own text again; the strings the app cut itself (titles, the status message, choices, the shortcut bar)
+  // are cut again here, as after a resize. Overlays cut their own titles and rows again.
+  let widthMethod = renderer.widthMethod;
+  function onCapabilities() {
+    if (renderer.widthMethod === widthMethod) return;
+    widthMethod = renderer.widthMethod;
+    onResize(renderer.width);
+  }
   // Arrow keys always move; the bound up/down keys move too.
   function moveKey(key: KeyEvent): -1 | 0 | 1 {
     return key.name === "down" || keyAction === "down" ? 1 : key.name === "up" || keyAction === "up" ? -1 : 0;
@@ -2521,6 +2529,7 @@ export function createApp(renderer: CliRenderer, repository: Repository, theme: 
     review.dispose();
     renderer.off("focus", onTerminalFocus);
     renderer.off("resize", onResize);
+    renderer.off("capabilities", onCapabilities);
     renderer.keyInput.off("keypress", onKey);
     list.off("selectionChanged", onSelection);
     fileList.off("selectionChanged", onFileSelection);
@@ -2551,6 +2560,7 @@ export function createApp(renderer: CliRenderer, repository: Repository, theme: 
   app.onMouse = event => { ++activity; noteInput(); list.handleDragMouse(event); };
   renderer.on("focus", onTerminalFocus);
   renderer.on("resize", onResize);
+  renderer.on("capabilities", onCapabilities);
   renderer.keyInput.on("keypress", onKey);
   list.on("selectionChanged", onSelection);
   fileList.on("selectionChanged", onFileSelection);
