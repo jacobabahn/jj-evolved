@@ -1602,7 +1602,7 @@ export function createApp(renderer: CliRenderer, repository: Repository, theme: 
       if (files.length) show(`No changed files match ${JSON.stringify(fileList.filter)}.`, "Changed files");
       return;
     }
-    await previews.load({ target: "main", title: fileTitle(file.path), loading: "Loading diff…", read: signal => repository.diff(revision, [file.path], { signal }), empty: `No differences in ${file.path}.`, key: `file ${revision.changeId} ${file.path}` });
+    await previews.load({ target: "main", title: () => fileTitle(file.path), loading: "Loading diff…", read: signal => repository.diff(revision, [file.path], { signal }), empty: `No differences in ${file.path}.`, key: `file ${revision.changeId} ${file.path}` });
   }
   // The files filter's place in the status row: its field while typed, then "/text  3 of 10 files" while it applies.
   function updateFileFilterStatus() {

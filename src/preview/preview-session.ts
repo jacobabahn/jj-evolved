@@ -4,7 +4,9 @@ import { terminalText } from "../terminal-text";
 export type PreviewContent = { text: string; title: string; target: "main" | "overlay"; keepScroll?: boolean };
 type PreviewRequest = {
   target: PreviewContent["target"];
-  title: string;
+  // A function is called each time the title is shown, so a title cut to the screen while the read was running, such
+  // as after a resize or a change of the renderer's width method, is not replaced by the cut from before.
+  title: string | (() => string);
   loading: string;
   // Aborted as soon as the preview moves on, so a read that is no longer wanted can stop instead of holding up later ones.
   read: (signal: AbortSignal) => Promise<string>;
@@ -33,11 +35,12 @@ export class PreviewSession {
     if (!this.disposed) this.render({ ...content, text: terminalText(content.text) });
   }
 
-  async load({ target, title, loading, read, prefix = "", empty = "", errorTitle = "Preview error", cached, delay = 0, key }: PreviewRequest) {
+  async load({ target, title: heading, loading, read, prefix = "", empty = "", errorTitle = "Preview error", cached, delay = 0, key }: PreviewRequest) {
     if (this.disposed) return;
+    const title = () => typeof heading === "string" ? heading : heading();
     const reload = key !== undefined && this.shown[target] === key ? { keepScroll: true } : {};
-    if (cached !== undefined) { this.show({ target, title, text: prefix + (cached.trim() ? cached : empty), ...reload }, key); return; }
-    if (reload.keepScroll) this.cancel(); else this.show({ target, title, text: prefix + loading }, key);
+    if (cached !== undefined) { this.show({ target, title: title(), text: prefix + (cached.trim() ? cached : empty), ...reload }, key); return; }
+    if (reload.keepScroll) this.cancel(); else this.show({ target, title: title(), text: prefix + loading }, key);
     const request = this.request;
     const reading = this.reading = new AbortController();
     if (delay > 0) {
@@ -47,7 +50,7 @@ export class PreviewSession {
     try {
       const text = await read(reading.signal);
       if (!this.disposed && request === this.request) {
-        this.render({ target, title, text: terminalText(prefix + (text.trim() ? text : empty)), ...reload });
+        this.render({ target, title: title(), text: terminalText(prefix + (text.trim() ? text : empty)), ...reload });
       }
     } catch (error) {
       if (!this.disposed && request === this.request) {
