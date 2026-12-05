@@ -48,14 +48,9 @@ test("search steps through matches in the order they appear in the graph", () =>
 
 // Stepping to a match beyond the loaded 200 revisions opens a context view around it. The order must not be taken from
 // that view, or the next step would put the revealed match first and loop between two matches.
+// The graph is built before the app opens. Built underneath it, an auto-refresh landing partway through moves the
+// selection to whatever revision is then at the selected row, and the screen no longer starts at "top".
 test("search keeps its order when a match beyond the loaded graph is revealed", () => withUiFixture("search-order-beyond", async ui => {
-  const steps: string[][] = [["new", "-m", "needle O1"]];
-  for (let i = 0; i < 45; i++) steps.push(["new", "-m", `fill a${i}`]);
-  steps.push(["new", "-m", "needle O2"]);
-  for (let i = 0; i < 205; i++) steps.push(["new", "-m", `fill b${i}`]);
-  steps.push(["new", "-m", "needle N1"], ["new", "-m", "fill c1"], ["new", "-m", "needle N2"], ["new", "-m", "top"]);
-  for (const args of steps) await ui.f.jj(...args);
-  ui.key("r", { ctrl: true });
   await ui.until("top");
   await ui.settled();
   const screen = () => ui.screen.captureCharFrame();
@@ -75,4 +70,14 @@ test("search keeps its order when a match beyond the loaded graph is revealed", 
     visited.push(`${selected()} ${screen().match(/\d of 4/)?.[0]}`);
   }
   expect(visited).toEqual(["needle N2 1 of 4", "needle N1 2 of 4", "needle O2 3 of 4", "needle O1 4 of 4", "needle N2 1 of 4"]);
-}, { theme: "dark" }), 120_000);
+}, {
+  theme: "dark",
+  prepare: async f => {
+    const steps: string[][] = [["new", "-m", "needle O1"]];
+    for (let i = 0; i < 45; i++) steps.push(["new", "-m", `fill a${i}`]);
+    steps.push(["new", "-m", "needle O2"]);
+    for (let i = 0; i < 205; i++) steps.push(["new", "-m", `fill b${i}`]);
+    steps.push(["new", "-m", "needle N1"], ["new", "-m", "fill c1"], ["new", "-m", "needle N2"], ["new", "-m", "top"]);
+    for (const args of steps) await f.jj(...args);
+  },
+}), 120_000);
