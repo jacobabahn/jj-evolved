@@ -16,15 +16,15 @@ for (const action of ["Rebase", "Squash"]) {
     await ui.until("No matching destinations");
     ui.key("RETURN");
     expect(ui.node("history-destination-search").focused).toBe(true);
-    ui.key("ESCAPE"); await Bun.sleep(60); await ui.until("/ search all destinations");
+    await ui.escape(); await ui.until("/ search all destinations");
     expect(ui.node("history-choices").focused).toBe(true);
     ui.key("/"); await ui.type("FEATURE");
     await ui.until("1 destination");
     const choices = ui.node("history-choices") as SelectRenderable;
     expect(choices.options[0]?.name).toContain("Initial feature");
-    ui.key("ESCAPE"); await Bun.sleep(60); ui.key("ESCAPE"); await Bun.sleep(60);
+    await ui.escape(); await ui.escape();
     await ui.until("Destination: Choose a revision");
-    ui.key("ESCAPE"); await Bun.sleep(60);
+    await ui.escape();
     expect(await ui.repo.operationId()).toBe(operation);
   }), 15_000);
 }
@@ -43,10 +43,10 @@ test("interactive destination picker searches full IDs and cancels without editi
   await ui.until("No matching destinations");
   ui.key("RETURN");
   expect(input.focused).toBe(true);
-  ui.key("ESCAPE"); await Bun.sleep(60);
+  await ui.escape();
   await ui.until("/ search all destinations");
   expect(ui.node("action-choices").focused).toBe(true);
-  ui.key("ESCAPE"); await Bun.sleep(60);
+  await ui.escape();
   expect(await ui.repo.operationId()).toBe(operation);
 }), 15_000);
 
@@ -105,15 +105,15 @@ test("the rebase form resolves a typed tag or revset, keeps the scope, and rejec
   ui.key("RETURN");
   await Bun.sleep(100);
   expect(ui.node("history-destination-search").focused).toBe(true);
-  ui.key("ESCAPE"); await Bun.sleep(60);
-  ui.key("ESCAPE"); await Bun.sleep(60);
+  await ui.escape();
+  await ui.escape();
   await ui.until("Scope: Change and descendants");
   expect(ui.screen.captureCharFrame()).toContain("Destination: Choose a revision");
   ui.key("RETURN"); await ui.until("/ search all destinations");
   // A tag is found by text, and jj resolves the same name exactly.
   ui.key("/"); await ui.type("release");
   expect(choices().options.map(option => option.name)).toEqual([expect.stringContaining("Initial feature")]);
-  ui.key("ESCAPE"); await Bun.sleep(60);
+  await ui.escape();
   // parents(@) matches no text, so an Enter right after typing must wait for jj to resolve it.
   ui.key("/"); await ui.type("parents(@)"); ui.key("RETURN");
   await ui.until("Preview ready");
@@ -179,8 +179,8 @@ test("the squash form keeps its file selection when the destination picker is ca
   await ui.until("/ search all destinations");
   ui.key("/"); await ui.type("Initial");
   await ui.until("1 destination");
-  ui.key("ESCAPE"); await Bun.sleep(60);
-  ui.key("ESCAPE"); await Bun.sleep(60);
+  await ui.escape();
+  await ui.escape();
   await ui.until("Files: 1 selected");
   expect(fields().options[0]?.name).toBe("Destination: Choose a revision");
   // Choose a destination this time; the selection is still the same file.

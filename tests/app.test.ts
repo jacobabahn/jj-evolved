@@ -5,6 +5,7 @@ import { createApp } from "../src/app";
 import { Repository } from "../src/repository/repository";
 import { jjuiBindings, legacyBindings, parseKeybindings, type Keybindings } from "../src/ui/keybindings";
 import { fixture } from "./fixture";
+import { pressEscape } from "../tooling/ui";
 
 async function setup(kittyKeyboard = false, bindings?: Keybindings) {
   const f = await fixture();
@@ -159,7 +160,7 @@ test("evolution menu and shortcut browse description patches without changing re
     t.screen.mockInput.pressKey("v");
     await t.until("Change evolution");
     expect(t.screen.captureCharFrame()).toContain("Esc close");
-    t.screen.mockInput.pressEscape();
+    await pressEscape(t.screen);
     expect(await t.repo.operationId()).toBe(operation);
   } finally { await t.cleanup(); }
 }, 15_000);
@@ -191,7 +192,7 @@ for (const close of [false, true]) test(`late evolution previews are ignored, ov
     await t.overlayReady("Change evolution");
     t.screen.mockInput.pressKey("j");
     await t.until("Selection preview");
-    if (close) t.screen.mockInput.pressEscape();
+    if (close) await pressEscape(t.screen);
     gate.resolve();
     await t.until(close ? "Change preview" : "Selection preview");
     await t.screen.waitForVisualIdle();
@@ -235,12 +236,10 @@ test("keyboard browsing, status, help, revsets and empty state at 80x24", async 
     await t.until("Working copy");
     t.screen.mockInput.pressKey("?");
     await t.until("Help · ");
-    t.screen.mockInput.pressEscape();
-    await Bun.sleep(50);
+    await pressEscape(t.screen);
     t.screen.mockInput.pressKey("L");
     await t.until("Esc cancel");
-    t.screen.mockInput.pressEscape();
-    await Bun.sleep(50);
+    await pressEscape(t.screen);
     await t.screen.renderOnce();
     expect(t.screen.captureCharFrame()).not.toContain("Esc cancel");
     t.screen.mockInput.pressKey("L");
@@ -360,15 +359,14 @@ test("invalid revset preserves history and cancelling description preserves mult
     await t.until("Failed to parse revset");
     expect(t.screen.captureCharFrame()).toContain(`revset: ${await t.repo.logRevset()}`);
     expect(t.screen.captureCharFrame()).toContain("Next change");
-    t.screen.mockInput.pressEscape();
-    await Bun.sleep(50);
+    await pressEscape(t.screen);
     await t.f.jj("describe", "-m", "First line\nSecond line");
     t.screen.mockInput.pressKey("r", { ctrl: true });
     await t.settled();
     t.screen.mockInput.pressEnter();
     await t.until("Enter newline");
     expect((t.screen.renderer.root.findDescendantById("description-input") as TextareaRenderable).plainText).toBe("First line\nSecond line");
-    t.screen.mockInput.pressEscape();
+    await pressEscape(t.screen);
     expect((await t.repo.snapshot("@")).revisions[0]?.description).toContain("Second line");
   } finally { await t.cleanup(); }
 }, 15_000);
@@ -493,8 +491,7 @@ test("action menu creates and renames a bookmark, then undo recovers the old nam
     await t.overlayReady("Operation history");
     t.screen.mockInput.pressEnter();
     await t.until("Restore this operation");
-    t.screen.mockInput.pressEscape();
-    await Bun.sleep(50);
+    await pressEscape(t.screen);
   } finally { await t.cleanup(); }
 }, 15_000);
 
@@ -994,7 +991,7 @@ test("bookmark click, same-change drop, outside drop, Escape and right drag do n
       const button = mode === "right" ? 2 : 0;
       await t.screen.mockMouse.pressDown(badge.x + 2, badge.y, button);
       await t.screen.mockMouse.emitMouseEvent("drag", badge.x + 3, badge.y, button);
-      if (mode === "escape") t.screen.mockInput.pressEscape();
+      if (mode === "escape") await pressEscape(t.screen);
       const x = mode === "outside" ? 90 : mode === "same" ? badge.x + 3 : target.x + 2;
       const y = mode === "same" ? badge.y : target.y;
       await t.screen.mockMouse.release(x, y, button);
@@ -1265,7 +1262,7 @@ test("change clicks, invalid drops, Escape and cancelled previews do not rebase"
       const button = mode === "right" ? 2 : 0;
       await t.screen.mockMouse.pressDown(x, badge.y, button);
       await t.screen.mockMouse.emitMouseEvent("drag", x + 1, badge.y, button);
-      if (mode === "escape") t.screen.mockInput.pressEscape();
+      if (mode === "escape") await pressEscape(t.screen);
       await t.screen.mockMouse.release(mode === "outside" ? 90 : x, mode === "same" ? badge.y : target.y, button);
       await t.screen.renderOnce();
       expect(t.screen.captureCharFrame()).not.toContain("Review before applying");
@@ -1488,8 +1485,7 @@ for (const kitty of [false, true]) {
       t.screen.mockInput.pressEnter();
       await t.until("Enter newline");
       expect(editor.plainText).toBe("Title\n\nFirst paragraph\nSecond line");
-      t.screen.mockInput.pressEscape();
-      await Bun.sleep(30);
+      await pressEscape(t.screen);
       expect(editor.visible).toBe(false);
       t.screen.mockInput.pressEnter();
       await t.until("Enter newline");
@@ -1498,8 +1494,7 @@ for (const kitty of [false, true]) {
       await t.until("Unsaved changes");
       expect(editor.visible).toBe(true);
       expect(editor.plainText).toBe("Title\n\nFirst paragraph\nSecond lineDiscard this");
-      t.screen.mockInput.pressEscape();
-      await Bun.sleep(30);
+      await pressEscape(t.screen);
       expect(editor.visible).toBe(false);
       expect((await t.repo.snapshot("@")).revisions[0]?.description).toBe("Title\n\nFirst paragraph\nSecond line\n");
     } finally { await t.cleanup(); }
@@ -1562,8 +1557,7 @@ test("preview toggle expands the graph, keeps focus visible, and preserves selec
     expect(pane.visible).toBe(false);
     t.screen.mockInput.pressEscape();
     await t.until("Unsaved changes");
-    t.screen.mockInput.pressEscape();
-    await Bun.sleep(50);
+    await pressEscape(t.screen);
     expect(pane.visible).toBe(false);
     t.screen.resize(80, 24);
     await t.screen.renderOnce();
@@ -1571,8 +1565,7 @@ test("preview toggle expands the graph, keeps focus visible, and preserves selec
     t.screen.mockInput.pressKey("?");
     await t.until("Help · ");
     expect(pane.visible).toBe(false);
-    t.screen.mockInput.pressEscape();
-    await Bun.sleep(50);
+    await pressEscape(t.screen);
     for (const key of ["w", "d"]) {
       t.screen.mockInput.pressKey(key);
       await t.screen.renderOnce();
@@ -1717,8 +1710,7 @@ test("focus preserves help and defers refresh while a filtered target is tempora
     await Bun.sleep(50);
     await t.screen.renderOnce();
     expect(t.screen.captureCharFrame()).toContain("Help · ");
-    t.screen.mockInput.pressEscape();
-    await Bun.sleep(50);
+    await pressEscape(t.screen);
     t.screen.mockInput.pressKey("L");
     await t.prompt("@");
     t.screen.mockInput.pressKey("[");
