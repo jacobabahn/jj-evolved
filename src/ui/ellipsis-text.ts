@@ -90,12 +90,14 @@ export function fitText(text: string, width: number, widthMethod: WidthMethod, k
   // Each grapheme adds columns and never takes any away, so the longest part that fits is found by bisection over
   // grapheme boundaries: a handful of measures, even for the long rows of a destination list.
   const bounds = [0, ...[...new Intl.Segmenter().segment(text)].map(({ index, segment }) => index + segment.length)];
-  const part = (count: number) => keep === "start" ? text.slice(0, bounds[count]) : text.slice(bounds[bounds.length - 1 - count]);
+  // The … is measured with the part it joins: a code point at the cut, such as a variation selector, can change how
+  // wide the two are together.
+  const cut = (count: number) => keep === "start" ? text.slice(0, bounds[count]) + ELLIPSIS : ELLIPSIS + text.slice(bounds[bounds.length - 1 - count]);
   let low = 0, high = bounds.length - 1;
   while (low < high) {
     const mid = Math.ceil((low + high) / 2);
-    if (textWidth(part(mid), widthMethod) <= width - 1) low = mid;
+    if (textWidth(cut(mid), widthMethod) <= width) low = mid;
     else high = mid - 1;
   }
-  return keep === "start" ? part(low) + ELLIPSIS : ELLIPSIS + part(low);
+  return cut(low);
 }
