@@ -24,7 +24,10 @@ export const themes = {
     operator: RGBA.defaultForeground(), hunk: RGBA.fromIndex(12),
     addedBg: RGBA.defaultBackground(), removedBg: RGBA.defaultBackground(), added: RGBA.fromIndex(2), mode: RGBA.fromIndex(3),
     addedGutter: RGBA.fromIndex(2), removedGutter: RGBA.fromIndex(1), addedSign: RGBA.defaultForeground(), removedSign: RGBA.defaultForeground(),
-    selection: RGBA.fromIndex(7), selectionText: RGBA.fromIndex(0),
+    // Until the terminal reports its colours, nothing says whether its background is light or dark, so the band is a
+    // saturated palette colour that stands out on either, and differs from the menus' blue. Reported colours replace
+    // it with the terminal's own foreground and background, see withTerminalTints.
+    selection: RGBA.fromIndex(5), selectionText: RGBA.fromIndex(15),
   },
   dark: darkTheme,
   light: {
@@ -105,13 +108,17 @@ const contextThemes = new WeakMap<RenderContext, { selected: Theme; resolved: Th
 const contextTerminalColors = new WeakMap<RenderContext, TerminalColors>();
 
 // The terminal palette has no faint shades, so the selection band mixes the terminal's reported background toward
-// its foreground, and diff line tints toward its green and red. A terminal that does not report its colors keeps
-// the thin cursor bar and untinted lines beside the gutter.
+// its foreground, and diff line tints toward its green and red. Text dragged over with the mouse swaps the reported
+// foreground and background, like inverse video: on a light or a dark terminal alike it stands out from the screen
+// and from every tint, which are all much closer to the background. A terminal that does not report its colors keeps
+// the thin cursor bar, untinted lines beside the gutter, and the theme's palette colours for mouse selections.
 function withTerminalTints(theme: Theme, colors: TerminalColors | undefined): Theme {
   const background = colors?.defaultBackground, foreground = colors?.defaultForeground;
   const red = colors?.palette[1], green = colors?.palette[2];
   if (theme !== themes.terminal || !background) return theme;
-  const band = foreground ? { graphSelected: mix(background, foreground, 0.15) } : {};
+  const band = foreground
+    ? { graphSelected: mix(background, foreground, 0.15), selection: hexToRgb(foreground), selectionText: hexToRgb(background) }
+    : {};
   const tints = red && green ? { addedBg: mix(background, green, 0.2), removedBg: mix(background, red, 0.2) } : {};
   return foreground || (red && green) ? { ...theme, ...band, ...tints } : theme;
 }

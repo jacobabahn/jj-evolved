@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { TextRenderable, DiffRenderable, RGBA, parseColor, type ColorInput, type TerminalColors } from "@opentui/core";
+import { TextRenderable, DiffRenderable, RGBA, hexToRgb, parseColor, type ColorInput, type TerminalColors } from "@opentui/core";
 import { join } from "node:path";
 import { createTestRenderer } from "@opentui/core/testing";
 import { ActionOverlay } from "../../src/ui/action-overlay";
@@ -204,22 +204,71 @@ function contrast(a: RGBA, b: RGBA) {
 // of menus and the bookmark field.
 const selectionBackdrops = ["bg", "panel", "addedBg", "removedBg", "selected", "graphSelected"] as const;
 
-for (const name of themeNames) {
+// The terminal theme's colours are palette slots and the terminal's own defaults, so its tests below check them as
+// a terminal with a given palette paints them.
+for (const name of themeNames.filter(name => name !== "terminal")) {
   test(`${name} mouse selections are readable and stand out from what they cover`, () => {
     const theme = themes[name];
     const band = parseColor(theme.selection), text = parseColor(theme.selectionText);
-    if (band.intent !== "rgb" || text.intent !== "rgb") {
-      // The terminal theme selects with palette colours, black on white, which the terminal decides; its menus select
-      // in blue and its bookmark field sits on the terminal's background or a tint of it.
-      expect([band.slot, text.slot]).toEqual([7, 0]);
-      for (const backdrop of selectionBackdrops) expect({ backdrop, color: parseColor(theme[backdrop]) }).not.toEqual({ backdrop, color: band });
-      return;
-    }
+    expect([band.intent, text.intent]).toEqual(["rgb", "rgb"]);
     expect(contrast(text, band)).toBeGreaterThanOrEqual(4.5);
     for (const backdrop of selectionBackdrops) {
       expect({ backdrop, contrast: contrast(band, parseColor(theme[backdrop])) >= 1.3 }).toEqual({ backdrop, contrast: true });
     }
   });
+}
+
+// Solarized's published colours in its terminal palette order, and the backgrounds and foregrounds of its light and
+// dark variants, which share the palette. Colour 7 sits next to the light background.
+const solarized = ["#073642", "#dc322f", "#859900", "#b58900", "#268bd2", "#d33682", "#2aa198", "#eee8d5",
+  "#002b36", "#cb4b16", "#586e75", "#657b83", "#839496", "#6c71c4", "#93a1a1", "#fdf6e3"];
+const terminalPalettes = {
+  "Solarized Light": { palette: solarized, defaultBackground: "#fdf6e3", defaultForeground: "#657b83" },
+  "Solarized Dark": { palette: solarized, defaultBackground: "#002b36", defaultForeground: "#839496" },
+} as unknown as Record<string, TerminalColors & { defaultBackground: string; defaultForeground: string }>;
+
+// A terminal theme colour as a terminal with `colors` paints it: a palette slot from its palette, and the terminal's
+// own default from its background, or its foreground for text.
+function painted(color: ColorInput, colors: TerminalColors, role: "background" | "text") {
+  const parsed = parseColor(color);
+  if (parsed.intent === "indexed") return hexToRgb(colors.palette[parsed.slot]!);
+  if (parsed.intent === "default") return hexToRgb((role === "text" ? colors.defaultForeground : colors.defaultBackground)!);
+  return parsed;
+}
+
+// The terminal theme's mouse selection, on a light and a dark terminal, as each terminal paints it. A terminal that
+// reports its colours selects in its own foreground and background; one that reports nothing selects in palette
+// colours, which must not assume a dark background.
+for (const [name, colors] of Object.entries(terminalPalettes)) {
+  for (const reported of [true, false]) {
+    test(`terminal theme mouse selections stand out on ${name} ${reported ? "when it reports its colours" : "when nothing is reported"}`, async () => {
+      const screen = await createTestRenderer({ width: 40, height: 10 });
+      try {
+        setTheme(screen.renderer, themes.terminal);
+        if (reported) setTerminalColors(screen.renderer, colors);
+        const theme = getTheme(screen.renderer);
+        const band = painted(theme.selection, colors, "background"), text = painted(theme.selectionText, colors, "text");
+        const backdrops: [string, RGBA][] = (["bg", "panel", "graphSelected", "addedBg", "removedBg"] as const)
+          .map(backdrop => [backdrop, painted(theme[backdrop], colors, "background")]);
+        if (reported) {
+          // Inverse video: the text is as readable as the terminal's own.
+          expect([band, text]).toEqual([hexToRgb(colors.defaultForeground), hexToRgb(colors.defaultBackground)]);
+          const tint = matchTint(screen.renderer);
+          if (!tint) throw new Error("Missing search match tint");
+          backdrops.push(["search match", tint]);
+        } else {
+          expect(contrast(text, band)).toBeGreaterThanOrEqual(4);
+        }
+        for (const [backdrop, color] of backdrops) {
+          expect({ backdrop, contrast: contrast(band, color) >= 3 }).toEqual({ backdrop, contrast: true });
+        }
+        // Menus select in blue, which every Solarized accent matches in lightness, so the band differs in hue.
+        expect(band).not.toEqual(painted(theme.selected, colors, "background"));
+      } finally {
+        screen.renderer.destroy();
+      }
+    });
+  }
 }
 
 // Without its own colours, a mouse selection inverts its cells, which on the terminal's own background can be black text
@@ -246,10 +295,15 @@ test("text selected with the mouse takes the theme's selection colours, and foll
   await ui.selectText("console.log");
   expect(renderer.getSelection()?.getSelectedText()).toBe("console.log");
   expectPainted("console.log", themes.terminal, themes.terminal.addedBg);
-  // The terminal theme's tints arrive with the terminal's colours; the selection keeps the theme's colours.
+  // The terminal theme's tints arrive with the terminal's colours, and the selection swaps its foreground and
+  // background.
   renderer.emit("palette", { palette: ["#000000", "#ff0000", "#00ff00"], defaultBackground: "#000000", defaultForeground: "#ffffff" } as TerminalColors);
   expectSelection(getTheme(renderer));
-  expectSelection(themes.terminal);
+  expect([renderer.selectionBg, renderer.selectionFg]).toEqual([RGBA.fromInts(255, 255, 255), RGBA.fromInts(0, 0, 0)]);
+  // Applying the reported colours repaints the app, which drops the selection; select again once it has.
+  await ui.screen.renderOnce();
+  await ui.selectText("console.log");
+  expectPainted("console.log", getTheme(renderer), getTheme(renderer).addedBg);
   ui.key("t");
   ui.key("j");
   await ui.until("Previewing Dark");
