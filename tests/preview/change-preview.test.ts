@@ -520,12 +520,12 @@ test("a hunk that word wrapping makes taller than estimated widens its file's gu
 // Finding 1 and 2 of BP-26's review: 20 hunks whose 43 columns of code fit one row beside a 2-digit gutter, then a hunk of
 // 40 lines that word wrapping breaks into 3 rows each at 50 columns. Measured, that hunk's 121 rows need a 3-digit gutter,
 // which leaves the code 42 columns wide, and every short hunk rewraps to 2 rows a line.
-const growingFile = (first = "A0old") => "diff --git a/p.md b/p.md\n--- a/p.md\n+++ b/p.md\n"
+const growingFile = (first = "A0old") => "diff --git a/p.txt b/p.txt\n--- a/p.txt\n+++ b/p.txt\n"
   + Array.from({ length: 20 }, (_, index) => `@@ -${index + 10},1 +${index + 10},1 @@\n-${(index ? `A${index}old` : first).padEnd(43, "x")}\n+${`A${index}new`.padEnd(43, "x")}\n`).join("")
   + "@@ -50,40 +50,1 @@\n" + Array.from({ length: 40 }, (_, index) => `-${`W${index}`.padEnd(4)}${"x".repeat(26)} ${"y".repeat(30)} ${"z".repeat(20)}\n`).join("")
   + "+END\n";
 // The column a short hunk's code starts in, or undefined when none is on screen.
-const codeColumn = (rows: string[]) => rows.map(row => row.search(/A\d+(?:old|new)/)).find(column => column >= 0);
+const codeColumn = (rows: string[]) => rows.map(row => row.search(/A\d+(?:old|new)|W\d+ /)).find(column => column >= 0);
 
 test("scrolling a row at a time moves the view one row while a hunk further down widens its file's gutter", async () => {
   const { screen, box, close } = await scrolled(growingFile(), { width: 50, height: 20 });
@@ -572,3 +572,28 @@ test("a reload that keeps the hunk which widened a file's gutter draws the file 
     }
   } finally { close(); }
 }, 30_000);
+
+test("a reload that changes the hunk which widened a file's gutter keeps the view where it was", async () => {
+  // Wherever the view is: among the short hunks with the long one off screen, with the long one only in the window, or
+  // inside it. Its first line, above the view, changes, so its height is unknown until it is laid out again.
+  for (const top of [30, 80, 110, 150]) {
+    const { screen, box, preview, close } = await scrolled(growingFile(), { width: 50, height: 20 });
+    try {
+      for (let step = 0; step < 100; step++) {
+        box.scrollBy(1);
+        await screen.renderOnce();
+      }
+      box.scrollTo(top);
+      await screen.renderOnce();
+      await screen.renderOnce();
+      const rows = visible(screen);
+      expect({ top, column: codeColumn(rows) }).toEqual({ top, column: 7 });
+      preview.content = growingFile().replace("-W0  x", "-W0! x");
+      for (let frame = 0; frame < 4; frame++) {
+        await screen.renderOnce();
+        expect({ top, frame, scrolled: box.scrollTop }).toEqual({ top, frame, scrolled: top });
+        expect(visible(screen)).toEqual(rows);
+      }
+    } finally { close(); }
+  }
+}, 60_000);

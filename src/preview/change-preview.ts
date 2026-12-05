@@ -14,8 +14,10 @@ type Block = {
 };
 // The hunks of a file share one gutter, so their code starts in the same column. opentui sizes a gutter's digits to the
 // larger of its largest line number and its count of rows, wrapped rows included, so the digits a file needs depend on the
-// width: digits is the count at width, and only grows while the width stays the same. shape is the file's text.
-type Gutter = { shape: string; lines: number; hunks: Block[]; width: number; digits: number };
+// width: digits is the count at width, and only grows while the width stays the same. shape is the file's text. A reload
+// of the file keeps its digits at that width as floor; laid is the digits its hunks were last laid out with.
+type Digits = { width: number; digits: number };
+type Gutter = { shape: string; lines: number; hunks: Block[]; width: number; digits: number; floor?: Digits; laid?: Digits };
 type Height = { width: number; digits: number; value: number; measured: boolean };
 // A row of a hunk: its index among the hunk's rows, and the line of the hunk it shows with how many rows of that line
 // come before it.
@@ -106,7 +108,7 @@ export class ChangePreview extends BoxRenderable {
     this.content = content;
     // Only blocks near the viewport have renderables; two spacers stand in for the rest. It runs before every layout, so
     // scrolling, resizing and new text all move the window.
-    this.onLifecyclePass = () => { this.layoutWindow(); };
+    this.onLifecyclePass = () => { this.layoutWindow(true); };
   }
 
   get content() { return this.value; }
@@ -122,13 +124,18 @@ export class ChangePreview extends BoxRenderable {
       const old = previous.get(block.id);
       const height = old && this.heights.get(old);
       if (old && height?.measured && old.shape === block.shape) this.heights.set(block, height);
-      // A file whose text is unchanged keeps the digits its gutter grew to, so a reload draws it as before.
-      if (block.gutter && old?.gutter?.shape === block.gutter.shape) Object.assign(block.gutter, { width: old.gutter.width, digits: old.gutter.digits });
+      // A file whose text is unchanged keeps the digits its gutter grew to, so a reload draws it as before. A file that
+      // keeps one of its hunks is the same file reloaded, and its gutter doesn't start below the digits it had at that
+      // width: the hunk that made it grow may have changed, and is only measured again once it is laid out, if ever.
+      if (!block.gutter || !old?.gutter) continue;
+      if (old.gutter.shape === block.gutter.shape) Object.assign(block.gutter, { width: old.gutter.width, digits: old.gutter.digits, laid: old.gutter.laid });
+      else if (old.shape === block.shape && old.gutter.width >= 0) Object.assign(block.gutter, { floor: { width: old.gutter.width, digits: old.gutter.digits }, laid: old.gutter.laid });
     }
-    this.layoutWindow();
+    this.layoutWindow(false);
   }
 
-  private layoutWindow() {
+  // laying is whether a layout follows before the next call: the lifecycle pass's call, and not the content setter's.
+  private layoutWindow(laying: boolean) {
     const laidOut = this.getLayout().width;
     const width = laidOut > 0 ? Math.round(laidOut) : this.ctx.width;
     let changed = false;
@@ -153,13 +160,10 @@ export class ChangePreview extends BoxRenderable {
       const gutter = block.gutter;
       if (!gutter || settled.has(gutter)) return gutter?.digits ?? 0;
       settled.add(gutter);
-      const from = gutter.width === width ? gutter.digits : undefined;
-      // A hunk measured at some digits that needs at least as many for its rows keeps the gutter from starting below them,
-      // so that height stays valid: a reload of a file that keeps the hunk which made its gutter grow draws it as before.
-      if (from === undefined) Object.assign(gutter, { width, digits: Math.max(gutter.lines, ...gutter.hunks.map(hunk => {
-        const known = this.heights.get(hunk);
-        return known?.measured && known.width === width && digits(known.value) >= known.digits ? known.digits : 0;
-      })) });
+      // Growth counts from the digits the hunks were last laid out with, not from ones the content setter's call chose
+      // before any layout.
+      const from = gutter.laid?.width === width ? gutter.laid.digits : undefined;
+      if (gutter.width !== width) Object.assign(gutter, { width, digits: Math.max(gutter.lines, gutter.floor?.width === width ? gutter.floor.digits : 0) });
       // More digits leave the code narrower, and wrapping it can take more rows and so more digits. The count only grows
       // and the rows are finite, so this ends.
       for (let need = gutter.digits; ; gutter.digits = need) {
@@ -228,6 +232,7 @@ export class ChangePreview extends BoxRenderable {
     if (this.spaced[0] !== before) this.above.height = this.spaced[0] = before;
     if (this.spaced[1] !== after) this.below.height = this.spaced[1] = after;
     // A child laid out at a new height can move the window, so the next frame checks again until heights settle.
+    if (laying) for (const gutter of settled) gutter.laid = { width, digits: gutter.digits };
     if (changed) this.requestRender();
   }
 
