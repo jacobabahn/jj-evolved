@@ -5,6 +5,7 @@ import { createApp } from "../src/app";
 import { Repository } from "../src/repository/repository";
 import { RevisionLog } from "../src/revisions/revision-log";
 import { fixture } from "./fixture";
+import { pressEscape } from "../tooling/ui";
 
 async function setup(prepare: (f: Awaited<ReturnType<typeof fixture>>) => Promise<void> = async () => {}) {
   const f = await fixture();
@@ -74,8 +75,7 @@ test("search previews, wraps, cancels and clears without changing the revset or 
     expect(searching).toContain("Esc cancel");
     expect(searching).toContain("┃*");
     expect(t.list().getSelectedIndex()).not.toBe(original);
-    t.screen.mockInput.pressEscape();
-    await Bun.sleep(80);
+    await pressEscape(t.screen);
     await t.until("Change preview");
     expect(t.list().getSelectedIndex()).toBe(original);
     await t.search("change");
@@ -91,8 +91,7 @@ test("search previews, wraps, cancels and clears without changing the revset or 
     expect(t.list().getSelectedIndex()).toBe(original);
     t.screen.mockInput.pressEscape();
     expect(await t.until("1 of 1")).toContain("' \" match");
-    t.screen.mockInput.pressEscape();
-    await Bun.sleep(80);
+    await pressEscape(t.screen);
     const frame = await t.until("revset: @ | parents(@)");
     expect(frame).not.toContain("/change");
     expect(frame).toContain("/ search");
@@ -176,8 +175,7 @@ test("search finds history beyond 200 loaded rows and returns to the original vi
     try {
       await t.search("0000000000000000");
       await started.promise;
-      t.screen.mockInput.pressEscape();
-      await Bun.sleep(80);
+      await pressEscape(t.screen);
       gate.resolve();
       await Bun.sleep(150);
       const cancelled = await t.until("Filler 201");
@@ -229,8 +227,7 @@ test("children include all branches and empty ancestry leaves selection unchange
     const chooser = t.screen.renderer.root.findDescendantById("action-choices");
     if (!(chooser instanceof SelectRenderable)) throw new Error("Missing chooser");
     expect(chooser.options).toHaveLength(2);
-    t.screen.mockInput.pressEscape();
-    await Bun.sleep(80);
+    await pressEscape(t.screen);
     expect(t.list().getSelectedIndex()).toBe(0);
     t.screen.mockInput.pressKey("@");
     await t.until("temporary view");

@@ -116,9 +116,7 @@ test("marks survive filtering by literal text, and leaving clears the filter bef
   for (const key of ["ESCAPE", "h", "ARROW_LEFT"]) {
     await filterBy(ui, "star");
     expect(visibleRows(ui)).toHaveLength(1);
-    ui.key(key);
-    // A lone Escape reaches the app after the terminal parser's escape delay.
-    if (key === "ESCAPE") await Bun.sleep(60);
+    if (key === "ESCAPE") await ui.escape(); else ui.key(key);
     await ui.settled();
     expect(visibleRows(ui)).toHaveLength(6);
     expect(await frame(ui)).not.toContain("of 6 files");
