@@ -200,7 +200,7 @@ export class HistoryForm extends ActionOverlay {
       const choosing = this.draft.kind === "rebase" && this.target !== "onto" ? ` for ${this.boundaryName(boundary).toLowerCase()}` : "";
       const render = (matches: Revision[], status = `${matches.length} destinations${choosing}`) => {
         this.mode = { kind: "destination", revisions: matches, boundary };
-        this.choices.options = matches.map(item => ({ name: this.fit(`${item.changeId.slice(0, 8)} ${terminalText(item.description.split("\n")[0] || "(no description)")}`), description: "" }));
+        this.choices.options = this.destinationRows(matches);
         this.choices.setSelectedIndex(0);
         this.report(status, !matches.length);
       };
@@ -255,9 +255,21 @@ export class HistoryForm extends ActionOverlay {
     ];
   }
 
+  private destinationRows(revisions: Revision[]) {
+    return revisions.map(item => ({ name: this.fit(`${item.changeId.slice(0, 8)} ${terminalText(item.description.split("\n")[0] || "(no description)")}`), description: "" }));
+  }
+
   // The list draws its rows itself, after a column of padding and the "▶ " indicator, so they are cut here by the
   // same rule as other text.
-  private fit(text: string) { return fitText(text, this.innerWidth - 3); }
+  private fit(text: string) { return fitText(text, this.innerWidth - 3, this.ctx.widthMethod); }
+
+  protected override refit() {
+    if (this.mode.kind !== "destination" && this.mode.kind !== "files") return;
+    const selected = this.choices.getSelectedIndex();
+    if (this.mode.kind === "destination") this.choices.options = this.destinationRows(this.mode.revisions);
+    else this.renderFiles();
+    this.choices.setSelectedIndex(selected);
+  }
 
   private choose() {
     const index = this.choices.getSelectedIndex();

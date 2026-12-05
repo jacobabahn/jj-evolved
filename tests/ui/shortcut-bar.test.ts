@@ -23,7 +23,7 @@ test("key lists follow the pair rule and space apart labels that already list se
 });
 
 test("shortcuts drop from the end of the left group while the right group stays pinned", () => {
-  const bar = shortcutBar([{ left: [["j/k", "move"], ["L", "revset"], ["/", "search"]], right: [["Esc", "cancel"]] }], 30, themes.dark);
+  const bar = shortcutBar([{ left: [["j/k", "move"], ["L", "revset"], ["/", "search"]], right: [["Esc", "cancel"]] }], 30, themes.dark, "unicode");
   expect(text(bar)).toBe("j/k move  L revset  Esc cancel");
-  expect(text(shortcutBar([{ left: [["j/k", "move"]], right: [["Esc", "cancel"]] }], 30, themes.dark))).toBe(`j/k move${" ".repeat(12)}Esc cancel`);
+  expect(text(shortcutBar([{ left: [["j/k", "move"]], right: [["Esc", "cancel"]] }], 30, themes.dark, "unicode"))).toBe(`j/k move${" ".repeat(12)}Esc cancel`);
 });

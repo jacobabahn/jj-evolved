@@ -8,14 +8,14 @@ const syntaxError = "Error: Failed to parse revset: Syntax error\nCaused by:  --
 
 test("a revset syntax error points at its column under the field, with jj's note and the error", () => {
   const query = "bookmarks(main) | foo(";
-  expect(revsetErrorFeedback(syntaxError, query, 2, 76)).toBe(`${" ".repeat(24)}^--- expected <strict_identifier> or <expression>\nFailed to parse revset: Syntax error`);
+  expect(revsetErrorFeedback(syntaxError, query, "unicode", 2, 76)).toBe(`${" ".repeat(24)}^--- expected <strict_identifier> or <expression>\nFailed to parse revset: Syntax error`);
   // The note is cut to the caret's row, so the error line below it always shows.
-  expect(revsetErrorFeedback(syntaxError, query, 2, 40)).toBe(`${" ".repeat(24)}^--- expected <…\nFailed to parse revset: Syntax error`);
+  expect(revsetErrorFeedback(syntaxError, query, "unicode", 2, 40)).toBe(`${" ".repeat(24)}^--- expected <…\nFailed to parse revset: Syntax error`);
   // jj counts characters; wide ones take two cells in the field.
-  expect(revsetErrorFeedback(syntaxError.replace("1:23", "1:5"), "日本語 | foo(", 0, 76).split("\n")[0]).toMatch(/^ {7}\^---/);
+  expect(revsetErrorFeedback(syntaxError.replace("1:23", "1:5"), "日本語 | foo(", "unicode", 0, 76).split("\n")[0]).toMatch(/^ {7}\^---/);
   // A query wider than the field scrolls, so the column goes into the message.
-  expect(revsetErrorFeedback(syntaxError, `${"x".repeat(90)}(`, 2, 76)).toBe("Failed to parse revset: Syntax error at column 23: expected <strict_identifier> or <expression>");
-  expect(revsetErrorFeedback("Error: Revision `nope` doesn't exist", "nope")).toBe("Error: Revision `nope` doesn't exist");
+  expect(revsetErrorFeedback(syntaxError, `${"x".repeat(90)}(`, "unicode", 2, 76)).toBe("Failed to parse revset: Syntax error at column 23: expected <strict_identifier> or <expression>");
+  expect(revsetErrorFeedback("Error: Revision `nope` doesn't exist", "nope", "unicode")).toBe("Error: Revision `nope` doesn't exist");
 });
 
 test("the revset prompt opens on the active revset, and typing replaces it while moving the cursor keeps it", () => withUiFixture("revset-prefill", async ui => {

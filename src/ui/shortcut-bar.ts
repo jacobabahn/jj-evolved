@@ -1,13 +1,12 @@
-import { StyledText, bold, fg, type TextChunk } from "@opentui/core";
+import { StyledText, bold, fg, type TextChunk, type WidthMethod } from "@opentui/core";
 import type { Theme } from "./theme";
+import { textWidth } from "./ellipsis-text";
 
 export type Shortcut = readonly [keys: string, label: string];
 // Shortcuts are listed in priority order; those that do not fit the width are dropped from the end.
 export type ShortcutLine = { left: Shortcut[]; right?: Shortcut[] };
 
 const gap = "  ";
-const width = ([keys, label]: Shortcut) => keys.length + 1 + label.length;
-const span = (items: Shortcut[]) => items.reduce((total, item, index) => total + width(item) + (index ? gap.length : 0), 0);
 
 // Keys read badly with a slash between punctuation (`'/"`), so all-punctuation keys are separated by a space;
 // other keys, ctrl keys included, are joined with a slash (`^D/^U`, `Esc/?`). A label that already lists several
@@ -21,7 +20,10 @@ export function keyPair(first: string, second: string) {
   return joinKeys([first, second]);
 }
 
-export function shortcutBar(lines: ShortcutLine[], columns: number, colors: Theme): StyledText {
+// Measured with the renderer's width method, so the caller paints the bar again when that changes.
+export function shortcutBar(lines: ShortcutLine[], columns: number, colors: Theme, widthMethod: WidthMethod): StyledText {
+  const width = ([keys, label]: Shortcut) => textWidth(`${keys} ${label}`, widthMethod);
+  const span = (items: Shortcut[]) => items.reduce((total, item, index) => total + width(item) + (index ? gap.length : 0), 0);
   const chunks: TextChunk[] = [];
   const pairs = (items: Shortcut[]) => items.flatMap(([keys, label], index) => [
     ...(index ? [fg(colors.muted)(gap)] : []), bold(fg(colors.accent)(keys)), fg(colors.muted)(` ${label}`),
