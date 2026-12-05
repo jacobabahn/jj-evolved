@@ -240,8 +240,7 @@ test("80-column revset completion types, cycles, applies, cancels and preserves 
   await Bun.sleep(20);
   expect(ui.screen.captureCharFrame()).toContain("revset: main");
   expect(input.value).toBe("does_not_exist");
-  ui.key("ESCAPE");
-  await Bun.sleep(80);
+  await ui.escape();
   await ui.until("revset: main");
   expect(ui.screen.renderer.root.findDescendantById("action-overlay")?.visible).toBe(false);
   expect(await ui.repo.operationId()).toBe(operation);

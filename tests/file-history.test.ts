@@ -13,8 +13,7 @@ const log = (ui: Ui) => ui.node("revisions") as unknown as { revisions: Revision
 const shown = (ui: Ui) => log(ui).revisions.map(revision => revision.description.trim());
 const selected = (ui: Ui) => log(ui).revisions[log(ui).getSelectedIndex()]?.description.trim();
 
-// A lone Escape reaches the app after the terminal parser's escape delay.
-async function escape(ui: Ui) { ui.key("ESCAPE"); await Bun.sleep(60); await ui.settled(); }
+async function escape(ui: Ui) { await ui.escape(); await ui.settled(); }
 async function highlight(ui: Ui, path: string) {
   for (const key of ["k", "j"]) {
     for (let step = 0; step < 20 && files(ui).selectedFile?.path !== path; step++) {

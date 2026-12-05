@@ -24,7 +24,7 @@ test("a prefix key waits for the rest of its sequence instead of running an acti
   ui.key("t");
   await ui.until("Theme");
   expect(overlayOpen(ui)).toBe(true);
-  ui.key("ESCAPE"); await Bun.sleep(60);
+  await ui.escape();
   expect(overlayOpen(ui)).toBe(false);
   // A key that finishes no sequence is swallowed: j does not move the selection.
   ui.key("g"); ui.key("j");
@@ -39,7 +39,7 @@ test("a prefix key waits for the rest of its sequence instead of running an acti
   ui.key("g"); ui.key("g");
   await ui.until("Fetch");
   expect(overlayOpen(ui)).toBe(true);
-  ui.key("ESCAPE"); await Bun.sleep(60);
+  await ui.escape();
   // Help lists the sequences.
   ui.key("?");
   await ui.until("Help · custom keys");
@@ -95,7 +95,7 @@ test("prompt bindings complete and save while every typed character still reache
   ui.key("t", { ctrl: true }); await ui.settled();
   expect(input.value).toBe("feature");
   expect(footer(ui)).toContain("^T/Shift-Tab complete");
-  ui.key("ESCAPE"); await Bun.sleep(60);
+  await ui.escape();
   // The description editor saves on the two-key sequence ^X ^S. Letters, including x and s, are typed as text.
   const revision = (await ui.repo.snapshot("@")).revisions[0]!;
   ui.key("RETURN");

@@ -129,10 +129,10 @@ test("help opened from the files view during a refresh returns to up-to-date fil
   // Help hides the graph, so give the refresh time to land underneath it.
   await Bun.sleep(1500);
   await ui.settled();
-  ui.key("ESCAPE");
-  await Bun.sleep(1500);
-  await ui.settled();
-  const frame = ui.screen.captureCharFrame();
+  await ui.escape();
+  // The files view loads its list, then the highlighted file's diff, again once help closes.
+  await ui.until("A hello.txt");
+  const frame = await ui.until("hello from jj-evolved");
   expect(frame).toContain("Initial feature reworded");
   expect(frame).toContain("▾");
   expect(frame).toContain("A hello.txt");
