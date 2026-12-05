@@ -5,7 +5,7 @@ import { createTestRenderer } from "@opentui/core/testing";
 import { ActionOverlay } from "../../src/ui/action-overlay";
 import { ChangePreview } from "../../src/preview/change-preview";
 import { getTheme, hasSelectionBand, matchTint, setTerminalColors, setTheme, themes, themeNames, type Theme } from "../../src/ui/theme";
-import { withUiFixture } from "../../tooling/ui";
+import { pressEscape, withUiFixture } from "../../tooling/ui";
 
 test("terminal defaults retain terminal color intent", () => {
   expect(themes.terminal.bg.intent).toBe("default");
@@ -140,9 +140,12 @@ test("the theme picker previews, cancels and saves without changing the selected
       expect(screen.renderer.root.findDescendantById("revisions")).toBe(log);
       screen.mockInput.pressKey("j");
     }
-    screen.mockInput.pressEscape();
-    await screen.waitForVisualIdle();
+    // Escape restores the theme as it closes the picker, so the first frame after it is already in the terminal theme.
+    await pressEscape(screen);
     expect(getTheme(screen.renderer)).toBe(themes.terminal);
+    await screen.renderOnce();
+    expect(root.backgroundColor).toEqual(parseColor(themes.terminal.bg));
+    expect(screen.captureCharFrame()).not.toContain("Theme preview");
     expect(screen.captureCharFrame().split("\n").find(line => line.includes("┃"))).toBe(before);
     expect(saved).toEqual([]);
     screen.mockInput.pressKey("t");
@@ -155,8 +158,7 @@ test("the theme picker previews, cancels and saves without changing the selected
     screen.mockInput.pressKey("t");
     expect(chooser.getSelectedOption()?.name).toBe("Gruvbox Dark  (current)");
     screen.mockInput.pressKey("j");
-    screen.mockInput.pressEscape();
-    await screen.waitForVisualIdle();
+    await pressEscape(screen);
     expect(getTheme(screen.renderer)).toBe(themes.gruvbox);
   } finally {
     app.stop();
@@ -179,12 +181,7 @@ test("failed theme saves stay in the picker and Escape restores the previous the
     screen.mockInput.pressEnter();
     await screen.waitForVisualIdle();
     expect(screen.captureCharFrame()).toContain("Read-only config");
-    screen.mockInput.pressEscape();
-    await screen.waitForVisualIdle();
-    for (let attempt = 0; attempt < 30 && getTheme(screen.renderer) !== themes.light; attempt++) {
-      await Bun.sleep(10);
-      await screen.renderOnce();
-    }
+    await pressEscape(screen);
     expect(getTheme(screen.renderer)).toBe(themes.light);
   } finally {
     app.stop();

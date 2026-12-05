@@ -48,6 +48,28 @@ export function withoutTerminalHandover(renderer: CliRenderer) {
   return renderer;
 }
 
+/**
+ * Presses Escape and resolves once the renderer has handed the key to its listeners, the app's among them. A lone ESC
+ * byte may begin an escape sequence, so unless the terminal speaks the Kitty keyboard protocol OpenTUI's input parser
+ * holds it until its escape timeout, some 20 ms, and delivers it from a timer that `waitForVisualIdle()` does not wait
+ * for. Nothing renders between the key's delivery and this promise settling, so what a test checks right after it is
+ * what the next frame shows.
+ */
+export function pressEscape(screen: { renderer: CliRenderer; mockInput: MockInput }, timeoutMs = 1000) {
+  const { keyInput } = screen.renderer;
+  return new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => { keyInput.off("keypress", onKey); reject(new Error(`Escape was not delivered within ${timeoutMs} ms`)); }, timeoutMs);
+    function onKey(key: { name: string }) {
+      if (key.name !== "escape") return;
+      clearTimeout(timer);
+      keyInput.off("keypress", onKey);
+      resolve();
+    }
+    keyInput.on("keypress", onKey);
+    screen.mockInput.pressEscape();
+  });
+}
+
 export async function createUiFixture(options: FixtureOptions = {}) {
   const f = await fixture();
   try {
