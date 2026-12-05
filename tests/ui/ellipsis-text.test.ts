@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { createTestRenderer, setRendererCapabilities } from "@opentui/core/testing";
 import { BoxRenderable, RGBA, StyledText, TextRenderable, fg } from "@opentui/core";
-import { EllipsisText, fitText } from "../../src/ui/ellipsis-text";
+import { EllipsisText, fitText, textWidth } from "../../src/ui/ellipsis-text";
 import { ActionOverlay } from "../../src/ui/action-overlay";
 import { homePath } from "../../src/app";
 
@@ -13,6 +13,14 @@ test("fitText keeps the start and ends a cut with one ellipsis column", () => {
   // A path keeps its end, where the file name is.
   expect(fitText("src/revisions/revision-log.ts", 12, "unicode", "end")).toBe("…sion-log.ts");
   expect(fitText("docs/日本語/読む.md", 9, "unicode", "end")).toBe("…/読む.md");
+  // A soft hyphen followed by a variation selector is two columns alone, but the selector joins a … put before it.
+  for (const keep of ["start", "end"] as const) {
+    for (const method of ["unicode", "wcwidth", "unicode-wide"] as const) {
+      for (const text of ["notes/draft\u00ad\ufe0fplan.md", "a\t\ufe0fb\u0903c\u00ad\ufe0fd", "dux\u0903 four"]) {
+        for (let width = 1; width <= 12; width++) expect(textWidth(fitText(text, width, method, keep), method)).toBeLessThanOrEqual(width);
+      }
+    }
+  }
 });
 
 // Each fitted line must take exactly the width OpenTUI lays it out in, with the … in its last column. The last three
@@ -47,9 +55,23 @@ test("fitText measures with the width method it is given", () => {
   expect(fitText("ok 👍🏽 ship it", 8, "wcwidth")).toBe("ok 👍🏽…");
 });
 
+// A test renderer's native session picks its width method from the terminal the tests run in, and draws by it whatever
+// the renderer's capabilities say. This one is pinned to unicode, so the drawn title can be compared under any terminal.
+async function unicodeRenderer(width: number, height: number) {
+  const saved = { force: process.env.OPENTUI_FORCE_UNICODE, wcwidth: process.env.OPENTUI_FORCE_WCWIDTH };
+  process.env.OPENTUI_FORCE_UNICODE = "1";
+  delete process.env.OPENTUI_FORCE_WCWIDTH;
+  try {
+    return await createTestRenderer({ width, height });
+  } finally {
+    if (saved.force === undefined) delete process.env.OPENTUI_FORCE_UNICODE; else process.env.OPENTUI_FORCE_UNICODE = saved.force;
+    if (saved.wcwidth !== undefined) process.env.OPENTUI_FORCE_WCWIDTH = saved.wcwidth;
+  }
+}
+
 // The terminal's replies can change the renderer's width method after startup; strings the app cut itself are cut again.
 test("a change of width method cuts an overlay title again", async () => {
-  const screen = await createTestRenderer({ width: 30, height: 10 });
+  const screen = await unicodeRenderer(30, 10);
   try {
     setRendererCapabilities(screen.renderer, { unicode: "unicode" });
     const overlay = new ActionOverlay(screen.renderer, "overlay");
