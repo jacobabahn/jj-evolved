@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { createTestRenderer, setRendererCapabilities } from "@opentui/core/testing";
 import { BoxRenderable, RGBA, StyledText, TextRenderable, fg } from "@opentui/core";
-import { EllipsisText, fitText, textWidth } from "../../src/ui/ellipsis-text";
+import { EllipsisText, fitText, padText, textWidth } from "../../src/ui/ellipsis-text";
 import { ActionOverlay } from "../../src/ui/action-overlay";
 import { homePath } from "../../src/app";
 
@@ -53,6 +53,18 @@ test("fitText cuts where OpenTUI draws: wide emoji, one-cell symbols, invisible 
 test("fitText measures with the width method it is given", () => {
   expect(fitText("ok 👍🏽 ship it", 8, "unicode")).toBe("ok 👍🏽 s…");
   expect(fitText("ok 👍🏽 ship it", 8, "wcwidth")).toBe("ok 👍🏽…");
+});
+
+test("padText fills exactly the columns it is given: padded by drawn width, cut past it", () => {
+  expect(padText("main", 6, "unicode")).toBe("main  ");
+  expect(padText("日本", 6, "unicode")).toBe("日本  ");
+  expect(padText("e\u0301", 3, "unicode")).toBe("e\u0301  ");
+  expect(padText("日本語のテキスト", 7, "unicode")).toBe("日本語…");
+  // A wide character that would straddle the cut leaves a column, which is padded.
+  expect(padText("日本語のテキスト", 8, "unicode")).toBe("日本語… ");
+  // An emoji with a skin tone is two columns under unicode and four under wcwidth.
+  expect(padText("ok 👍🏽", 8, "unicode")).toBe("ok 👍🏽   ");
+  expect(padText("ok 👍🏽", 8, "wcwidth")).toBe("ok 👍🏽 ");
 });
 
 // A test renderer's native session picks its width method from the terminal the tests run in, and draws by it whatever

@@ -4,10 +4,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { InputRenderable } from "@opentui/core";
 import { revsetCompletions, applyCompletion, bookmarkNameCompletions, historyCompletions } from "../src/revisions/revset-completion";
-import { fileRevsetHistory, recordRevset, revsetHistoryLimit, type RevsetHistoryStore } from "../src/revisions/revset-history";
+import { fileRevsetHistory, memoryRevsetHistory, recordRevset, revsetHistoryLimit, type RevsetHistoryStore } from "../src/revisions/revset-history";
 import { Repository } from "../src/repository/repository";
+import { fitText, textWidth } from "../src/ui/ellipsis-text";
 import { fixture } from "./fixture";
-import { createUiFixture } from "../tooling/ui";
+import { createUiFixture, pressEscape, type UiFixture } from "../tooling/ui";
 const target = "c".repeat(40);
 const list = ["main", "map", "release-", "feature/topic"].map(name => ({ name, remote: "", targets: [target], conflict: false }));
 list.push({ name: "main", remote: "origin", targets: [target], conflict: false });
@@ -288,6 +289,54 @@ test("arrow keys choose aliases, tags and signatures as you type; reopening offe
   await ui.until("recent");
   ui.key("ARROW_DOWN"); expect(input.value).toBe("zz_initial");
   ui.key("ESCAPE");
+});
+
+// The screen column each drawn row's `detail` starts at, from the drawn spans, which say how many columns each takes.
+function detailColumns(ui: UiFixture, detail: RegExp) {
+  return ui.screen.captureSpans().lines.flatMap(line => {
+    let column = 0;
+    for (const span of line.spans) {
+      const at = span.text.search(detail);
+      // What comes before the detail in its span is spaces, one column each.
+      if (at >= 0) return [column + at];
+      column += span.width;
+    }
+    return [];
+  });
+}
+
+// A wide character takes two columns and a combining mark none, so a label padded to its length pushed its detail out
+// of line with the other rows.
+test("completion rows line up their details whatever columns the labels take, and cut a label past 36", async () => {
+  const long = `description("${"wide".repeat(8)}日本")`;
+  await using ui = await createUiFixture({ width: 80, height: 24,
+    revsetHistory: memoryRevsetHistory(['description("日本")', 'description("e\u0301")', "@-", long]),
+    prepare: async f => {
+      await f.jj("bookmark", "create", "y日本", "-r", "@");
+      await f.jj("bookmark", "create", '"y🚀"', "-r", "@");
+      await f.jj("bookmark", "create", '"ye\u0301"', "-r", "@");
+      await f.jj("bookmark", "create", "yab", "-r", "@");
+    } });
+  ui.key("L");
+  await ui.until("4 recent revsets");
+  // The label column is 36 wide, the longest label being cut to it, after the two columns of the "> " marker.
+  expect(detailColumns(ui, /recent$/)).toEqual([1 + 2 + 36 + 2, 41, 41, 41]);
+  expect(ui.screen.captureCharFrame()).toContain(`${fitText(long, 36, ui.screen.renderer.widthMethod)}  recent`);
+  await pressEscape(ui.screen);
+  await ui.until("j/k move");
+
+  ui.key("j");
+  await ui.settled();
+  ui.key("B");
+  await ui.until("Set bookmark ─");
+  await ui.type("y");
+  await ui.until("yab");
+  const columns = detailColumns(ui, /move from/);
+  expect(columns).toHaveLength(4);
+  expect(new Set(columns).size).toBe(1);
+  // The names follow the lanes and a space; "y🚀" and "y日本" are the widest, five columns each, then a space either side.
+  const row = ui.screen.captureCharFrame().split("\n").find(line => line.includes(" yab "))!;
+  expect(columns[0]).toBe(textWidth(row.slice(0, row.indexOf(" yab ")), ui.screen.renderer.widthMethod) + 1 + 5 + 2);
 });
 
 test("help lists the revset completion keys in prompt notation", async () => {
