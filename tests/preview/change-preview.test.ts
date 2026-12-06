@@ -479,8 +479,8 @@ test("hunks across a digit boundary are estimated at the height they wrap to", a
   }
 }, 30_000);
 
-test("a hunk whose wrapped rows need another digit widens every gutter of its file, and a resize narrows them again", async () => {
-  // Lines 1-3, whose changed lines wrap into 5 rows each in 45 columns: 12 rows, which opentui numbers with 2 digits.
+test("a hunk that wraps into 10 rows or more keeps its file's gutter at the digits of its line numbers, whatever the width", async () => {
+  // Lines 1-3, whose changed lines wrap into 5 rows each in 44 columns: 12 rows, which opentui would number with 2 digits.
   const long = (side: string) => `${side}2`.padEnd(200, "x");
   const text = `diff --git a/short.md b/short.md\n--- a/short.md\n+++ b/short.md\n@@ -1,3 +1,3 @@\n context1\n-${long("old")}\n+${long("new")}\n context3\n`
     + "@@ -8,1 +8,1 @@\n-old8\n+new8\n";
@@ -492,9 +492,9 @@ test("a hunk whose wrapped rows need another digit widens every gutter of its fi
   };
   try {
     await screen.renderOnce();
-    expect([column("context1"), column("old2"), column("old8"), column("new8")]).toEqual([6, 6, 6, 6]);
+    expect([column("context1"), column("old2"), column("old8"), column("new8")]).toEqual([5, 5, 5, 5]);
     expect(box.scrollHeight).toBe(3 + 1 + 12 + 1 + 2);
-    // At 300 columns nothing wraps, and one digit is enough again.
+    // At 300 columns nothing wraps.
     screen.resize(300, 30);
     await screen.renderOnce();
     await screen.renderOnce();
@@ -503,56 +503,61 @@ test("a hunk whose wrapped rows need another digit widens every gutter of its fi
   } finally { close(); }
 }, 20_000);
 
-test("a hunk that word wrapping makes taller than estimated widens its file's gutters once it is measured", async () => {
-  // 87 columns that fit 2 rows of 44 by characters but break into 3 at their spaces: the hunk's 9 estimated rows are 12.
-  const words = `${"x".repeat(40)} ${"y".repeat(40)} zzzzz`;
-  const text = `diff --git a/words.md b/words.md\n--- a/words.md\n+++ b/words.md\n@@ -1,5 +1,3 @@\n context1\n-${words}\n-${words}\n-${words}\n+short\n context5\n`
-    + "@@ -9,1 +7,1 @@\n-old9\n+new9\n";
-  const { screen, box, close } = await scrolled(text, { width: 50, height: 30 });
-  const column = (text: string) => visible(screen).find(line => line.includes(text))?.indexOf(text);
-  try {
-    await screen.waitForVisualIdle();
-    expect([column("context1"), column("short"), column("old9"), column("new9")]).toEqual([6, 6, 6, 6]);
-    expect(box.scrollHeight).toBe(3 + 1 + 12 + 1 + 2);
-  } finally { close(); }
-}, 20_000);
-
-// Finding 1 and 2 of BP-26's review: 20 hunks whose 43 columns of code fit one row beside a 2-digit gutter, then a hunk of
-// 40 lines that word wrapping breaks into 3 rows each at 50 columns. Measured, that hunk's 121 rows need a 3-digit gutter,
-// which leaves the code 42 columns wide, and every short hunk rewraps to 2 rows a line.
-const growingFile = (first = "A0old") => "diff --git a/p.txt b/p.txt\n--- a/p.txt\n+++ b/p.txt\n"
+// 20 hunks whose 43 columns of code fit one row beside a 2-digit gutter at 50 columns, then a hunk of 40 lines that word
+// wrapping breaks into 3 rows each, which estimates by characters put at 2. Its 121 rows would take a third digit if
+// opentui counted them. Like jj's, the header has an index line, whose second hash changes with every edit.
+const growingFile = ({ first = "A0old", long = "W0  ", hash = "2222222222" } = {}) => `diff --git a/p.txt b/p.txt\nindex 1111111111..${hash} 100644\n--- a/p.txt\n+++ b/p.txt\n`
   + Array.from({ length: 20 }, (_, index) => `@@ -${index + 10},1 +${index + 10},1 @@\n-${(index ? `A${index}old` : first).padEnd(43, "x")}\n+${`A${index}new`.padEnd(43, "x")}\n`).join("")
-  + "@@ -50,40 +50,1 @@\n" + Array.from({ length: 40 }, (_, index) => `-${`W${index}`.padEnd(4)}${"x".repeat(26)} ${"y".repeat(30)} ${"z".repeat(20)}\n`).join("")
+  + "@@ -50,40 +50,1 @@\n" + Array.from({ length: 40 }, (_, index) => `-${index ? `W${index}`.padEnd(4) : long}${"x".repeat(26)} ${"y".repeat(30)} ${"z".repeat(20)}\n`).join("")
   + "+END\n";
-// The column a short hunk's code starts in, or undefined when none is on screen.
+const growingHeight = 4 + 20 * 3 + 1 + 121;
+// The column a hunk's code starts in, or undefined when none is on screen.
 const codeColumn = (rows: string[]) => rows.map(row => row.search(/A\d+(?:old|new)|W\d+ /)).find(column => column >= 0);
 
-test("scrolling a row at a time moves the view one row while a hunk further down widens its file's gutter", async () => {
+test("scrolling a row at a time moves the view one row past a hunk that wraps into more rows than estimated", async () => {
   const { screen, box, close } = await scrolled(growingFile(), { width: 50, height: 20 });
-  // A row without its run of x, which differs when the row is wrapped at a different width.
-  const line = (row: string) => row.trim().replace(/x+$/, "");
   try {
     let before = visible(screen);
-    const columns: number[] = [];
-    for (let step = 0; step < 40; step++) {
+    for (let step = 0; step < 100; step++) {
       box.scrollBy(1);
       await screen.renderOnce();
       const after = visible(screen);
-      // The row below the top moves up to it. The rows under it are the same unless the hunks on screen rewrapped.
-      expect({ step, top: line(after[0]!) }).toEqual({ step, top: line(before[1]!) });
-      if (codeColumn(after) === codeColumn(before)) expect(after.slice(0, 19)).toEqual(before.slice(1, 20));
-      columns.push(codeColumn(after) ?? 0);
+      expect({ step, rows: after.slice(0, 19) }).toEqual({ step, rows: before.slice(1, 20) });
+      expect({ step, column: codeColumn(after) }).toEqual({ step, column: 6 });
       before = after;
     }
-    // The gutter grew from 2 digits to 3 on the way down.
-    expect(columns[0]).toBe(6);
-    expect(columns.at(-1)).toBe(7);
-    expect(box.scrollHeight).toBe(3 + 20 * 5 + 1 + 121);
+    expect(box.scrollHeight).toBe(growingHeight);
   } finally { close(); }
 }, 30_000);
 
-test("a reload that keeps the hunk which widened a file's gutter draws the file as before", async () => {
-  const { screen, box, preview, close } = await scrolled(growingFile(), { width: 50, height: 20 });
+test("a reload of a file whose index line changed keeps the view where it was, whichever hunk was edited", async () => {
+  // The first short hunk is above the view; the long hunk is below it, in the window, or the view is inside it.
+  for (const top of [30, 80, 110, 150]) {
+    for (const edit of [{ first: "A0OLD" }, { long: "W0! " }]) {
+      const { screen, box, preview, close } = await scrolled(growingFile(), { width: 50, height: 20 });
+      try {
+        for (let step = 0; step < 100; step++) {
+          box.scrollBy(1);
+          await screen.renderOnce();
+        }
+        box.scrollTo(top);
+        await screen.renderOnce();
+        await screen.renderOnce();
+        const rows = visible(screen);
+        expect({ top, height: box.scrollHeight }).toEqual({ top, height: growingHeight });
+        preview.content = growingFile({ ...edit, hash: "3333333333" });
+        for (let frame = 0; frame < 4; frame++) {
+          await screen.renderOnce();
+          expect({ top, edit, frame, scrolled: box.scrollTop, height: box.scrollHeight }).toEqual({ top, edit, frame, scrolled: top, height: growingHeight });
+          expect(visible(screen)).toEqual(rows);
+        }
+      } finally { close(); }
+    }
+  }
+}, 60_000);
+
+test("a resize there and back leaves a file's gutter and the view where they began", async () => {
+  const { screen, box, close } = await scrolled(growingFile(), { width: 50, height: 20 });
   try {
     for (let step = 0; step < 100; step++) {
       box.scrollBy(1);
@@ -560,40 +565,18 @@ test("a reload that keeps the hunk which widened a file's gutter draws the file 
     }
     box.scrollTo(30);
     await screen.renderOnce();
-    const frame = screen.captureCharFrame();
-    expect(codeColumn(visible(screen))).toBe(7);
-    expect(box.scrollHeight).toBe(3 + 20 * 5 + 1 + 121);
-    // The first hunk, above the view, changes; the 40-line hunk that needed the third digit does not.
-    preview.content = growingFile("A0OLD");
-    for (let frameIndex = 0; frameIndex < 4; frameIndex++) {
-      await screen.renderOnce();
-      expect({ frameIndex, height: box.scrollHeight, top: box.scrollTop }).toEqual({ frameIndex, height: 3 + 20 * 5 + 1 + 121, top: 30 });
-      expect(screen.captureCharFrame()).toBe(frame);
-    }
+    await screen.renderOnce();
+    const rows = visible(screen);
+    expect(codeColumn(rows)).toBe(6);
+    screen.resize(60, 20);
+    await screen.renderOnce();
+    await screen.renderOnce();
+    expect(codeColumn(visible(screen))).toBe(6);
+    screen.resize(50, 20);
+    await screen.renderOnce();
+    await screen.renderOnce();
+    expect(box.scrollHeight).toBe(growingHeight);
+    expect(codeColumn(visible(screen))).toBe(6);
+    expect(visible(screen)).toEqual(rows);
   } finally { close(); }
 }, 30_000);
-
-test("a reload that changes the hunk which widened a file's gutter keeps the view where it was", async () => {
-  // Wherever the view is: among the short hunks with the long one off screen, with the long one only in the window, or
-  // inside it. Its first line, above the view, changes, so its height is unknown until it is laid out again.
-  for (const top of [30, 80, 110, 150]) {
-    const { screen, box, preview, close } = await scrolled(growingFile(), { width: 50, height: 20 });
-    try {
-      for (let step = 0; step < 100; step++) {
-        box.scrollBy(1);
-        await screen.renderOnce();
-      }
-      box.scrollTo(top);
-      await screen.renderOnce();
-      await screen.renderOnce();
-      const rows = visible(screen);
-      expect({ top, column: codeColumn(rows) }).toEqual({ top, column: 7 });
-      preview.content = growingFile().replace("-W0  x", "-W0! x");
-      for (let frame = 0; frame < 4; frame++) {
-        await screen.renderOnce();
-        expect({ top, frame, scrolled: box.scrollTop }).toEqual({ top, frame, scrolled: top });
-        expect(visible(screen)).toEqual(rows);
-      }
-    } finally { close(); }
-  }
-}, 60_000);
