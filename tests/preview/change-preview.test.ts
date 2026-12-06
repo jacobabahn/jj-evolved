@@ -484,13 +484,16 @@ test("a hunk that wraps into 10 rows or more keeps its file's gutter at the digi
   const long = (side: string) => `${side}2`.padEnd(200, "x");
   const text = `diff --git a/short.md b/short.md\n--- a/short.md\n+++ b/short.md\n@@ -1,3 +1,3 @@\n context1\n-${long("old")}\n+${long("new")}\n context3\n`
     + "@@ -8,1 +8,1 @@\n-old8\n+new8\n";
-  const { screen, box, close } = await scrolled(text, { width: 50, height: 30 });
+  // First shown with a range longer than its lines, which opentui can't parse, so the hunk's gutter comes with the reload.
+  const { screen, box, preview, close } = await scrolled(text.replace("@@ -1,3 +1,3 @@", "@@ -1,4 +1,4 @@"), { width: 50, height: 30 });
   const column = (text: string) => {
     const row = visible(screen).find(line => line.includes(text));
     if (row === undefined) throw new Error(`${text} is not on screen\n${screen.captureCharFrame()}`);
     return row.indexOf(text);
   };
   try {
+    preview.content = text;
+    await screen.renderOnce();
     await screen.renderOnce();
     expect([column("context1"), column("old2"), column("old8"), column("new8")]).toEqual([5, 5, 5, 5]);
     expect(box.scrollHeight).toBe(3 + 1 + 12 + 1 + 2);
