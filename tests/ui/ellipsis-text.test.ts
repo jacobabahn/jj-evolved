@@ -23,6 +23,44 @@ test("fitText keeps the start and ends a cut with one ellipsis column", () => {
   }
 });
 
+// A suffix whose first code point joins the … in front of it can be wider than a longer suffix: here "…‼" is two
+// columns and "…‼" with the skin tone, variation selector and Mongolian vowel separator before it is four.
+test("fitText keeps the longest end that fits, even past a shorter one that is wider with the …", () => {
+  expect(fitText("日\u180e\ufe0f\u{1f3fd}‼", 4, "unicode", "end")).toBe("…\u180e\ufe0f\u{1f3fd}‼");
+});
+
+// Odd code points join, widen or vanish next to each other and next to the …, so the width of a cut does not simply
+// grow with its length. Every cut fitText returns must fit, and no longer cut may.
+test("fitText returns the longest cut that fits, for random strings of joining and odd-width code points", () => {
+  const pieces = ["a", "日", "‼", "👍", "\u200d", "\ufe0f", "\ufe0e", "\u{1f3fd}", "\u0301", "\u0903", "\u180e", "\u00ad", "\u20e3", "\t"];
+  let seed = 0x2545f491;
+  const random = (below: number) => {
+    seed ^= seed << 13; seed ^= seed >>> 17; seed ^= seed << 5;
+    return (seed >>> 0) % below;
+  };
+  const segmenter = new Intl.Segmenter();
+  for (let round = 0; round < 400; round++) {
+    const text = Array.from({ length: 2 + random(7) }, () => pieces[random(pieces.length)]).join("");
+    const bounds = [0, ...[...segmenter.segment(text)].map(({ index, segment }) => index + segment.length)];
+    for (const method of ["unicode", "unicode-wide", "wcwidth"] as const) {
+      const full = textWidth(text, method);
+      for (const keep of ["start", "end"] as const) {
+        // Every cut, from the … alone to all but the last grapheme.
+        const cuts = bounds.slice(0, -1).map((_, count) =>
+          keep === "start" ? text.slice(0, bounds[count]) + "…" : "…" + text.slice(bounds[bounds.length - 1 - count]));
+        for (let width = 1; width < full; width++) {
+          const fitted = fitText(text, width, method, keep);
+          const where = `${JSON.stringify(text)} in ${width} under ${method}, keeping the ${keep}`;
+          const count = cuts.indexOf(fitted);
+          expect(count, where).toBeGreaterThanOrEqual(0);
+          expect(textWidth(fitted, method), where).toBeLessThanOrEqual(width);
+          for (const longer of cuts.slice(count + 1)) expect(textWidth(longer, method), `${where}: ${JSON.stringify(longer)}`).toBeGreaterThan(width);
+        }
+      }
+    }
+  }
+});
+
 // Each fitted line must take exactly the width OpenTUI lays it out in, with the … in its last column. The last three
 // rows are where Bun.stringWidth measured differently: it counts a tab, a soft hyphen and a spacing mark such as
 // Devanagari visarga as no columns, so the cut came too late and the line ran past its width.
