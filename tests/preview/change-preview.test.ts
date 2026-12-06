@@ -506,7 +506,7 @@ test("a hunk that wraps into 10 rows or more keeps its file's gutter at the digi
 // 20 hunks whose 43 columns of code fit one row beside a 2-digit gutter at 50 columns, then a hunk of 40 lines that word
 // wrapping breaks into 3 rows each, which estimates by characters put at 2. Its 121 rows would take a third digit if
 // opentui counted them. Like jj's, the header has an index line, whose second hash changes with every edit.
-const growingFile = ({ first = "A0old", long = "W0  ", hash = "2222222222" } = {}) => `diff --git a/p.txt b/p.txt\nindex 1111111111..${hash} 100644\n--- a/p.txt\n+++ b/p.txt\n`
+const growingFile = ({ first = "A0old", long = "W0  ", hash = "2222222222", path = "p.txt" } = {}) => `diff --git a/${path} b/${path}\nindex 1111111111..${hash} 100644\n--- a/${path}\n+++ b/${path}\n`
   + Array.from({ length: 20 }, (_, index) => `@@ -${index + 10},1 +${index + 10},1 @@\n-${(index ? `A${index}old` : first).padEnd(43, "x")}\n+${`A${index}new`.padEnd(43, "x")}\n`).join("")
   + "@@ -50,40 +50,1 @@\n" + Array.from({ length: 40 }, (_, index) => `-${index ? `W${index}`.padEnd(4) : long}${"x".repeat(26)} ${"y".repeat(30)} ${"z".repeat(20)}\n`).join("")
   + "+END\n";
@@ -531,10 +531,12 @@ test("scrolling a row at a time moves the view one row past a hunk that wraps in
 }, 30_000);
 
 test("a reload of a file whose index line changed keeps the view where it was, whichever hunk was edited", async () => {
-  // The first short hunk is above the view; the long hunk is below it, in the window, or the view is inside it.
+  // The first short hunk is above the view; the long hunk is below it, in the window, or the view is inside it. The path
+  // breaks the header's first line into 3 rows at its spaces, where an estimate by characters puts 2.
+  const path = `${"d".repeat(30)}/${"f".repeat(9)}`;
   for (const top of [30, 80, 110, 150]) {
     for (const edit of [{ first: "A0OLD" }, { long: "W0! " }]) {
-      const { screen, box, preview, close } = await scrolled(growingFile(), { width: 50, height: 20 });
+      const { screen, box, preview, close } = await scrolled(growingFile({ path }), { width: 50, height: 20 });
       try {
         for (let step = 0; step < 100; step++) {
           box.scrollBy(1);
@@ -544,11 +546,11 @@ test("a reload of a file whose index line changed keeps the view where it was, w
         await screen.renderOnce();
         await screen.renderOnce();
         const rows = visible(screen);
-        expect({ top, height: box.scrollHeight }).toEqual({ top, height: growingHeight });
-        preview.content = growingFile({ ...edit, hash: "3333333333" });
+        expect({ top, height: box.scrollHeight }).toEqual({ top, height: growingHeight + 2 });
+        preview.content = growingFile({ ...edit, path, hash: "3333333333" });
         for (let frame = 0; frame < 4; frame++) {
           await screen.renderOnce();
-          expect({ top, edit, frame, scrolled: box.scrollTop, height: box.scrollHeight }).toEqual({ top, edit, frame, scrolled: top, height: growingHeight });
+          expect({ top, edit, frame, scrolled: box.scrollTop, height: box.scrollHeight }).toEqual({ top, edit, frame, scrolled: top, height: growingHeight + 2 });
           expect(visible(screen)).toEqual(rows);
         }
       } finally { close(); }

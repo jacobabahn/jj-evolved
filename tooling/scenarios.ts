@@ -617,7 +617,7 @@ export const scenarios: Scenario[] = [
     },
   },
   {
-    name: "hunk-gutters", title: "Hunks either side of line 100 start their code in the same column, and scrolling across a gutter that widens keeps the view, at 80x24",
+    name: "hunk-gutters", title: "Hunks either side of line 100 start their code in the same column, and scrolling across a hunk that wraps into many rows keeps the view and the gutter, at 80x24",
     async run(ui) {
       const lines = Array.from({ length: 120 }, (_, index) => `line ${index + 1}`);
       await Bun.write(`${ui.f.path}/numbers.txt`, lines.join("\n") + "\n");
@@ -645,8 +645,8 @@ export const scenarios: Scenario[] = [
       await ui.capture("Lines 99 and 103 start in the same column, though their hunks end either side of line 100");
 
       // A file whose short hunks' lines fill 3 rows of the code column beside a 2-digit gutter, then a hunk of 34 removed
-      // lines that word wrapping breaks into 3 rows each. Once that hunk is measured, its rows need a third digit, and every
-      // line of the short hunks rewraps to 4 rows. Scrolling down across that change must not move the view back.
+      // lines that word wrapping breaks into 3 rows each, more than estimated. Its rows would need a third digit if opentui
+      // counted them as line numbers. Scrolling down into it must neither move the view back nor widen the gutter.
       const code = ui.node("preview-text").width - 2 - 4;
       const narrower = code - 1;
       const words = (at: number) => `W${at} `.padEnd(Math.round(narrower * 0.55), "x") + " " + "y".repeat(Math.round(narrower * 0.7)) + " " + "z".repeat(Math.round(narrower * 0.45));
@@ -673,15 +673,15 @@ export const scenarios: Scenario[] = [
       await ui.settled();
       let before = numbered()[0]!;
       const narrow = before.column;
-      for (let tick = 0, after = 0; tick < 200 && after < 12; tick++) {
+      for (let tick = 0; tick < 200 && before.line < 90; tick++) {
         await ui.scroll("preview", "down");
         const now = numbered()[0]!;
         assert.ok(now.line >= before.line, `Scrolling down moved the view back from line ${before.line} to line ${now.line}:\n${ui.screen.captureCharFrame()}`);
-        if (now.column > before.column || after) after++;
+        assert.equal(now.column, narrow, `The gutter widened at line ${now.line}:\n${ui.screen.captureCharFrame()}`);
         before = now;
       }
-      assert.equal(before.column, narrow + 1);
-      await ui.capture("Scrolled down past the hunk whose rows gave the file a third digit, without moving back");
+      assert.ok(before.line >= 90);
+      await ui.capture("Scrolled down into the hunk of many wrapped rows, without moving back or widening the gutter");
     },
   },
   {
