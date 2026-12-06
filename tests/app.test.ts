@@ -2407,9 +2407,11 @@ test("a running fetch shows Esc cancel in the footer, and Escape or quitting sto
   const saved = { count: process.env.GIT_CONFIG_COUNT, key: process.env.GIT_CONFIG_KEY_0, value: process.env.GIT_CONFIG_VALUE_0 };
   // An ext:: remote whose transport never answers stands in for a stalled connection.
   Object.assign(process.env, { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "protocol.ext.allow", GIT_CONFIG_VALUE_0: "always" });
-  const stalled = async () => (await Bun.$`pgrep -f ${"^[^ ]*sleep 37$"}`.nothrow().quiet()).exitCode === 0;
+  // The sleep's length carries this process's pid, so test runs in parallel each see only their own transport.
+  const pattern = `^[^ ]*sleep 37\\.${process.pid}$`;
+  const stalled = async () => (await Bun.$`pgrep -f ${pattern}`.nothrow().quiet()).exitCode === 0;
   try {
-    await t.f.jj("git", "remote", "add", "origin", "ext::sleep 37");
+    await t.f.jj("git", "remote", "add", "origin", `ext::sleep 37.${process.pid}`);
     const fetch = async () => {
       t.screen.mockInput.pressKey("f");
       for (let attempt = 0; attempt < 300 && !(t.repo.networkActive && await stalled()); attempt++) await Bun.sleep(10);
