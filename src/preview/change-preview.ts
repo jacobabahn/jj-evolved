@@ -31,8 +31,12 @@ const GUTTER = 4;
 const digits = (value: number) => String(Math.max(1, value)).length;
 // opentui sizes a diff's gutter to the largest of minDigits, its line numbers, and its count of rows (wrapped rows
 // included) plus its line number offset. A unified diff gives every line its own number, so the offset shows on no row;
-// this one takes the row count out, and a short hunk that wraps into 10 rows or more keeps its file's digits.
-const NO_ROW_COUNT = -Number.MAX_SAFE_INTEGER;
+// this one takes the row count out, and a short hunk that wraps into 10 rows or more keeps its file's digits. A diff that
+// doesn't parse has no gutter until a later diff does, so it is set whenever a diff is.
+const numberLinesOnly = (diff: DiffRenderable) => {
+  const side = diff.findDescendantById(`${diff.id}-left`);
+  if (side instanceof LineNumberRenderable) side.lineNumberOffset = -Number.MAX_SAFE_INTEGER;
+};
 // jj writes the blob hashes of a file's two sides in its diff header, so every edit changes them. They are always as long,
 // so with them zeroed, a header that wraps the same has the same text.
 const stableHeader = (header: string) => header.replace(/^index \S+/m, line => line.replace(/[0-9a-f]/g, "0"));
@@ -270,8 +274,7 @@ export class ChangePreview extends BoxRenderable {
             // Streaming code keeps its highlighted text on screen while a changed hunk is highlighted again.
             const code = renderable.findDescendantById(`${diffId}-left-code`);
             if (code instanceof CodeRenderable) code.streaming = true;
-            const side = renderable.findDescendantById(`${diffId}-left`);
-            if (side instanceof LineNumberRenderable) side.lineNumberOffset = NO_ROW_COUNT;
+            numberLinesOnly(renderable);
             return renderable;
           },
           update: existing => {
@@ -282,6 +285,7 @@ export class ChangePreview extends BoxRenderable {
             // The first highlight has already drawn, so later text waits for its highlight instead of flashing unstyled.
             if (code instanceof CodeRenderable) code.drawUnstyledText = false;
             existing.diff = diff;
+            numberLinesOnly(existing);
             return true;
           },
         });
