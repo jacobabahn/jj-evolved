@@ -9,3 +9,21 @@ export async function projectOperation(root: string, operationId: string, args: 
   }
   return { operationId: projectedOperation || operationId, diagnostics: output.replace(announcement, "").trim() };
 }
+
+/** Compare only the commits replaced or introduced by the detached operation.
+ * A rewrite can conflict siblings outside the source stack, and JJ's diagnostic
+ * counts conflict roots rather than every newly conflicted revision. */
+export async function projectedConflicts(root: string, before: string, after: string): Promise<number> {
+  if (before === after) return 0;
+  const oldHeads = `at_operation(${before}, visible_heads())`;
+  const newHeads = `at_operation(${after}, visible_heads())`;
+  const changed = `(${oldHeads}..${newHeads} | ${newHeads}..${oldHeads}) & conflicts()`;
+  const rows = await run(root, ["--at-op", after, "log", "--no-graph", "-r", changed,
+    "-T", 'if(hidden, "-", "+") ++ change_id ++ "\\n"']);
+  const old = new Set<string>(), current = new Set<string>();
+  for (const row of rows.split("\n")) {
+    if (row) (row.startsWith("-") ? old : current).add(row.slice(1));
+  }
+  for (const id of old) current.delete(id);
+  return current.size;
+}
