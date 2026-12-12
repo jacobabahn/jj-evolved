@@ -124,13 +124,16 @@ async function preparePublish(root: string, action: PublishAction, bookmarks: Bo
   const old = !placed && local?.targets.length === 1 ? local.targets[0]! : "";
   const path = old ? await logRevisions(root, `(${old} & ::${target}) | ${old}..${target}`, operationId) : [];
   const advance = path.some(item => item.commitId === old) ? path.length - 1 : 0;
-  let summary = `Publish ${label(action.revision)}\n\n`;
+  // Keep each commit on one row. A description body can itself contain
+  // headings such as "Tracking:" that look like part of this review.
+  const subject = (item: Revision) => label(item).split(/\r?\n/, 1)[0]!;
+  let summary = `Publish ${subject(action.revision)}\n\n`;
   const count = `${advance} ${advance === 1 ? "commit" : "commits"}`;
   if (advance) summary += `Advance bookmark ${action.name} by ${count} to this change, then push it.\n  from ${old}\n  to   ${target}\n\n`;
   summary += `Bookmark: ${action.name} (${placed ? "already on this change" : advance ? `advance ${count}` : local?.targets.length ? `move from ${local.targets.join(", ")}` : "create"})\n`;
   summary += `Tracking: ${remote ? "already tracking" : "start tracking"} ${action.name}@${action.remote}\n`;
   summary += `Push:     ${previous === target ? "remote is already up to date" : previous ? `move ${action.name}@${action.remote} from ${previous} to ${target}` : `add ${action.name}@${action.remote} at ${target}`}\n\n`;
-  summary += commits.length ? `Commits to publish (${commits.length}):\n${commits.map(item => `  ${label(item)}`).join("\n")}` : "No new commits to publish.";
+  summary += commits.length ? `Commits to publish (${commits.length}):\n${commits.map(item => `  ${subject(item)}`).join("\n")}` : "No new commits to publish.";
   const caution = await publishCaution(root, action, remote?.targets.length === 1 ? remote.targets[0]! : "", operationId);
   return { summary, ...(caution ? { caution } : {}) };
 }
@@ -262,7 +265,7 @@ export function remoteFailureHint(message: string): string {
 
 // A large fetch can take minutes, so network commands get a long backstop timeout and the caller cancels them through the signal.
 async function network(root: string, args: string[], signal?: AbortSignal): Promise<string> {
-  try { return await run(root, args, true, {}, { timeoutMs: NETWORK_TIMEOUT_MS, signal }); }
+  try { return await run(root, args, true, {}, { timeoutMs: NETWORK_TIMEOUT_MS, signal, killTree: true }); }
   catch (error) {
     if (error instanceof CancelledError) throw error;
     // jj announces a fetch on stderr before it starts ("Fetching from Git remotes: origin"); a failure is the rest.
