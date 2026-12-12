@@ -879,34 +879,59 @@ export const scenarios: Scenario[] = [
     },
   },
   {
-    name: "readme", title: "README rebase preview: move a login stack onto main",
+    name: "readme", title: "README: review a login change and rebase its stack onto main",
     async run(ui) {
-      const commit = async (file: string, message: string) => {
-        await Bun.write(`${ui.f.path}/${file}`, `${message}\n`);
-        await ui.f.jj("describe", "-m", message);
+      ui.key("t");
+      await ui.until("Previewing");
+      ui.choose("Catppuccin Mocha");
+      await ui.until("Theme: Catppuccin Mocha");
+
+      const commit = async (message: string, file: string, content: string, parent = "@") => {
+        await ui.f.jj("new", parent, "-m", message);
+        await Bun.write(`${ui.f.path}/${file}`, `${content}\n`);
       };
-      const initial = await ui.f.jj("log", "--no-graph", "-r", "feature", "-T", "change_id");
-      await ui.f.jj("new", "root()"); await commit("base.txt", "Shared base");
-      const base = await ui.f.jj("log", "--no-graph", "-r", "@", "-T", "change_id");
-      await ui.f.jj("new"); await commit("deps.txt", "Update dependencies");
+      await commit("Set up the web app", "README.md", "# Dashboard", "root()");
+      await ui.f.jj("abandon", "feature::");
+      await commit("Add page routing", "routes.js", 'export const routes = ["/", "/account"];');
+      await commit("Add a dark theme", "dark.css", "body { background: #101820; color: #d6e2eb; }");
+      await commit("Follow system colors", "style.css", '@import "dark.css" (prefers-color-scheme: dark);');
+      await ui.f.jj("bookmark", "create", "theme");
+      await commit("Build the navigation bar", "nav.js", `export function navigation(user) {
+  return [
+    link("/", "Home"),
+    link("/account", "Account"),
+  ];
+}`, "theme--");
+      await commit("Add session support", "session.js", "export const session = { user: null };");
+      await commit("Show login link to guests", "nav.js", `export function navigation(user) {
+  return [
+    link("/", "Home"),
+    user
+      ? link("/account", "Account")
+      : link("/login", "Log in"),
+  ];
+}`);
+      await ui.f.jj("metaedit", "--author", "Sam Lee <sam@example.com>");
+      await ui.f.jj("bookmark", "create", "login");
+      await commit("Test guest navigation", "nav.test.js", 'expect(navigation(null)).toContainEqual(link("/login", "Log in"));');
+      await commit("Add a settings page", "settings.html", "<h1>Settings</h1>", "login-");
+      await commit("Update the dashboard", "index.html", "<h1>Dashboard</h1>");
       await ui.f.jj("bookmark", "create", "main");
-      await ui.f.jj("new", base); await commit("login.txt", "Add login");
-      await ui.f.jj("bookmark", "set", "login");
-      await ui.f.jj("new"); await commit("login.test", "Test login");
-      await ui.f.jj("bookmark", "delete", "feature");
-      await ui.f.jj("abandon", `${initial}::`);
       ui.key("r", { ctrl: true });
-      await ui.until("5 revisions");
+      await ui.until("11 revisions");
       await ui.settled();
-      ui.key("j");
+      ui.key("j"); ui.key("j"); ui.key("j");
+      await ui.until("diff --git a/nav.js");
+      await ui.capture("Login diff");
       ui.key("r");
       await ui.until("include descendants");
       ui.key("TAB");
       await ui.until("[x] include descendants");
-      ui.key("j");
+      ui.key("k"); ui.key("k"); ui.key("k");
       ui.key("RETURN");
       await ui.until("After rebase");
       await ui.until("Current tree");
+      await ui.resize(70, 28);
       await ui.capture("Rebase preview");
     },
   },

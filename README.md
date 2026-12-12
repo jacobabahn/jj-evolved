@@ -4,19 +4,19 @@ A keyboard-driven terminal UI for [Jujutsu](https://jj-vcs.dev/). Browse your re
 
 Built with TypeScript, [Bun](https://bun.sh/), and [OpenTUI](https://github.com/anomalyco/opentui).
 
+![The revision graph with the login change selected. The diff in nav.js shows guests a login link instead of an account link.](docs/images/login-diff.png)
+
 ## Why jj-evolved?
 
 Choosing a JJ client is largely about how you like to work with history. jj-evolved focuses on making the effects of an edit visible before you apply it, while keeping the revision graph at the center of the workflow.
 
 Select a change, choose where it should go, and compare the proposed graph with the current one. Rebase and squash previews include bookmarks and conflict markers. With descendant rebasing, the app marks the moving changes and shows the full scope, including revisions outside the visible graph. Menus and editing forms keep the graph visible behind them so you can retain your place. In nested menus, Escape steps back one level and restores the previous selection; at the top level it closes the menu.
 
-For example, suppose `Add login` and its child `Test login` branch from an older revision of `main`. Select `Add login`, press `r`, press Tab to include descendants, and choose the newer `main` as the destination. Enter opens the preview, with the current tree on the left and the proposed result on the right:
+In the example above, `main` has advanced by two changes since the login work began. To move the login change and its test together, select `Show login link to guests`, press `r`, then `Tab` to include descendants. Choose `main` as the destination and press `Enter` to preview the rebase:
 
-![Rebase preview showing Add login and Test login moving onto main, with the current tree on the left and the proposed tree on the right.](docs/images/rebase-preview.png)
+![Current tree and rebase preview. The two marked changes, Show login link to guests and Test guest navigation, move from a side branch to the top of main.](docs/images/rebase-preview.png)
 
-*Captured from the app’s OpenTUI renderer using a disposable example repository.*
-
-Both marked changes move together, preserving their order above `main`. Review the new ancestry and any conflict markers before pressing Enter again to apply. Escape returns to destination selection; the preview itself leaves your working copy and live operation history unchanged.
+On the right, both changes marked `●` now sit above `main`, with the test still on top. Press `Enter` again to apply or `Esc` to choose another destination. The preview leaves your working copy and operation history unchanged.
 
 Recovery is part of that workflow: inspect earlier versions of a change, review an undo, or restore a repository operation from the same interface. For detailed file editing, the app hands off to your configured JJ tools.
 

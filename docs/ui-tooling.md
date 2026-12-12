@@ -23,7 +23,7 @@ bun run ui gallery artifacts/ui/gallery-after
 Scenarios record at 100×30 by default. Pass `--size <cols>x<rows>` to record in a larger or smaller terminal:
 
 ```bash
-bun run ui record readme --size 120x35
+bun run ui record readme --size 90x28
 ```
 
 ## Render screenshots
@@ -34,7 +34,7 @@ bun run ui record readme --size 120x35
 bun tooling/render.ts artifacts/ui/readme artifacts/ui/readme-png
 ```
 
-Frames are drawn by xterm.js with its WebGL renderer in the Playwright headless Chrome from `~/.cache/ms-playwright`. xterm.js draws box-drawing characters itself, so borders and graph lines join like they do in Ghostty or another GPU terminal. The `readme` scenario produces the README's rebase preview image, `docs/images/rebase-preview.png`, from its `rebase-preview` checkpoint.
+Frames are drawn by xterm.js with its WebGL renderer in the Playwright headless Chrome from `~/.cache/ms-playwright`. xterm.js draws box-drawing characters itself, so borders and graph lines join like they do in Ghostty or another GPU terminal. The README screenshots are cropped from the `readme` scenario’s `login-diff` and `rebase-preview` checkpoints.
 
 The eight scenarios cover browsing, a diff, help at 80 columns, rebase review and cancellation, an empty revset, an editable bookmark error, bookmark dragging, live themes, Unicode paste, stale-review recovery, and late diff responses. They create and remove their own repositories. Theme scenarios use an in-memory save callback, so they do not change your saved theme.
 
