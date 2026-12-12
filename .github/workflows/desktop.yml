@@ -1,0 +1,122 @@
+name: Desktop
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths: &desktop-paths
+      - ".github/actions/setup-jj/**"
+      - ".github/workflows/desktop.yml"
+      - "desktop/**"
+      - "native/Cargo.toml"
+      - "native/src/main.rs"
+      - "src/**"
+      - "tests/fixture.ts"
+      - "bun.lock"
+      - "package.json"
+      - "rust-toolchain.toml"
+      - "tsconfig.json"
+  push:
+    branches: [main]
+    paths: *desktop-paths
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  BUN_VERSION: 1.4.2
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Desktop tests (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      VK_LOADER_DRIVERS_SELECT: "lvp_icd*"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-jj
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - run: bun install --frozen-lockfile
+      - name: Check bundled jj and Bun pins
+        run: python3 desktop/packaging/package.py --check-pins
+      - run: bun test desktop
+      - name: Install Rust toolchain from rust-toolchain.toml
+        run: |
+          rustup toolchain install
+          rustup component add rustfmt clippy
+      - run: cargo fmt --manifest-path desktop/Cargo.toml --check
+      - name: Install Rune libraries and Mesa lavapipe for headless Vulkan
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1 libxkbcommon-dev libwayland-dev
+          echo "XDG_RUNTIME_DIR=$(mktemp -d)" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: desktop
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo test --locked --manifest-path desktop/Cargo.toml
+      - run: cargo clippy --all-targets --locked --manifest-path desktop/Cargo.toml -- -D warnings
+      - run: cargo build --locked --manifest-path desktop/Cargo.toml
+      - name: Exercise the desktop binary against a real jj repository
+        run: bun desktop/e2e.ts
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: desktop-e2e-failure
+          path: artifacts/desktop/
+          if-no-files-found: ignore
+
+  package:
+    name: Build and smoke test (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-arm64
+            runner: macos-15
+          - platform: windows-x64
+            runner: windows-2025
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: desktop
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - run: bun install --frozen-lockfile
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - run: "python -m pip install --require-hashes --only-binary=:all: -r desktop/packaging/requirements.txt"
+      - name: Build release binaries, smoke test the bundled service and create packages
+        run: python desktop/packaging/package.py
+      - name: Verify workspace paths and cancellation with bundled jj and system Git
+        shell: pwsh
+        run: |
+          $jj = Get-ChildItem desktop/target/package -Recurse -File -Filter "jj*" | Where-Object { $_.Name -in @("jj", "jj.exe") }
+          if (@($jj).Count -ne 1) { throw "Expected one bundled jj executable" }
+          $env:PATH = $jj.DirectoryName + [IO.Path]::PathSeparator + $env:PATH
+          bun test desktop/bridge-actions.test.ts desktop/external.test.ts -t "stop and cancel interrupt network work|trailing space|stop interrupts the waiting editor|repository service EOF"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: jj-evolved-${{ matrix.platform }}
+          path: desktop/dist/
+          compression-level: 0
+          if-no-files-found: error

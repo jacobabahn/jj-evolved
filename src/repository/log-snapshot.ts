@@ -1,6 +1,6 @@
 import type { Revision, Snapshot, GraphRow } from "./model";
 import { read } from "./jj-helper";
-import { run } from "./jj-process";
+import { CancelledError, jjEnv, run, timeoutMessage } from "./jj-process";
 import { terminalText } from "../terminal-text";
 
 const REVISION_TEMPLATE = `'{'
@@ -9,6 +9,8 @@ const REVISION_TEMPLATE = `'{'
   ++ ',"changePrefix":' ++ json(change_id.shortest().prefix())
   ++ ',"description":' ++ json(description)
   ++ ',"author":' ++ json(author.name())
+  ++ if(!root, ',"authorTimestamp":{"short":' ++ json(author.timestamp().format("%b %-d"))
+    ++ ',"full":' ++ json(author.timestamp().format("%b %-d, %Y %H:%M:%S %:z")) ++ '}')
   ++ ',"bookmarks":' ++ json(stringify(bookmarks))
   ++ ',"tags":' ++ json(stringify(tags))
   ++ ',"parents":' ++ json(parents.map(|p| p.commit_id()))
@@ -31,6 +33,15 @@ function parseRevision(value: unknown): Revision {
     !("workingCopy" in value) || typeof value.workingCopy !== "boolean" ||
     !("conflict" in value) || typeof value.conflict !== "boolean"
   ) throw new Error("Unexpected jj log output. This version was tested with jj 0.47.1.");
+  let authorTimestamp: Revision["authorTimestamp"];
+  if ("authorTimestamp" in value) {
+    const timestamp = value.authorTimestamp;
+    if (typeof timestamp !== "object" || timestamp === null ||
+      !("short" in timestamp) || typeof timestamp.short !== "string" ||
+      !("full" in timestamp) || typeof timestamp.full !== "string"
+    ) throw new Error("Unexpected author timestamp in jj log output.");
+    authorTimestamp = { short: timestamp.short, full: timestamp.full };
+  }
   const parents: string[] = [];
   for (const parent of value.parents) {
     if (typeof parent !== "string" || !/^[0-9a-f]{40,64}$/.test(parent)) {
@@ -40,7 +51,7 @@ function parseRevision(value: unknown): Revision {
   }
   return {
     commitId: value.commitId, changeId: value.changeId, changePrefix: value.changePrefix,
-    description: value.description, author: value.author,
+    description: value.description, author: value.author, authorTimestamp,
     bookmarks: value.bookmarks, tags: value.tags, parents,
     workingCopy: value.workingCopy, conflict: value.conflict,
   };
@@ -94,4 +105,66 @@ export async function logRevisions(root: string, revset: string, operationId = "
   const output = await read(root, { kind: "log", revset, template: REVISION_TEMPLATE, ...(limit ? { limit } : {}), graph: false, op: operationId },
     () => run(root, ["--ignore-working-copy", "--at-op", operationId, "log", "--no-graph", ...(limit ? ["--limit", String(limit)] : []), "-r", revset, "-T", REVISION_TEMPLATE]), { bulk });
   return output.split("\n").filter(Boolean).map(line => parseRevision(JSON.parse(line)));
+}
+
+/** A preview marks both sides by change ID, even for revisions omitted from its abbreviated list. */
+export async function logChangeIds(root: string, revset: string, operationId: string): Promise<string[]> {
+  const template = 'change_id ++ "\\n"';
+  const output = await read(root, { kind: "log", revset, template, graph: false, op: operationId },
+    () => run(root, ["--ignore-working-copy", "--at-op", operationId, "log", "--no-graph", "--config", "ui.log-word-wrap=false",
+      "-r", revset, "-T", template]), { bulk: true });
+  const ids = output.split("\n");
+  if (ids.pop() !== "" || ids.some(id => !/^[k-z]+$/.test(id))) throw new Error("Unexpected change ID in preview scope.");
+  return ids;
+}
+
+// Match the desktop picker's fields literally. In particular, ambiguous ID prefixes are useful search terms,
+// even though passing them to the commit_id() or change_id() revset functions would be an error.
+function searchTemplate(query: string): string {
+  const needle = JSON.stringify(query);
+  const matches = [
+    ...(query === "@" ? ["current_working_copy"] : []),
+    `stringify(change_id).starts_with(${needle})`, `stringify(commit_id).starts_with(${needle})`,
+    ...["description", "author.name()", "stringify(bookmarks)", "stringify(tags)"].map(field => `${field}.lower().contains(${needle})`),
+  ];
+  return `if(${matches.join(" || ")}, ${REVISION_TEMPLATE})`;
+}
+
+/** `jj log --limit` counts *before* template filtering. Stream matches directly rather than buffering an
+ * entire log (including in the helper's reply frame), and stop this read as soon as we know there's more. */
+export async function searchRevisions(root: string, revset: string, operationId: string, text: string, signal: AbortSignal) {
+  const limit = 200;
+  const query = text.trim().toLowerCase();
+  if (signal.aborted) throw new CancelledError(false);
+  const timeoutMs = 30_000;
+  const timeout = AbortSignal.timeout(timeoutMs);
+  const proc = Bun.spawn(["jj", "--no-pager", "--color=never", "--ignore-working-copy", "--at-op", operationId,
+    "log", "--no-graph", "--config", "ui.log-word-wrap=false", "-r", revset,
+    ...(query ? ["-T", searchTemplate(query)] : ["--limit", String(limit + 1), "-T", REVISION_TEMPLATE])], {
+    cwd: root, stdin: "ignore", stdout: "pipe", stderr: "pipe", windowsHide: true, env: jjEnv(),
+    signal: AbortSignal.any([signal, timeout]),
+  });
+  const diagnostics = new Response(proc.stderr).text();
+  const revisions: Revision[] = [];
+  const decoder = new TextDecoder();
+  let tail = "";
+  try {
+    for await (const chunk of proc.stdout) {
+      const lines = (tail + decoder.decode(chunk, { stream: true })).split("\n");
+      tail = lines.pop()!;
+      for (const line of lines) {
+        if (revisions.length === limit) return { revisions, hasMore: true };
+        revisions.push(parseRevision(JSON.parse(line)));
+      }
+    }
+    const code = await proc.exited;
+    if (signal.aborted) throw new CancelledError(true);
+    if (timeout.aborted) throw new Error(timeoutMessage(timeoutMs));
+    if (code !== 0) throw new Error(terminalText((await diagnostics).trim()) || "jj search failed.");
+    if (tail) throw new Error("Incomplete jj search result.");
+    return { revisions, hasMore: false };
+  } finally {
+    if (proc.exitCode === null) proc.kill();
+    await Promise.all([proc.exited, diagnostics]);
+  }
 }

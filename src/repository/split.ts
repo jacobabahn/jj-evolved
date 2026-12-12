@@ -1,3 +1,4 @@
+import { readFileSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -29,17 +30,18 @@ export function splitRefusal(action: Split): string {
 // with `JJ:` comment lines around them. The editor below replaces the file with the two headers jj wrote, in order, each
 // followed by its reviewed description. jj then trims blank lines at either end of each one, drops `JJ:` lines (which
 // splitRefusal turns away), and writes both within the split's own transaction, so undo restores both.
-const EDITOR = String.raw`
-const [descriptionsPath, path] = process.argv.slice(2);
-const descriptions = await Bun.file(descriptionsPath).json();
-// The first two are jj's: the first description holds no JJ: line, but the original one, shown under the second, may.
-const headers = (await Bun.file(path).text()).split("\n").filter(line => /^JJ: describe \S+ -+$/.test(line)).slice(0, 2);
-if (headers.length !== 2) {
-  process.stderr.write("jj-evolved expected jj's editor file to describe both commits of the split.\n");
-  process.exit(1);
+const EDITOR = "--jj-evolved-split-editor";
+// In a standalone build process.execPath is the service itself, not a Bun interpreter.
+// Finish the editor invocation during module initialization, before the service reads stdin.
+if ((import.meta.main || Bun.isStandaloneExecutable) && process.argv[2] === EDITOR) {
+  const descriptions = JSON.parse(readFileSync(process.argv[3]!, "utf8"));
+  const path = process.argv[4]!;
+  // The first two are jj's: the first description holds no JJ: line, but the original one, shown under the second, may.
+  const headers = readFileSync(path, "utf8").split(/\r?\n/).filter(line => /^JJ: describe \S+ -+$/.test(line)).slice(0, 2);
+  if (headers.length !== 2) throw new Error("jj-evolved expected jj's editor file to describe both commits of the split.");
+  writeFileSync(path, headers.map((header, index) => header + "\n" + descriptions[index] + "\n").join("\n"));
+  process.exit(0);
 }
-await Bun.write(path, headers.map((header, index) => header + "\n" + descriptions[index] + "\n").join("\n"));
-`;
 
 export async function runSplit(root: string, action: Split) {
   const refusal = splitRefusal(action);
@@ -51,14 +53,13 @@ export async function runSplit(root: string, action: Split) {
   }
   const directory = await mkdtemp(join(tmpdir(), "jj-evolved-split-"));
   try {
-    const editor = join(directory, "editor.ts");
     const descriptions = join(directory, "descriptions.json");
     await Bun.write(descriptions, JSON.stringify([action.description, action.secondDescription]));
-    await Bun.write(editor, EDITOR);
-    const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
+    // Pass an argv array, not a shell command: paths may contain spaces, quotes and Windows separators.
+    const editor = [process.execPath, ...(Bun.isStandaloneExecutable ? [] : [import.meta.path]), EDITOR, descriptions];
     const args = mutationArgs(action);
     args.splice(args.indexOf("--"), 0, "--editor");
-    await run(root, args, false, { JJ_EDITOR: [process.execPath, editor, descriptions].map(quote).join(" ") });
+    await run(root, ["--config", `ui.editor=${JSON.stringify(editor)}`, ...args]);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

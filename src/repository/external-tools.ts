@@ -11,7 +11,11 @@ async function foreground(root: string, args: string[], env: NodeJS.ProcessEnv, 
   } finally { process.off("SIGINT", interrupt); }
 }
 
-export async function runInteractive(root: string, action: InteractiveAction): Promise<void> {
+// A non-terminal client can supply its own launcher. Keep it on the action so
+// Repository.interactive still validates both commits and expands renamed paths.
+export type EditorAction = InteractiveAction & { launch?: (args: string[]) => Promise<void> };
+
+export async function runInteractive(root: string, action: EditorAction): Promise<void> {
   // Paths are passed as literal filesets, so spaces and wildcard characters name exactly one file.
   const paths = (action.kind === "squash" || action.kind === "split") && action.files?.length ? ["--", ...action.files.map(literalPath)] : [];
   const args = action.kind === "squash"
@@ -21,14 +25,22 @@ export async function runInteractive(root: string, action: InteractiveAction): P
       : action.kind === "describe"
         ? ["describe", "--editor", action.revision.commitId]
         : ["resolve", "--revision", action.revision.commitId];
+  if (action.launch) return action.launch(args);
   await foreground(root, ["jj", "--no-pager", ...args], { ...process.env, JJ_INTERACTIVE: "1" },
     code => `Interactive ${action.kind} did not complete (exit code ${code}).`);
 }
 
-export async function openHunk(root: string, revision: Revision): Promise<void> {
-  const executable = Bun.which("hunk", { PATH: process.env.PATH ?? "" });
+export function hunkCommand(revision: Revision): [string, string, string] {
+  const options = { PATH: process.env.PATH ?? "" };
+  const executable = process.platform === "win32"
+    ? Bun.which("hunk.exe", options) ?? Bun.which("hunk.cmd", options)
+    : Bun.which("hunk", options);
   if (!executable) throw new Error("Hunk is not installed or is not on PATH. Install it with npm install -g hunkdiff, then try again.");
-  await foreground(root, [executable, "show", revision.commitId], process.env, code => `Hunk exited with code ${code}.`);
+  return [executable, "show", revision.commitId];
+}
+
+export async function openHunk(root: string, revision: Revision): Promise<void> {
+  await foreground(root, hunkCommand(revision), process.env, code => `Hunk exited with code ${code}.`);
 }
 
 export async function editDescription(root: string, revision: Revision): Promise<void> {

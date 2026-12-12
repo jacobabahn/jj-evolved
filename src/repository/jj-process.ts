@@ -4,6 +4,8 @@ export interface RunOptions {
   /** Milliseconds before the command is killed. */
   timeoutMs?: number;
   signal?: AbortSignal;
+  /** Stop the editor or Git/SSH descendants along with jj. */
+  killTree?: boolean;
 }
 
 /** A backstop for fetch and push, which the user cancels with Escape: long enough for a large fetch, short enough that a hung connection ends. */
@@ -18,26 +20,73 @@ export function timeoutMessage(timeoutMs: number): string {
   return `jj command exceeded ${timeoutMs >= 60_000 ? `${timeoutMs / 60_000} minutes` : `${timeoutMs / 1000} seconds`} and was stopped.`;
 }
 
+async function terminate(proc: Bun.Subprocess, tree: boolean) {
+  if (proc.exitCode !== null || proc.signalCode !== null) return;
+  try {
+    if (process.platform !== "win32") {
+      // Signal only the private group created below. A waiting editor can
+      // ignore SIGTERM and outlive jj; don't retry a recycled group ID later.
+      process.kill(-proc.pid, tree ? "SIGKILL" : "SIGTERM");
+      return;
+    }
+    if (tree) {
+      // Windows needs the parent alive to identify its descendants. Keep
+      // servicing requests (including Stop) while taskkill walks that tree.
+      const taskkill = `${process.env.SystemRoot ?? "C:\\Windows"}\\System32\\taskkill.exe`;
+      const child = Bun.spawn([taskkill, "/PID", String(proc.pid), "/T", "/F"], {
+        stdin: "ignore", stdout: "ignore", stderr: "ignore", windowsHide: true, timeout: 3000,
+      });
+      if (await child.exited === 0) return;
+    }
+  } catch { /* Fall back to the direct process if the group is unavailable. */ }
+  if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGKILL");
+}
+
+// A GUI or credential helper may keep its inherited output handles open
+// after jj finishes. Drain the final diagnostics without waiting for that
+// independent process to quit (or trying to signal it after jj is gone).
+async function toolOutput(stream: ReadableStream<Uint8Array>, exited: Promise<number>) {
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let timer: Timer | undefined;
+  let done = false;
+  void exited.then(() => {
+    if (!done) timer = setTimeout(() => { void reader.cancel(); }, 250);
+  });
+  try {
+    for (;;) {
+      const chunk = await reader.read();
+      if (chunk.done) return Buffer.concat(chunks).toString();
+      chunks.push(chunk.value);
+    }
+  } finally {
+    done = true;
+    clearTimeout(timer);
+  }
+}
+
 export async function run(path: string, args: string[], diagnostics = false, env: NodeJS.ProcessEnv = {}, options: RunOptions = {}): Promise<string> {
   if (!Bun.which("jj")) throw new Error("jj is not installed. Install Jujutsu, then run jj-evolved again.");
   if (options.signal?.aborted) throw new CancelledError(false);
   const proc = Bun.spawn(["jj", "--no-pager", "--color=never", ...args], {
-    // Every jj leads its own process group (setsid), so a timeout or cancellation signals the whole group and also
+    // On Unix each jj leads its own process group (setsid), so a timeout or cancellation signals the whole group and also
     // stops the git and ssh processes jj starts; killing only jj leaves them running, and a cancelled push could
     // still complete. Detaching also takes jj out of the terminal's session, so Ctrl-C and closing the terminal no
     // longer reach it. Instead the app cancels network commands when it quits, and every command has a timeout.
-    cwd: path, stdin: "ignore", stdout: "pipe", stderr: "pipe", detached: true,
+    // On Windows detaching would also let jj escape the parent's lifetime.
+    cwd: path, stdin: "ignore", stdout: "pipe", stderr: "pipe", detached: process.platform !== "win32", windowsHide: true,
     env: jjEnv(env),
   });
-  const { timeoutMs = 30_000, signal } = options;
+  const { timeoutMs = 30_000, signal, killTree = false } = options;
   let timedOut = false;
-  const stop = () => { try { process.kill(-proc.pid, "SIGTERM"); } catch { proc.kill(); } };
+  let stopping: Promise<void> | undefined;
+  const stop = () => { stopping ??= terminate(proc, killTree); };
   const timer = setTimeout(() => { timedOut = true; stop(); }, timeoutMs);
   signal?.addEventListener("abort", stop, { once: true });
   try {
-    const [stdout, stderr, code] = await Promise.all([
-      new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited,
-    ]);
+    const output = (stream: ReadableStream<Uint8Array>) => killTree ? toolOutput(stream, proc.exited) : new Response(stream).text();
+    const [stdout, stderr, code] = await Promise.all([output(proc.stdout), output(proc.stderr), proc.exited]);
+    await stopping;
     if (code !== 0 && signal?.aborted) throw new CancelledError(true);
     if (code !== 0 && timedOut) throw new Error(`${timeoutMessage(timeoutMs)}${stderr.trim() ? `\n${terminalText(stderr.trim())}` : ""}`);
     if (code !== 0) throw new Error(terminalText(stderr.trim()) || "jj command failed.");

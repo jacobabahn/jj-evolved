@@ -1,0 +1,27 @@
+[package]
+name = "jj-evolved-desktop"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[profile.dev]
+debug = 0
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Debug builds have Rune's scripting CLI automatically. Windowless Rust tests
+# also work in release without exposing that CLI in distributed executables.
+rune = { git = "https://github.com/anomalyco/rune", rev = "14eed39274b322f7fb42c60799d9338245d90a1d", default-features = false, features = ["svg", "png", "x11", "metal-backend", "accessibility", "wayland-csd-frame", "native-file-dialog"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "14eed39274b322f7fb42c60799d9338245d90a1d" }
+rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "14eed39274b322f7fb42c60799d9338245d90a1d" }
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "14eed39274b322f7fb42c60799d9338245d90a1d" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "14eed39274b322f7fb42c60799d9338245d90a1d" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "14eed39274b322f7fb42c60799d9338245d90a1d" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "14eed39274b322f7fb42c60799d9338245d90a1d" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "14eed39274b322f7fb42c60799d9338245d90a1d" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "14eed39274b322f7fb42c60799d9338245d90a1d" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "14eed39274b322f7fb42c60799d9338245d90a1d" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "14eed39274b322f7fb42c60799d9338245d90a1d" }
+accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "14eed39274b322f7fb42c60799d9338245d90a1d" }

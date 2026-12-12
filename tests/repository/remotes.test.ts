@@ -750,6 +750,19 @@ test("only fetch and push commands can be cancelled, not tracking changes or loc
   } finally { await f.cleanup(); }
 });
 
+test("a stop queued before publish leaves even local bookmarks untouched", async () => {
+  const f = await remoteFixture();
+  try {
+    const revision = (await f.repo.snapshot("@")).revisions[0]!;
+    const prepared = await f.repo.prepare({ kind: "git-publish", remote: "origin", name: "next", revision });
+    f.repo.onNetworkChange = () => f.repo.cancelNetwork();
+    await expect(f.repo.apply(prepared)).rejects.toThrow("Cancelled");
+    expect(f.repo.networkActive).toBe(false);
+    expect(await f.repo.operationId()).toBe(prepared.operationId);
+    expect(await refs(f.remote)).toBe("");
+  } finally { await f.cleanup(); }
+});
+
 test("cancelling a publish during its local steps stops the push before it starts", async () => {
   const f = await remoteFixture();
   try {

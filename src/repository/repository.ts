@@ -2,7 +2,7 @@ import { label, rebaseScopeSummary, rebaseTargetSummary, type RebaseMutation, is
 import { remoteList, defaultPushRemote, publishBookmarks, generatedBookmarkName, prepareRemote, prepareDeletion, applyRemote, prepareFetchAll, applyFetchAll, newConflicts, withConflicts, type NetworkScope } from "./remotes";
 import { read } from "./jj-helper";
 import { CancelledError, requireSupportedJj, run } from "./jj-process";
-import { logSnapshot, logRevisions } from "./log-snapshot";
+import { logChangeIds, logSnapshot, logRevisions, searchRevisions } from "./log-snapshot";
 import { literalPath, mutationArgs } from "./mutation";
 import { projectedAbsorb } from "./projected-absorb";
 import { projectedRestore } from "./projected-restore";
@@ -65,7 +65,10 @@ export class Repository {
 
   static async open(path: string): Promise<Repository> {
     await requireSupportedJj();
-    return new Repository((await run(path, ["root"])).trim());
+    // Whitespace can distinguish two sibling workspaces. Strip only the
+    // line ending printed by jj, never any part of the actual path.
+    const root = await run(path, ["root"]);
+    return new Repository(root.replace(process.platform === "win32" ? /\r?\n$/ : /\n$/, ""));
   }
 
   async snapshot(revset: string, readOnly = false, limit = 200): Promise<Snapshot> {
@@ -82,9 +85,9 @@ export class Repository {
    * Resolves a typed revision or revset through jj, as `jj log -r` would: a bookmark, tag, change or commit ID, or any
    * expression. jj's own error, such as an unknown name, an ambiguous ID prefix or a syntax error, becomes the message.
    */
-  async resolve(revset: string, limit = 100): Promise<Resolution> {
+  async resolve(revset: string, limit = 100, operationId = "@"): Promise<Resolution> {
     let revisions: Revision[];
-    try { revisions = await logRevisions(this.root, revset, "@", limit + 1); }
+    try { revisions = await logRevisions(this.root, revset, operationId, limit + 1); }
     catch (error) {
       const text = error instanceof Error ? error.message : String(error);
       // A syntax error is followed by a caret diagram of the expression, which does not fit the one-line message.
@@ -95,12 +98,20 @@ export class Repository {
     return { kind: "several", count: Math.min(revisions.length, limit), more: revisions.length > limit };
   }
 
-  async navigationRevisions(revset: string): Promise<Revision[]> {
-    return logRevisions(this.root, revset, "@", undefined, true);
+  async navigationRevisions(revset: string, operationId = "@", limit?: number): Promise<Revision[]> {
+    return logRevisions(this.root, revset, operationId, limit, !limit);
+  }
+
+  async search(revset: string, operationId: string, text: string, signal: AbortSignal) {
+    return searchRevisions(this.root, revset, operationId, text, signal);
   }
 
   async rebaseScope(revision: Revision, operationId = "@"): Promise<Revision[]> {
     return logRevisions(this.root, `${revision.commitId}::`, operationId, undefined, true);
+  }
+
+  async rebaseScopeIds(revision: Revision, operationId: string): Promise<string[]> {
+    return logChangeIds(this.root, `${revision.commitId}::`, operationId);
   }
 
   // `jj rebase -b X -d D` is `-s roots(D..X) -d D`, so a stack with one root is the existing rebase with descendants.
@@ -291,6 +302,20 @@ export class Repository {
     });
   }
 
+  /** The auto-merged parents may already contain the conflicts, so `diff -r`
+   * alone can be empty. This is an explicit comparison, never a mutation input. */
+  async conflictDiff(revision: Revision, signal?: AbortSignal): Promise<string> {
+    const first = revision.parents[0];
+    if (!revision.conflict || !first) return "";
+    const args = ["--ignore-working-copy", "--at-op=@"];
+    const paths = await run(this.root, [...args, "file", "list", "-r", revision.commitId,
+      "-T", 'if(conflict, json(path) ++ "\\n")'], false, {}, { signal });
+    const files = paths.split("\n").filter(Boolean).map(line => literalPath(string(JSON.parse(line))));
+    if (!files.length) return "";
+    return run(this.root, [...args, "diff", "--git", "--from", first, "--to", revision.commitId, "--", ...files],
+      false, {}, { signal });
+  }
+
   /**
    * `paths` with the old path of each renamed file among them, so a split or squash moves the rename whole instead of
    * moving the new file and leaving the old one's deletion behind.
@@ -332,24 +357,37 @@ export class Repository {
     await openHunk(this.root, revision);
   }
 
+  // Keep full records only for the summary. Large desktop previews still need every change ID for the
+  // native graph and counts, and the anchor may be older than the entire summary window.
+  private async previewScope(revset: string, operationId: string, native: boolean, anchor?: Revision) {
+    const limit = 200;
+    const shown = await logRevisions(this.root, revset, operationId, limit + 1, native);
+    const truncated = shown.length > limit;
+    if (truncated) shown.pop();
+    const ids = native && truncated ? await logChangeIds(this.root, revset, operationId) : undefined;
+    if (anchor && ids?.includes(anchor.changeId) && !shown.some(r => r.commitId === anchor.commitId)) {
+      shown[limit - 1] = anchor;
+    }
+    return { shown, truncated, ids };
+  }
+
   /**
    * The existing revisions an insert moves besides the rebased ones: before moves the destination and its
    * descendants, after the destination's descendants, between the second boundary and its descendants.
    */
-  private async targetMoves(action: RebaseMutation, rebasing: Revision[], operationId: string): Promise<{ text: string; moves: Revision[] }> {
+  private async targetMoves(action: RebaseMutation, operationId: string, native: boolean) {
     const target = action.target ?? "onto";
     const anchor = target === "between" ? action.insertBefore! : action.destination;
-    const moving = rebasing.map(revision => revision.commitId).join(" | ");
+    const moving = action.revision.commitId + (action.descendants ? "::" : "");
     const revset = `(${target === "after" ? `${anchor.commitId}+::` : `${anchor.commitId}::`}) ~ (${moving})`;
-    const limit = 200;
-    const moves = await logRevisions(this.root, revset, operationId, limit + 1);
+    const { shown, truncated, ids } = await this.previewScope(revset, operationId, native, target === "after" ? undefined : anchor);
     const heading = target === "after" ? `Descendants of ${shortChangeId(anchor)}` : `${shortChangeId(anchor)} and its descendants`;
-    if (!moves.length) return { text: `${heading}: none move.`, moves };
-    const shown = moves.slice(0, limit);
-    return { text: `${heading} also move onto the rebased changes (${moves.length > limit ? `more than ${limit}` : moves.length}):\n${shown.map(revision => "↳ " + label(revision)).join("\n")}`, moves: shown };
+    if (!shown.length) return { text: `${heading}: none move.`, shown, ids };
+    const count = ids ? `${ids.length}; showing ${shown.length}` : truncated ? `more than ${shown.length}` : shown.length;
+    return { text: `${heading} also move onto the rebased changes (${count}):\n${shown.map(revision => "↳ " + label(revision)).join("\n")}`, shown, ids };
   }
 
-  async prepare(action: Mutation): Promise<PreparedMutation> {
+  async prepare(action: Mutation, { revisionTrees = false } = {}): Promise<PreparedMutation> {
     await this.status();
     const operationId = await this.operationId();
     const targets = "revision" in action ? [action.revision] : action.kind === "new" ? [action.parent] : [];
@@ -358,11 +396,14 @@ export class Repository {
     if (action.kind === "rebase" && action.insertBefore) targets.push(action.insertBefore);
     await this.assertCurrent(targets, operationId);
     let summary: string;
+    let absorb: PreparedMutation["absorb"];
     let remoteUrl: string | undefined;
     let caution: string | undefined;
     let rebasing: Revision[] = [];
+    let movingIds: string[] | undefined;
     // Existing revisions an insert moves onto the rebased ones; the trees mark them ↳.
     let following: Revision[] = [];
+    let followingIds: string[] | undefined;
     let prepared: Mutation = action;
     switch (action.kind) {
       case "git-fetch":
@@ -378,14 +419,20 @@ export class Repository {
       case "describe": summary = `Describe ${label(action.revision)}\n\n${action.description}`; break;
       case "new": summary = `Create an empty child of ${label(action.parent)}`; break;
       case "edit": summary = `Make this change the working copy:\n${label(action.revision)}`; break;
-      case "absorb": summary = await projectedAbsorb(this.root, action, operationId); break;
+      case "absorb": ({ summary, absorb, caution } = await projectedAbsorb(this.root, action, operationId, revisionTrees)); break;
       case "abandon":
       case "rebase": {
         summary = `${action.kind === "abandon" ? "Abandon" : "Rebase"} ${label(action.revision)}\n`;
         if (action.kind === "rebase") summary += `${rebaseTargetSummary(action)}\nScope: ${action.descendants ? "selected revision and descendants" : "selected revision only; descendants fill the gap"}\n`;
         if (action.kind === "rebase" && action.descendants) {
-          rebasing = await this.rebaseScope(action.revision, operationId);
-          summary += `\n${rebaseScopeSummary(rebasing)}\n\nTrees show up to 40 revisions; the list above includes the full rebase scope.`;
+          if (revisionTrees) {
+            const scope = await this.previewScope(`${action.revision.commitId}::`, operationId, true, action.revision);
+            rebasing = scope.shown;
+            movingIds = scope.ids;
+          } else rebasing = await this.rebaseScope(action.revision, operationId);
+          summary += movingIds
+            ? `\n● Will rebase ${movingIds.length} changes, including the source; showing ${rebasing.length}:\n${rebasing.map(r => "● " + label(r)).join("\n")}\n\nTrees show up to 40 revisions.`
+            : `\n${rebaseScopeSummary(rebasing)}\n\nTrees show up to 40 revisions; the list above includes the full rebase scope.`;
         } else {
           // Only the selected change moves; the trees mark it.
           if (action.kind === "rebase") rebasing = [action.revision];
@@ -393,9 +440,10 @@ export class Repository {
           summary += `\nAffected revision/descendant context (up to 200):\n${affected.map(label).join("\n")}`;
         }
         if (action.kind === "rebase" && (action.target ?? "onto") !== "onto") {
-          const moved = await this.targetMoves(action, rebasing, operationId);
+          const moved = await this.targetMoves(action, operationId, revisionTrees);
           summary += `\n\n${moved.text}`;
-          following = moved.moves;
+          following = moved.shown;
+          followingIds = moved.ids;
         }
         summary += "\n\nDescendants may be rewritten and conflicts may result.";
         break;
@@ -446,9 +494,13 @@ export class Repository {
     // and leaves the new file added in the source, splitting the rename. With only the new path the rename stays whole.
     if ((action.kind === "split" || action.kind === "squash") && action.files.length) prepared = { ...action, files: await this.withRenameSources(action.revision, action.files) };
     const trees = prepared.kind === "rebase" || prepared.kind === "squash"
-      ? await projectedTree(this.root, prepared, operationId, rebasing, following) : null;
+      ? await projectedTree(this.root, prepared, operationId, rebasing, following, revisionTrees) : null;
+    if (trees?.revisions) {
+      if (movingIds) trees.revisions.moving = movingIds;
+      if (followingIds) trees.revisions.following = followingIds;
+    }
     if (await this.operationId() !== operationId) throw new Error("Repository changed while preparing the preview. Try again.");
-    return { action: prepared, operationId, summary: terminalText(summary), trees, ...(remoteUrl === undefined ? {} : { remoteUrl }), ...(caution ? { caution } : {}) };
+    return { action: prepared, operationId, summary: terminalText(summary), trees, ...(absorb && { absorb }), ...(remoteUrl === undefined ? {} : { remoteUrl }), ...(caution ? { caution } : {}) };
   }
 
   /** Applies a prepared mutation; remote actions return a short report of what changed. */
@@ -480,8 +532,13 @@ export class Repository {
   private readonly withNetwork: NetworkScope = async work => {
     const controller = new AbortController();
     this.networkAbort = controller;
-    this.onNetworkChange?.();
-    try { return await work(controller.signal); }
+    try {
+      this.onNetworkChange?.();
+      // A stop queued during validation must precede even the local bookmark
+      // edits at the start of a publish or remote deletion.
+      if (controller.signal.aborted) throw new CancelledError(false);
+      return await work(controller.signal);
+    }
     finally { if (this.networkAbort === controller) { this.networkAbort = null; this.onNetworkChange?.(); } }
   };
 }

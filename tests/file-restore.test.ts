@@ -92,7 +92,7 @@ test("restoring from another revision names it as the source and brings its cont
     expect(mutationArgs(prepared.action)).toEqual(["restore", "--from", other!.commitId, "--into", edits!.commitId, "--",
       'root-file:"a b.txt"', 'root-file:"moved [v1].txt"', 'root-file:"hello.txt"']);
     expect(prepared.summary).toContain(`From ${other!.changeId.slice(0, 8)}`);
-    expect(prepared.summary).toContain(`Overwrites these 3 paths in ${edits!.changeId.slice(0, 8)} with the source's content:\n  a b.txt\n  moved [v1].txt\n  hello.txt\n`);
+    expect(prepared.summary).toContain(`Paths in ${edits!.changeId.slice(0, 8)}:\n  Overwrite a b.txt\n  Delete moved [v1].txt (absent from the source)\n  Restore hello.txt\n`);
     expect(prepared.summary).toContain("-a b edited\n+a b other");
     expect(prepared.summary).not.toContain("x*.txt");
     await repo.apply(prepared);

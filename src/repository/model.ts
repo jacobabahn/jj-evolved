@@ -4,6 +4,7 @@ export interface Revision {
   changePrefix: string;
   description: string;
   author: string;
+  authorTimestamp?: { short: string; full: string };
   bookmarks: string;
   tags: string;
   parents: string[];
@@ -128,13 +129,33 @@ export function pushRoute(name: string, remote: string, bookmarks: Bookmark[]): 
 }
 /** `source` is a renamed file's old path. */
 export interface ChangedFile { path: string; status: string; source?: string }
+export interface AbsorbPreview {
+  recipients: { changeId: string; title: string }[];
+  rebased: number;
+  /** Selected files with some or all edits left in the source. */
+  selectedRemaining: number;
+  /** Selected paths with edits both moving and staying in the source. */
+  partial: string[];
+  /** null when JJ abandons the source, [] when it keeps an empty revision. */
+  remaining: ChangedFile[] | null;
+}
 /** `newConflicts` counts the changes in the trees' scope that are conflicted after the operation and were not before. */
-export interface TreeComparison { before: string; after: string; beforePrefixes: ReadonlyMap<string, string>; afterPrefixes: ReadonlyMap<string, string>; newConflicts?: number }
+export interface TreeComparison {
+  before: string; after: string;
+  beforePrefixes: ReadonlyMap<string, string>; afterPrefixes: ReadonlyMap<string, string>;
+  newConflicts?: number;
+  /** Native graph rows, plus full change-ID scopes even when the displayed trees are truncated. */
+  revisions?: { before: Revision[]; after: Revision[]; moving: string[]; following: string[] };
+}
 /**
  * `remoteUrl` is set for an action that contacts a remote: the URL it was reviewed against, or for a deletion pushed to
  * remotes, each of those remotes' name and URL, one per line.
  * `caution` is set when an action that normally applies at once must stop for review, such as a push that deletes a remote bookmark. */
-export interface PreparedMutation { action: Mutation; operationId: string; summary: string; trees: TreeComparison | null; remoteUrl?: string; caution?: string }
+export interface PreparedMutation {
+  action: Mutation; operationId: string; summary: string; trees: TreeComparison | null; remoteUrl?: string; caution?: string;
+  /** Conflict detection is independent of parsing JJ's optional human-readable recipient list. */
+  absorb?: { newConflicts: number; overview?: AbsorbPreview };
+}
 
 export function shortChangeId(revision: Pick<Revision, "changeId" | "changePrefix">): string {
   return revision.changeId.slice(0, Math.max(8, revision.changePrefix.length));

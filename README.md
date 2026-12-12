@@ -1,8 +1,9 @@
 # jj-evolved
 
-A keyboard-driven terminal UI for [Jujutsu](https://jj-vcs.dev/). Browse your revision graph, review diffs, and reshape a stack with previews of the resulting history.
+Two keyboard-driven clients for [Jujutsu](https://jj-vcs.dev/). Browse your revision graph, review diffs, and reshape a stack with previews of the resulting history.
 
-Built with TypeScript, [Bun](https://bun.sh/), and [OpenTUI](https://github.com/anomalyco/opentui).
+- **[Native desktop](desktop/README.md)** — Rust and [Rune](https://github.com/anomalyco/rune), with repository tabs, a visual graph, unified and split diffs, file actions, bookmark and Git workflows, operation history, and side-by-side rewrite previews. [macOS and Windows test packages](desktop/PACKAGING.md) bundle jj.
+- **Terminal** — TypeScript, [Bun](https://bun.sh/), and [OpenTUI](https://github.com/anomalyco/opentui). The guide below covers the terminal client. It runs independently of the desktop build.
 
 ![The revision graph with the login change selected. The diff in nav.js shows guests a login link instead of an account link.](docs/images/login-diff.png)
 

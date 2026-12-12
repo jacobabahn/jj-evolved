@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="1024" height="1024">
+  <title>JJ Evolved</title>
+  <defs>
+    <linearGradient id="navy" x1="0" y1="0" x2=".65" y2="1">
+      <stop stop-color="#1f3954"/>
+      <stop offset=".52" stop-color="#11223c"/>
+      <stop offset="1" stop-color="#081326"/>
+    </linearGradient>
+    <linearGradient id="mint" gradientUnits="userSpaceOnUse" x1="205" y1="99" x2="250" y2="410">
+      <stop stop-color="#adffe0"/>
+      <stop offset=".54" stop-color="#65efd0"/>
+      <stop offset="1" stop-color="#31cba9"/>
+    </linearGradient>
+    <linearGradient id="amber" x1=".25" y1="0" x2=".7" y2="1">
+      <stop stop-color="#ffe29a"/>
+      <stop offset="1" stop-color="#ffac48"/>
+    </linearGradient>
+    <path id="tile" d="M184 36H328C382 36 409 41 433 61S476 111 476 184V328
+      C476 401 457 431 433 451S382 476 328 476H184C130 476 103 471 79 451S36 401 36 328V184
+      C36 111 55 81 79 61S130 36 184 36Z"/>
+    <g id="branch" fill="none" stroke-width="35">
+      <path d="M174 191V321M174 321C174 242 338 297 338 208"/>
+      <circle cx="174" cy="151" r="40"/>
+      <circle cx="174" cy="361" r="40"/>
+    </g>
+  </defs>
+  <use href="#tile" y="6" fill="#060d1b" opacity=".24"/>
+  <use href="#tile" fill="url(#navy)" stroke="#132039" stroke-width="3"/>
+  <use href="#tile" transform="translate(5 5) scale(.98)" fill="none" stroke="#c0edff" stroke-opacity=".12" stroke-width="3"/>
+  <use href="#branch" y="6" stroke="#030d1e" opacity=".55"/>
+  <use href="#branch" stroke="url(#mint)"/>
+  <circle cx="338" cy="151" r="40" fill="url(#amber)"/>
+</svg>
