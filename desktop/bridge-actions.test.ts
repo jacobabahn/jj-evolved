@@ -351,19 +351,23 @@ test("stop and cancel interrupt network work; stop leaves a completed review val
       const fetch = await review("git-fetch", { remote: "slow" });
       const stalled = apply(fetch.token);
       await Promise.race([connected.promise, stalled]);
-      expect(await tab.request({ op })).toBe(true);
-      await expect(stalled).rejects.toThrow("Fetch cancelled");
-      // A rejected request alone doesn't prove jj's Git child was stopped.
-      const timeout = setTimeout(() => disconnected.reject(new Error("Git is still connected after cancellation")), 3000);
-      try { await disconnected.promise; }
-      finally { clearTimeout(timeout); }
+      // Time cancellation separately from the dozens of jj invocations for
+      // setup, reviews and the final bookmark write on Windows runners.
+      const deadline = Promise.withResolvers<never>();
+      const timeout = setTimeout(() => deadline.reject(new Error(`${op}: fetch did not cancel and disconnect within 3s`)), 3000);
+      try {
+        expect(await Promise.race([tab.request({ op }), deadline.promise])).toBe(true);
+        await expect(Promise.race([stalled, deadline.promise])).rejects.toThrow("Fetch cancelled");
+        // A rejected request alone doesn't prove jj's Git child was stopped.
+        await Promise.race([disconnected.promise, deadline.promise]);
+      } finally { clearTimeout(timeout); }
       await expect(apply(fetch.token)).rejects.toThrow("Review");
     }
     const ready = await review("bookmark-create", { id, name: "safe" });
     await tab.request({ op: "stop" });
     expect(await apply(ready.token)).toBe(true);
   } finally { server.stop(true); await f.cleanup(); }
-}, 10_000);
+}, 30_000);
 
 test("external tools require known revisions, applicable conflicts and source files", async () => {
   const f = await fixture();
