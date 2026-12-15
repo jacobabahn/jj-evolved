@@ -102,9 +102,44 @@ pub(crate) fn desktop() -> Runtime<State> {
         poll: Some(State::poll),
         ..AppSpec::new("jj-evolved", size, State::default, chrome::view)
     })
+    .chrome(chrome::WINDOW)
     .on_key_capture(keys::handle)
     .on_focus(State::window_focus)
     .headless_runtime(size, Env::new(false, 1.0))
+}
+
+#[test]
+fn tab_bar_clears_window_controls_and_reclaims_space_in_full_screen() {
+    let mut rt = desktop();
+    rt.set_viewport((920., 600.), 2.);
+    let bounds = |rt: &Runtime<State>, key: &str| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap()
+            .rect
+    };
+    let lights = chrome::WINDOW.titlebar_inset();
+    settle(&mut rt);
+    assert!(bounds(&rt, "switch")[0] >= lights + 4.);
+
+    rt.set_titlebar_inset(0.);
+    rt.set_chrome_insets(rune::ChromeInsets::default().with_top(36.));
+    settle(&mut rt);
+    let [left, top, ..] = bounds(&rt, "switch");
+    assert!(left < lights && top >= 36.);
+
+    let mut mirrored = rune::ChromeInsets::default();
+    mirrored.trailing = lights;
+    rt.set_titlebar_inset(lights);
+    rt.set_chrome_insets(mirrored);
+    settle(&mut rt);
+    let [x, _, width, _] = bounds(&rt, "help");
+    assert!(x + width <= 920. - lights - 4.);
+    assert_eq!(bounds(&rt, "switch")[0], left);
+    rt.click("switch");
+    settle(&mut rt);
+    assert!(rt.state.popup == Some(crate::Popup::Switch));
 }
 
 #[track_caller]
