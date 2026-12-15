@@ -73,8 +73,7 @@ impl Store {
     }
 
     fn replace(&mut self, prefs: &mut Prefs) -> io::Result<()> {
-        let dir = self.file.parent().unwrap();
-        fs::create_dir_all(dir)?;
+        fs::create_dir_all(self.file.parent().unwrap())?;
         // Lock a stable sibling: the preferences inode changes on every save.
         let lock = fs::File::options()
             .write(true)
@@ -82,6 +81,13 @@ impl Store {
             .truncate(false)
             .open(self.file.with_added_extension("lock"))?;
         lock.try_lock()?;
+        let result = self.replace_locked(prefs);
+        // A concurrent fork can keep the file description alive until exec.
+        // Explicitly release the lock even on errors so a second save can start.
+        result.and(lock.unlock())
+    }
+
+    fn replace_locked(&mut self, prefs: &mut Prefs) -> io::Result<()> {
         let current = read(&self.file)?;
         let merged = if current == self.original {
             None
@@ -139,7 +145,7 @@ impl Store {
             *prefs = latest;
         }
         #[cfg(unix)]
-        fs::File::open(dir)?.sync_all()?;
+        fs::File::open(self.file.parent().unwrap())?.sync_all()?;
         Ok(())
     }
 }
