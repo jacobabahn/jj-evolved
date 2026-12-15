@@ -517,7 +517,7 @@ pub fn view(s: &State, p: Palette, dark: bool, height: f32) -> El {
                     550.,
                     if selected { p.accent } else { p.text },
                 ))
-                .on_press_tx(move |s: &mut State, tx| {
+                .on_press(move |s: &mut State, tx: &mut Tx| {
                     replace(s, q, q.len());
                     changed(s, tx);
                 }),

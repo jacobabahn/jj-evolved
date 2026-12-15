@@ -597,7 +597,7 @@ fn path_row(t: &Tab, i: usize, p: Palette) -> El {
                 .role("checkbox")
                 .checked(checked)
                 .child(checkbox(checked, p))
-                .on_press_tx(move |s: &mut State, tx| {
+                .on_press(move |s: &mut State, tx: &mut Tx| {
                     tx.blur();
                     pick(s.tab_mut(), i);
                 });
@@ -645,7 +645,7 @@ fn menu(s: &State, pane: El, dark: bool, p: Palette, height: f32) -> El {
             .a11y_selected(active)
             .fill(if active { p.selected } else { p.panel })
             .child(label(name, 13., 540., ink))
-            .on_press(move |s| choose(s, i));
+            .on_press(move |s: &mut State| choose(s, i));
         if id.starts_with("external-") {
             item = item
                 .child(icon(&ic::ARROW_UP_RIGHT, 15.).color(p.dim))

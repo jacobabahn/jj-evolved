@@ -52,7 +52,9 @@ def crate_texts(pkg, directory, rune, rust):
     )]
     if pkg["license_file"]:
         files.append(directory / pkg["license_file"])
-    if name.startswith("rune") and directory.is_relative_to(rune) and not files:
+    # Rune's own crates (including procwatch) inherit its workspace license.
+    # Vendored crates such as rune-accesskit-windows keep their upstream terms.
+    if directory.parent in (rune / "crates", rune / "themes") and not files:
         files.append(rune / "LICENSE")
     if name == "rune-highlights":
         files.append(directory / "vendor/LICENSE.md")
@@ -63,8 +65,8 @@ def crate_texts(pkg, directory, rune, rust):
 
     # These packages omit the workspace license from the published crate.
     # Keep exceptions explicit; a new omission should fail the package job.
-    if name in ("accesskit", "accesskit_consumer", "accesskit_windows", "accesskit_macos",
-                "accesskit_unix", "accesskit_atspi_common", "dispatch"):
+    if name in ("accesskit", "accesskit_consumer", "rune-accesskit-windows", "rune-accesskit-macos",
+                "rune-accesskit-unix", "rune-accesskit-atspi-common", "dispatch"):
         return [mit_terms()]
     if name in ("gl_generator", "khronos_api", "spirv", "wasmparser"):
         return [(rust / "licenses/Apache-2.0.txt").read_text(encoding="utf-8")]
