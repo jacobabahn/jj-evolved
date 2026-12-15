@@ -429,6 +429,8 @@ fn app() -> App<State> {
         poll: Some(State::poll),
         ..AppSpec::new("jj-evolved", (1360., 860.), State::default, chrome::view)
     })
+    // Match the Linux desktop entry even when the AppImage launches as AppRun.
+    .app_id("jj-evolved-desktop")
     .chrome(chrome::WINDOW)
     .on_key_capture(keys::handle)
     .on_close_request(|s, _| {

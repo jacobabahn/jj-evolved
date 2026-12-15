@@ -2,11 +2,11 @@
 
 Open a Jujutsu workspace, select a revision on the left, and inspect its changes on the right. The desktop client uses Rust and [Rune](https://github.com/anomalyco/rune) for the window, drawing, input, and accessibility. It shares repository operations with the [terminal client](../README.md).
 
-**[Build or install a test package](PACKAGING.md)** for Apple Silicon macOS or x64 Windows. The packages include jj 0.47.1 and the repository service. The standalone app needs neither Bun nor a system jj installation. The macOS package is ad-hoc signed; the Windows package is unsigned.
+**[Build or install a test package](PACKAGING.md)** for Linux x64 (AppImage, Debian package or portable archive), Apple Silicon macOS or Windows x64. The packages include jj 0.47.1 and the repository service. The standalone app needs neither Bun nor a system jj installation. The macOS package is ad-hoc signed; the Linux and Windows packages are unsigned.
 
 ## Run from source
 
-Use Git, rustup, Bun 1.4.2, and jj 0.47.1 on `PATH`. Install Xcode command line tools on macOS or the MSVC C++ build tools and Windows SDK on Windows. Run these commands at the repository root:
+Use Git, rustup, Bun 1.4.2, and jj 0.47.1 on `PATH`. On Ubuntu, install `build-essential pkg-config libwayland-dev libxkbcommon-dev libxkbcommon-x11-0 libvulkan1` and a Vulkan driver. Install Xcode command line tools on macOS or the MSVC C++ build tools and Windows SDK on Windows. Run these commands at the repository root:
 
 ```sh
 rustup toolchain install

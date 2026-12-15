@@ -87,6 +87,8 @@ jobs:
             runner: macos-15
           - platform: windows-x64
             runner: windows-2025
+          - platform: linux-x64
+            runner: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -105,6 +107,15 @@ jobs:
         with:
           python-version: "3.13"
       - run: "python -m pip install --require-hashes --only-binary=:all: -r desktop/packaging/requirements.txt"
+      - name: Install Linux packaging and virtual display dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            desktop-file-utils dpkg-dev squashfs-tools xz-utils xvfb xauth xdotool \
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-0 libx11-xcb1 libxcursor1 libxi6 libxrandr2 \
+            mesa-vulkan-drivers libvulkan1
+          echo 'VK_LOADER_DRIVERS_SELECT=lvp_icd*' >> "$GITHUB_ENV"
       - name: Build release binaries, smoke test the bundled service and create packages
         run: python desktop/packaging/package.py
       - name: Verify workspace paths and cancellation with bundled jj and system Git
