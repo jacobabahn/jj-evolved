@@ -450,7 +450,7 @@ fn details(rev: &Revision, expand: El, width: f32, p: Palette) -> El {
                 .help(format!("{hint} · {value}"))
                 .child(mono(short, 12., color).truncate().shrink())
                 .child(icon(&ic::COPY, 12.).color(p.dim))
-                .on_press_tx(move |_: &mut State, tx| tx.copy(value.clone())),
+                .on_press(move |_: &mut State, tx: &mut Tx| tx.copy(value.clone())),
         );
     }
     let mut details = col()
@@ -717,7 +717,7 @@ fn file_row(tab: &Tab, i: usize, p: Palette) -> El {
             p.hover
         })
         .press_fill(p.selected)
-        .on_press_tx(move |s: &mut State, tx| {
+        .on_press(move |s: &mut State, tx: &mut Tx| {
             files::select(s, i, tx.mods().primary(), tx.mods().shift);
         });
     if tab.page == Page::Browse {
@@ -739,7 +739,7 @@ fn file_row(tab: &Tab, i: usize, p: Palette) -> El {
                 .h(23.)
                 .help("Toggle selection · Shift-click to select a range")
                 .child(files::checkbox(checked, p))
-                .on_press_tx(move |s: &mut State, tx| {
+                .on_press(move |s: &mut State, tx: &mut Tx| {
                     files::select(s, i, true, tx.mods().shift);
                 }),
             );

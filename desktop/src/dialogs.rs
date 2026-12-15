@@ -83,7 +83,7 @@ fn open_folder(p: Palette) -> El {
         .hover_fill(p.accent.mix(p.on_accent, 0.1))
         .child(icon(&icons::FOLDER, 15.).color(p.on_accent))
         .child(label("Open folder…", 12.5, 640., p.on_accent))
-        .on_press_tx(State::folder)
+        .on_press(State::folder)
 }
 
 pub fn welcome(s: &State, p: Palette) -> El {

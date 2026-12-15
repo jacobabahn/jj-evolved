@@ -583,7 +583,7 @@ fn entry_row(t: &Tab, i: usize, height: f32, p: Palette) -> El {
                 .child(segment(i + 1 < h.entries.len() || h.more)),
         )
         .child(info.child(meta))
-        .on_press_tx(move |s: &mut State, tx| {
+        .on_press(move |s: &mut State, tx: &mut Tx| {
             tx.blur();
             let t = s.tab_mut();
             if let Some(index) = t.timeline.entries.iter().position(|e| e.id == id)
@@ -699,7 +699,7 @@ fn header(t: &Tab, p: Palette) -> El {
                 .help(format!("{copy} · {id}"))
                 .child(mono(short(&id), 12., p.muted))
                 .child(icon(&ic::COPY, 13.).color(p.dim))
-                .on_press_tx(move |_: &mut State, tx| tx.copy(id.clone())),
+                .on_press(move |_: &mut State, tx: &mut Tx| tx.copy(id.clone())),
         );
     }
     if h.mode == Mode::Status {
@@ -714,7 +714,7 @@ fn header(t: &Tab, p: Palette) -> El {
         .fill(p.raised)
         .child(icon(&ic::COPY, 14.).color(p.muted))
         .child(label("Copy all", 12.5, 550., p.text))
-        .on_press_tx(|s: &mut State, tx| tx.copy(s.tab().timeline.document.text.clone()));
+        .on_press(|s: &mut State, tx: &mut Tx| tx.copy(s.tab().timeline.document.text.clone()));
     bar = bar.child(if h.document.text.is_empty() || t.error.is_some() {
         copy.disabled(true).inert().opacity(0.5)
     } else {
