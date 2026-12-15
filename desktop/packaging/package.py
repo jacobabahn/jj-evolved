@@ -37,6 +37,7 @@ BUN_REVISION = "1.4.2+744846f84"
 JJ_ARCHIVES = {
     "aarch64-apple-darwin.tar.gz": "50129b527f7cd6aef82aebd4bb2b670bb56766adc509ef3279c4327aa3592255",
     "x86_64-pc-windows-msvc.zip": "72f9f80bc99d07a7f48d5f219cf5bab91f7e906e4b53f6c827948e646cd1152f",
+    "x86_64-unknown-linux-musl.tar.gz": "d4b657f622ee50929c8916466dfa3d6a6c17a0a32b50e7b2c793707ec9ebcad7",
 }
 
 
@@ -57,16 +58,20 @@ def check_pins():
     if revision != BUN_REVISION:
         raise RuntimeError(f"Expected Bun {BUN_REVISION} for the bundled notices, got {revision}")
     if not re.fullmatch(r"\d+\.\d+\.\d+", VERSION):
-        raise RuntimeError("Use a numeric X.Y.Z desktop version for macOS and Windows")
+        raise RuntimeError("Use a numeric X.Y.Z desktop version")
+
+
+def download(url, digest):
+    data = run("curl", "-fsSL", "--retry", "3", "--max-time", "180", url, stdout=subprocess.PIPE).stdout
+    if hashlib.sha256(data).hexdigest() != digest:
+        raise RuntimeError(f"SHA-256 mismatch for {url}")
+    return data
 
 
 def bundle_jj(archive, binaries, resources):
     name = f"jj-v{JJ_VERSION}-{archive}"
     url = f"https://github.com/jj-vcs/jj/releases/download/v{JJ_VERSION}/{name}"
-    data = run("curl", "-fsSL", "--retry", "3", url, stdout=subprocess.PIPE).stdout
-    if hashlib.sha256(data).hexdigest() != JJ_ARCHIVES[archive]:
-        raise RuntimeError(f"SHA-256 mismatch for {name}")
-
+    data = download(url, JJ_ARCHIVES[archive])
     if archive.endswith(".zip"):
         with zipfile.ZipFile(io.BytesIO(data)) as release:
             (binaries / "jj.exe").write_bytes(release.read("jj.exe"))
@@ -138,13 +143,13 @@ def smoke(binaries):
         run(test, cwd=tmp, env=env, timeout=180)
 
 
-def dependencies(archive, binaries, resources):
+def dependencies(archive, binaries, resources, *, target=None):
     if __package__:
         from .notices import write_notices
     else:
         from notices import write_notices
 
-    target = archive.split(".", 1)[0]
+    target = target or archive.split(".", 1)[0]
     host = run("rustc", "--print", "host-tuple", stdout=subprocess.PIPE, text=True).stdout.strip()
     if host != target:
         raise RuntimeError(f"Use a native {target} Rust toolchain")
@@ -270,14 +275,101 @@ END
         f"/DAppIcon={app_icon}", f"/O{DIST}", f"/F{name}-setup", HERE / "installer.iss")
 
 
+def debian_package(stage, root, binaries):
+    # Compute the minimum glibc and libgcc versions on the build host.
+    # Rune also loads its window and graphics libraries at runtime.
+    (stage / "debian/control").write_text(f"Source: {GUI}\n\nPackage: {GUI}\nArchitecture: amd64\n")
+    deps = run("dpkg-shlibdeps", "-O", binaries / GUI, binaries / SERVICE,
+               cwd=stage, text=True, stdout=subprocess.PIPE).stdout.strip()
+    if not deps.startswith("shlibs:Depends=") or "libc6 (" not in deps:
+        raise RuntimeError(f"Unexpected shared library dependencies: {deps}")
+    version = PACKAGE_VERSION.replace("-ci.", "~ci.")
+    deb = DIST / f"{GUI}_{version}_amd64.deb"
+    control = root / "DEBIAN/control"
+    control.parent.mkdir()
+    control.write_text(f"""Package: {GUI}
+Version: {version}
+Architecture: amd64
+Section: vcs
+Priority: optional
+Maintainer: JJ Evolved contributors <jacobabahn@users.noreply.github.com>
+Homepage: https://github.com/jacobabahn/jj-evolved
+Depends: {deps.split('=', 1)[1]}, libvulkan1, libwayland-client0, libxkbcommon-x11-0, libx11-xcb1, libxcursor1, libxi6, libxrandr2
+Recommends: git, xdg-desktop-portal, mesa-vulkan-drivers | vulkan-icd
+Description: Native desktop client for Jujutsu
+ Browse revision graphs, inspect diffs and preview history rewrites.
+ Includes a private copy of jj {JJ_VERSION}.
+""", encoding="utf-8")
+    run("dpkg-deb", "--root-owner-group", "-Zxz", "-z3", "--build", root, deb)
+    shutil.rmtree(control.parent)
+    return deb
+
+
+def appimage(stage, root, entry, artwork, name):
+    # A type-2 AppImage is the static runtime followed by a SquashFS AppDir.
+    # Reuse the Debian tree, with relative links so it can mount anywhere.
+    runtime = download("https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64",
+                       "2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d")
+    (root / "AppImage-LICENSE.txt").write_bytes(download(
+        "https://raw.githubusercontent.com/AppImage/type2-runtime/dd6cebedcbddde9c82f89b011e8e1d40b6e43868/LICENSE",
+        "aa154fc9070614bbe7921f89db11efd1dba7a1f3a41685958110e2230f9c0ca1"))
+    (root / "AppRun").symlink_to(f"usr/bin/{GUI}")
+    (root / entry.name).symlink_to(entry.relative_to(root))
+    (root / artwork.name).symlink_to(artwork.relative_to(root))
+    (root / ".DirIcon").symlink_to(artwork.name)
+    payload = stage / "app.squashfs"
+    run("mksquashfs", root, payload, "-noappend", "-all-root", "-no-progress", "-comp", "zstd",
+        "-Xcompression-level", "8")
+    image = DIST / f"{name}.AppImage"
+    with image.open("wb") as out, payload.open("rb") as src:
+        out.write(runtime)
+        shutil.copyfileobj(src, out)
+    image.chmod(0o755)
+    return image
+
+
+def linux(stage):
+    # Only the GUI goes on the user's PATH. Linux resolves current_exe()
+    # through the symlink, so the service and jj stay private to the app.
+    root = stage / "debian" / GUI
+    binaries = root / "usr/lib" / GUI
+    binaries.mkdir(parents=True)
+    dependencies("x86_64-unknown-linux-musl.tar.gz", binaries, binaries, target="x86_64-unknown-linux-gnu")
+    build(binaries)
+    (binaries / GUI).chmod(0o755)
+    smoke(binaries)
+
+    name = f"jj-evolved-{PACKAGE_VERSION}-linux-x64"
+    portable = DIST / f"{name}-portable.tar.gz"
+    run("tar", "--owner=0", "--group=0", "--numeric-owner", "-czf", portable, "-C", binaries.parent, GUI)
+
+    launcher = root / "usr/bin" / GUI
+    launcher.parent.mkdir()
+    launcher.symlink_to(f"../lib/{GUI}/{GUI}")
+    entry = root / "usr/share/applications" / f"{GUI}.desktop"
+    entry.parent.mkdir(parents=True)
+    shutil.copyfile(HERE / entry.name, entry)
+    run("desktop-file-validate", entry)
+    artwork = root / "usr/share/icons/hicolor/scalable/apps" / f"{GUI}.svg"
+    artwork.parent.mkdir(parents=True)
+    shutil.copyfile(HERE / "icon.svg", artwork)
+
+    deb = debian_package(stage, root, binaries)
+    image = appimage(stage, root, entry, artwork, name)
+    run("xvfb-run", "-a", "-s", "-screen 0 1440x900x24", sys.executable, HERE / "linux_smoke.py",
+        binaries / "jj", portable, deb, image)
+
+
 if __name__ == "__main__":
     if sys.argv[1:] == ["--check-pins"]:
         check_pins()
         sys.exit(0)
     host = (platform.system(), platform.machine().lower())
-    package = {("Darwin", "arm64"): macos, ("Windows", "amd64"): windows}.get(host)
+    package = {("Darwin", "arm64"): macos, ("Windows", "amd64"): windows, ("Linux", "x86_64"): linux}.get(host)
     if not package:
-        raise SystemExit("Build natively on Apple Silicon or Windows x64.")
+        raise SystemExit("Build natively on Apple Silicon, Windows x64 or Linux x64.")
+    if package is linux:
+        os.umask(0o022)  # Normalize system directory permissions inside the .deb.
     check_pins()
     stage = TARGET / "package"
     if stage.exists():

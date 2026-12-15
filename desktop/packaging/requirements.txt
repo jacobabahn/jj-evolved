@@ -1,4 +1,4 @@
-# PyPI CPython 3.13 wheels: macOS arm64, Windows x64, Linux x64 (local checks).
+# PyPI CPython 3.13 wheels: macOS arm64, Windows x64, Linux x64.
 Pillow==12.3.0 \
     --hash=sha256:d69141514cc30b774ceea5e3ed3a6635c8d8a96edf664689b890f4089111fb35 \
     --hash=sha256:1cca606cd25738df4ed873d5ad46bbdb3d83b5cbca291f6b4ff13a4df6b0bbe8 \

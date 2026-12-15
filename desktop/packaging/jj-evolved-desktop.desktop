@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=JJ Evolved
+Comment=Browse and reshape Jujutsu history
+Exec=jj-evolved-desktop %F
+Icon=jj-evolved-desktop
+StartupWMClass=jj-evolved-desktop
+Terminal=false
+Categories=Development;RevisionControl;
