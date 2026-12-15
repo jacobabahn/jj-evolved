@@ -429,6 +429,7 @@ fn app() -> App<State> {
         poll: Some(State::poll),
         ..AppSpec::new("jj-evolved", (1360., 860.), State::default, chrome::view)
     })
+    .chrome(chrome::WINDOW)
     .on_key_capture(keys::handle)
     .on_close_request(|s, _| {
         if s.can_exit() {

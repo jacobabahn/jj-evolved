@@ -1,7 +1,15 @@
 use crate::style::*;
 use crate::{Page, Popup, State, dialogs, graph, inspector, name, review};
-use rune::{Cursor, Cx, El, Icon, Phase, col, el, icon, row};
+use rune::{Chrome, ChromeInsets, Cursor, Cx, El, Icon, Phase, col, el, icon, row};
 use rune_theme_opencode::icons as ic;
+
+const TAB_HEIGHT: f32 = 48.;
+const TAB_PADDING: f32 = 14.;
+pub const WINDOW: Chrome = Chrome {
+    traffic_lights: Some((TAB_PADDING, (TAB_HEIGHT - Chrome::TRAFFIC_LIGHT) / 2.)),
+    drag_regions: true,
+    ..Chrome::DEFAULT
+};
 
 pub static LOGO: Icon = Icon {
     name: "fork",
@@ -44,7 +52,7 @@ fn tool(
         .on_press(action)
 }
 
-fn tabs(s: &State, p: Palette, dark: bool, width: f32) -> El {
+fn tabs(s: &State, p: Palette, dark: bool, width: f32, insets: ChromeInsets) -> El {
     let mut strip = row()
         .key("tabs")
         .scroll_x()
@@ -118,11 +126,14 @@ fn tabs(s: &State, p: Palette, dark: bool, width: f32) -> El {
         s.popup(Popup::Switch)
     }));
     let mut top = row()
-        .h(48.)
+        .h(TAB_HEIGHT + insets.top)
+        .pt(insets.top)
         .w_full()
+        .window_drag()
         .center_y()
         .gap(12.)
-        .px(14.)
+        .pl(TAB_PADDING + insets.leading)
+        .pr(TAB_PADDING + insets.trailing)
         .fill(p.panel)
         .child(
             control("switch", "Switch repository", p)
@@ -682,13 +693,18 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let dark = sync_theme(s, cx.system_dark());
     let p = Palette::new(dark);
     let width = cx.window_size().0;
+    let mut insets = cx.chrome_insets();
+    // Rune's headless macOS overlay on other platforms reports only the titlebar inset.
+    if insets.leading == 0. && insets.trailing == 0. {
+        insets.leading = cx.titlebar_inset();
+    }
     let mut body = col()
         .key("app")
         .instant_changes()
         .w_full()
         .h_full()
         .fill(p.bg)
-        .child(tabs(s, p, dark, width).key("tab-bar"))
+        .child(tabs(s, p, dark, width, insets).key("tab-bar"))
         .child(rule(p).key("top-rule"));
     if s.tabs.is_empty() || s.tab().snapshot.root.is_empty() {
         body = body.child(dialogs::welcome(s, p).key("welcome"));
