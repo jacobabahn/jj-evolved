@@ -1811,8 +1811,8 @@ export function createApp(renderer: CliRenderer, repository: Repository, theme: 
           }];
         });
       };
-      const rows = [...new Set(bookmarks.map(item => item.name))].map((name): Choice => {
-        const named = bookmarks.filter(item => item.name === name);
+      const byName = Map.groupBy(bookmarks, item => item.name);
+      const rows = Array.from(byName, ([name, named]): Choice => {
         const local = named.find(item => !item.remote && item.targets.length);
         const others = named.filter(item => isRealRemote(item) && item.targets.length);
         const tracking = (remote: Bookmark): Choice => ({
