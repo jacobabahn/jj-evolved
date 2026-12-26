@@ -95,8 +95,13 @@ export function revsetCompletions(value: string, cursor: number, symbols: Revset
     }
     candidates.push(...functions.map(([signature, summary]) => callable("function", signature, summary, existingCall)));
   }
+  const seen = new Set<string>();
   return candidates.filter(item => item.label.startsWith(rawPrefix) || item.text.startsWith(prefix))
-    .filter((item, index, items) => items.findIndex(other => other.text === item.text) === index)
+    .filter(item => {
+      if (seen.has(item.text)) return false;
+      seen.add(item.text);
+      return true;
+    })
     .sort((a, b) => a.label.localeCompare(b.label))
     .map(item => ({ ...item, start, end }));
 }
