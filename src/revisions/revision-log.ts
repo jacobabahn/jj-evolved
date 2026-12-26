@@ -19,15 +19,14 @@ const changedIds = (before: ReadonlySet<string>, after: ReadonlySet<string>) =>
 // remotes. A remote in step with its local bookmark, and the @git mirror of it, add nothing and get no badge of their own.
 // Git cannot store a conflicted bookmark, so its @git mirror stays on one of the local targets, where the local badge
 // already is; that mirror is folded too.
-function badgeText(bookmark: Bookmark, bookmarks: Bookmark[]): string | null {
-  const others = bookmarks.filter(item => item.name === bookmark.name && item !== bookmark);
+function badgeText(bookmark: Bookmark, named: Bookmark[]): string | null {
   if (bookmark.remote) {
-    const local = others.find(item => !item.remote);
+    const local = named.find(item => !item.remote);
     const mirrored = local?.conflict && !isRealRemote(bookmark) && bookmark.targets.every(id => local.targets.includes(id));
     const folded = local && (mirrored || (bookmark.tracked || !isRealRemote(bookmark)) && sameTarget(local, bookmark));
     return folded ? null : `[${bookmark.name}@${bookmark.remote}${bookmark.conflict ? "!" : ""}]`;
   }
-  const tracked = others.filter(item => isRealRemote(item) && item.tracked && item.targets.length);
+  const tracked = named.filter(item => isRealRemote(item) && item.tracked && item.targets.length);
   const ahead = Math.max(0, ...tracked.map(item => item.ahead ?? 0)), behind = Math.max(0, ...tracked.map(item => item.behind ?? 0));
   const counts = bookmark.conflict ? "" : `${ahead ? `↑${ahead}` : ""}${behind ? `↓${behind}` : ""}`;
   return `[${bookmark.name}${bookmark.localOnly ? "*" : ""}${bookmark.conflict ? "!" : ""}${counts && ` ${counts}`}]`;
@@ -92,6 +91,19 @@ export class RevisionLog extends ScrollBoxRenderable {
     this.bookmarkSources.clear();
     this.revisionSources.clear();
     this.revisions = snapshot.revisions;
+    // One badge position per target in input order, including remotes that fold into the local badge.
+    // Sync counts also need same-name bookmarks whose targets are outside the loaded graph.
+    const byName = Map.groupBy(bookmarks, item => item.name);
+    const byCommit = new Map<string, Bookmark[]>();
+    for (const bookmark of bookmarks) {
+      const targets = bookmark.targets;
+      for (const id of targets.length > 1 ? new Set(targets) : targets) {
+        if (!this.revisionIndexes.has(id)) continue;
+        const group = byCommit.get(id);
+        if (group) group.push(bookmark);
+        else byCommit.set(id, [bookmark]);
+      }
+    }
     for (const [rowIndex, row] of snapshot.graph.entries()) {
       const revision = row.kind === "edge" ? null : row.revision;
       const revisionIndex = revision ? this.revisionIndexes.get(revision.commitId) ?? null : null;
@@ -103,8 +115,8 @@ export class RevisionLog extends ScrollBoxRenderable {
       if (painted.bookmarkPreview) painted.bookmarkPreview.fg = theme.bookmark;
       if (revision) this.revisionSources.set(painted.label, revision);
       if (heading && revision) {
-        for (const [index, bookmark] of bookmarks.filter(item => item.targets.includes(revision.commitId)).entries()) {
-          const text = badgeText(bookmark, bookmarks);
+        for (const [index, bookmark] of (byCommit.get(revision.commitId) ?? []).entries()) {
+          const text = badgeText(bookmark, byName.get(bookmark.name)!);
           if (!text) continue;
           const badge = new EllipsisText(this.ctx, {
             id: `bookmark-${rowIndex}-${index}`, height: 1, marginLeft: 1, flexShrink: 0, selectable: false,

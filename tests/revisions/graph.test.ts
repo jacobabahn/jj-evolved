@@ -256,6 +256,24 @@ test("bookmark badges fold a synced remote into the local badge and show ahead, 
   } finally { log.destroyRecursively(); screen.renderer.destroy(); }
 });
 
+test("badge positions include folded remotes and sync counts include targets outside the graph", async () => {
+  const screen = await createTestRenderer({ width: 80, height: 10 });
+  const log = new RevisionLog(screen.renderer);
+  screen.renderer.root.add(log);
+  try {
+    const snapshot = longSnapshot("Rev", 1);
+    const targets = [snapshot.revisions[0]!.commitId];
+    const local = { name: "topic", remote: "", targets, conflict: false };
+    log.setSnapshot(snapshot, [
+      { ...local, remote: "git" },
+      { ...local, remote: "origin", targets: ["a".repeat(40)], tracked: true, ahead: 3 },
+      local,
+    ]);
+    await screen.renderOnce();
+    expect((screen.renderer.root.findDescendantById("bookmark-0-1") as TextRenderable).plainText).toBe("[topic ↑3]");
+  } finally { screen.renderer.destroy(); }
+});
+
 test("rows outside the viewport are painted when they scroll into view and after a reused refresh", async () => {
   const screen = await createTestRenderer({ width: 60, height: 20 });
   const log = new RevisionLog(screen.renderer);
