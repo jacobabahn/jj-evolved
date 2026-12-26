@@ -124,7 +124,8 @@ jobs:
           $jj = Get-ChildItem desktop/target/package -Recurse -File -Filter "jj*" | Where-Object { $_.Name -in @("jj", "jj.exe") }
           if (@($jj).Count -ne 1) { throw "Expected one bundled jj executable" }
           $env:PATH = $jj.DirectoryName + [IO.Path]::PathSeparator + $env:PATH
-          bun test desktop/bridge-actions.test.ts desktop/external.test.ts -t "stop and cancel interrupt network work|trailing space|stop interrupts the waiting editor|repository service EOF"
+          # Explicit paths keep Bun's test discovery out of the DMG staging link to /Applications.
+          bun test ./desktop/bridge-actions.test.ts ./desktop/external.test.ts -t "stop and cancel interrupt network work|trailing space|stop interrupts the waiting editor|repository service EOF"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: jj-evolved-${{ matrix.platform }}
