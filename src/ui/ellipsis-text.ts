@@ -87,6 +87,10 @@ export class EllipsisText extends TextRenderable {
 export function fitText(text: string, width: number, widthMethod: WidthMethod, keep: "start" | "end" = "start"): string {
   if (textWidth(text, widthMethod) <= width) return text;
   if (width <= 0) return "";
+  // Printable ASCII has one column per grapheme in every width method, and none can join the ellipsis.
+  if (Number.isInteger(width) && !/[^\x20-\x7e]/.test(text)) {
+    return keep === "start" ? text.slice(0, width - 1) + ELLIPSIS : ELLIPSIS + text.slice(text.length - width + 1);
+  }
   const bounds = [0, ...[...new Intl.Segmenter().segment(text)].map(({ index, segment }) => index + segment.length)];
   const part = (count: number) => keep === "start" ? text.slice(0, bounds[count]) : text.slice(bounds[bounds.length - 1 - count]);
   const cut = (count: number) => keep === "start" ? part(count) + ELLIPSIS : ELLIPSIS + part(count);

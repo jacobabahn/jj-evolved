@@ -23,6 +23,18 @@ test("fitText keeps the start and ends a cut with one ellipsis column", () => {
   }
 });
 
+test("printable ASCII fills one column per character, including either cut at width one", () => {
+  const text = Array.from({ length: 95 }, (_, i) => String.fromCharCode(32 + i)).join("");
+  for (const method of ["unicode", "unicode-wide", "wcwidth"] as const) {
+    expect(textWidth(text, method)).toBe(text.length);
+    expect(textWidth("…", method)).toBe(1);
+    for (const width of [1, 2, 40, text.length - 1]) {
+      expect(fitText(text, width, method)).toBe(text.slice(0, width - 1) + "…");
+      expect(fitText(text, width, method, "end")).toBe("…" + text.slice(text.length - width + 1));
+    }
+  }
+});
+
 // A suffix whose first code point joins the … in front of it can be wider than a longer suffix: here "…‼" is two
 // columns and "…‼" with the skin tone, variation selector and Mongolian vowel separator before it is four.
 test("fitText keeps the longest end that fits, even past a shorter one that is wider with the …", () => {
