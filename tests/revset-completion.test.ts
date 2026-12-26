@@ -72,6 +72,15 @@ test("functions show signatures and place the cursor between parentheses that ta
   expect(applyCompletion("al", all!)).toEqual({ value: "all()", cursor: 5 });
 });
 
+test("matching symbols with the same insertion keep the first suggestion", () => {
+  const symbols = { ...bookmarks, tags: ["main", "feature/topic", "main@origin"], aliases: [{ name: "main", definition: "@" }] };
+  const items = revsetCompletions("ma", 2, symbols);
+  expect(items.filter(item => item.text === "main").map(item => item.kind)).toEqual(["bookmark"]);
+  // The quoted tag and the remote bookmark have the same label but insert different expressions.
+  expect(items.filter(item => item.label === "main@origin").map(item => item.text)).toEqual(["main@origin", '"main@origin"']);
+  expect(revsetCompletions('"feat', 5, symbols).map(item => item.kind)).toEqual(["bookmark"]);
+});
+
 test("aliases and tags complete alongside bookmarks", () => {
   const symbols = {
     tags: ["v1.0", "release"],
