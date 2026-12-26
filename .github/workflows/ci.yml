@@ -32,7 +32,8 @@ jobs:
       - run: bun run typecheck
       - run: bun run check:architecture
       # No helper is built here, so every read goes through the jj CLI. The rust job covers the helper path.
-      - run: bun test
+      # Run files in separate workers; tests within a file still share setup and run in order.
+      - run: bun test --parallel=4
 
   rust:
     name: Rust helper
