@@ -122,7 +122,7 @@ test "form: Enter applies the review once and then shows the destination" {
 
 test "form: a held, repeated or early Enter doesn't apply" {
     let s = sf_reviewing()
-    mt_enter(mut s, 700 * MT_MS)
+    mt_enter(mut s, 400 * MT_MS)
     mt_key(mut s, terminal.KEY_ENTER, 2 * SECOND, 0, terminal.KEY_REPEAT)
     mt_enter(mut s, 2 * SECOND + 700 * MT_MS)
     assert mt_asked(mut s) == ""

@@ -78,6 +78,21 @@ test "menu: a held key or Enter chooses nothing" {
     assert mt_asked(mut s) == "" && !s.is_busy
 }
 
+test "menu: Enter chooses again right after another key, but not right after itself" {
+    let s = nu_git()
+    mt_enter(mut s, 10 * SECOND)
+    mt_prepared(mut s)
+    s.on_reply(.Written { failure: .Some(.Failed { message: "No route to host" }) }, 10 * SECOND)
+    mt_loaded(mut s, "a b w", "op")
+    s.effects.clear()
+    mt_enter(mut s, 10 * SECOND + 300_000_000)
+    assert mt_asked(mut s) == ""
+    s.on_event(.Key { code: 'j', mods: 0, kind: terminal.KEY_PRESS }, 10 * SECOND + 400_000_000)
+    s.on_event(.Key { code: 'k', mods: 0, kind: terminal.KEY_PRESS }, 10 * SECOND + 500_000_000)
+    mt_enter(mut s, 10 * SECOND + 600_000_000)
+    assert mt_asked(mut s) == "prepare Push completed."
+}
+
 test "menu: a push that fails is explained in the menu, and only a new press tries again" {
     let s = nu_git()
     mt_enter(mut s, 10 * SECOND)

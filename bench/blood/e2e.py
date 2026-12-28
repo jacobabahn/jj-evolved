@@ -355,17 +355,20 @@ def _(t):
     walk(t, "down", "up")
 
 
-@check("keys-g", "g and G do nothing", contract_only="the original's g opens the Git menu")
+@check("keys-g", "G does nothing, and g opens the Git menu", contract_only="the original has no G")
 def _(t):
     a = t.start()
     a.press("j", "j")
     a.p.settle()
     before = picture(a.s)
-    for k in ("g", "G", "g", "g"):
-        a.press(k)
-        a.p.settle(0.15)
-        a.alive()
-        expect(picture(a.s) == before, f"{k} changed the screen")
+    a.press("G")
+    a.p.settle(0.15)
+    a.alive()
+    expect(picture(a.s) == before, "G changed the screen")
+    a.press("g")
+    a.wait(lambda s: "No Git remotes are configured" in "".join(s.lines()), "what g found", 20)  # the fixture has none
+    a.press("esc")
+    a.wait(browsing, "Esc closes it")
 
 
 @check("keys-graph-home-end", "with the graph focused, End and Home scroll it to its ends; the selection and preview stay, and j goes on from the selection")
@@ -885,7 +888,7 @@ BROWSING = ["j", "j", "k", "down", "up", "tab", "j", "k", "pagedown", "pageup", 
 
 def browse(t, a, seconds):
     """All the contract's keys but D, over and over."""
-    keys = BROWSING + (["G", "g", "g"] if t.app.startswith("blood") else [])
+    keys = BROWSING + (["G", "G"] if t.app.startswith("blood") else [])
     end, n = time.time() + seconds, 0
     while time.time() < end:
         a.press(keys[n % len(keys)])
@@ -3971,7 +3974,7 @@ def _(t):
         rows = review(a.s)
         expect(rows[:2] == ["Review before applying · Squash preview", f"Source {source[:8]} / {commit(t, source)[:12]}"], f"the review starts with {rows[:2]}")
         text = t.repo.subject(dest).split("\n")
-        for line in [f"Squash from {labelled(t, source)}", f"Into {labelled(t, dest)}", "Files: all", "The source is abandoned if emptied.", *(l for l in text if l)]:
+        for line in [f"Squash from {labelled(t, source)}", f"Into {labelled(t, dest)}", "Files: all", "The source is abandoned if emptied.", *(("> " + l if is_port(a) else l) for l in text if l)]:
             expect(line in rows, f"the review lacks {line!r}")
         left, right = trees(a.s)
         for side, of, name in ((left, t.repo, "current"), (right, done, "proposed")):
@@ -5504,9 +5507,9 @@ for _name in MODES:
 # ---- keys whose actions the port leaves out
 
 # Batch 1 gives these no action in the graph. Enter isn't pressed behind them: it opens the description editor.
-OTHER_KEYS = ["A", "s", "v", "b", "B", "g", "o", "t", "c", "m", "H", "R", "f", "ctrl+s", "home", "end"]
+OTHER_KEYS = ["A", "s", "v", "o", "t", "c", "m", "H", "R", "f", "ctrl+s", "home", "end"]
 # These have one in the graph, but none while a destination is chosen.
-GRAPH_KEYS = ["L", "'", '"', "[", "]", "ctrl+o", "D", "e", "S", "a", "n", "space", "l", "right", "h", "left", "d", "w", "ctrl+e", "ctrl+n", "ctrl+p", "ctrl+u", "ctrl+d"]
+GRAPH_KEYS = ["b", "B", "g", "L", "'", '"', "[", "]", "ctrl+o", "D", "e", "S", "a", "n", "space", "l", "right", "h", "left", "d", "w", "ctrl+e", "ctrl+n", "ctrl+p", "ctrl+u", "ctrl+d"]
 
 
 @check("other-keys-browse", "each key of the original whose action the port leaves out, alone and followed by y, neither changes the repository nor ends the app",

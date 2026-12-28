@@ -1551,7 +1551,7 @@ priv fn mt_watch(mut w: World, mut s: State) {
 }
 
 priv fn mt_press(mut w: World, mut s: State, code: u32, mods: u8, kind: u8, is_held: bool) {
-    if code == terminal.KEY_ENTER && kind == terminal.KEY_RELEASE { w.last_enter_ns = .None }
+    if (code == terminal.KEY_ENTER) == (kind == terminal.KEY_RELEASE) { w.last_enter_ns = .None }
     w.last_input = "key $code mods $mods kind $kind in ${mt_mode(s)}"
     if code == terminal.KEY_ENTER && kind != terminal.KEY_RELEASE {
         let is_apart = w.last_enter_ns is .Some(last) && w.now >= last + 800 * MT_MS || w.last_enter_ns.is_none()

@@ -294,7 +294,8 @@ fn State.on_key(mut s: State, typed: u32, mods: u8, is_held: bool, now: u64) {
     s.escape_off_until = 0
     if !s.is_busy { s.is_message_held = false }
     let is_repeat = is_held || (s.last_enter_ns is .Some(last) && now < last + ENTER_UP_NS)
-    if typed == terminal.KEY_ENTER { s.last_enter_ns = .Some(now) }
+    // Another key in between means that Enter was let go.
+    s.last_enter_ns = if typed == terminal.KEY_ENTER { .Some(now) } else { .None }
     // Whatever is on screen: a fetch or push can take minutes.
     if typed == terminal.KEY_ESCAPE && s.is_network_busy() {
         if !s.is_cancelling {
