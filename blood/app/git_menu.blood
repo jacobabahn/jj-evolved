@@ -88,7 +88,7 @@ pub enum MenuRead {
 priv const NO_REMOTES: str = "No Git remotes are configured. Add one in your terminal with jj git remote add <name> <url>."
 
 /// What is said while it is read.
-fn read_label(what: MenuRead) -> str {
+pub fn read_label(what: MenuRead) -> str {
     match what {
         .Git { .. } | .Publish { .. } | .Remotes => "Loading remotes…"
         .Bookmarks { .. } => "Loading bookmarks…"

@@ -91,6 +91,15 @@ pub fn ReviewView.set_content(mut r: ReviewView, prepared: jjevolved.model.Prepa
 }
 
 fn ReviewView.set_disk(mut r: ReviewView, disk: jjevolved.model.DiskChanges) {
+    r.warning = disk_warning(disk)
+    r.files.clear()
+    list_files(mut r.files, "Deleted from disk", disk.deleted)
+    list_files(mut r.files, if disk.is_snapshot { "Changed back" } else { "Changed" }, disk.reverted)
+    list_files(mut r.files, "Brought back", disk.restored)
+}
+
+/// What happens to files on disk: a sentence, then how many files each way. Empty when nothing does.
+pub fn disk_warning(disk: jjevolved.model.DiskChanges) -> Vec<str> {
     let has_files = disk.count() > 0
     let sentence: str = if disk.other_workspace is .Some(name) {
         let whose: str = if name.is_empty() { "another workspace" } else { "the workspace ${jjevolved.preview.clean(name)}" }
@@ -105,13 +114,10 @@ fn ReviewView.set_disk(mut r: ReviewView, disk: jjevolved.model.DiskChanges) {
     } else {
         ""
     }
-    r.warning.clear()
-    if !sentence.is_empty() { r.warning.push(sentence) }
-    if has_files { r.warning.push(count_text(disk)) }
-    r.files.clear()
-    list_files(mut r.files, "Deleted from disk", disk.deleted)
-    list_files(mut r.files, if disk.is_snapshot { "Changed back" } else { "Changed" }, disk.reverted)
-    list_files(mut r.files, "Brought back", disk.restored)
+    let out: Vec<str> = []
+    if !sentence.is_empty() { out.push(sentence) }
+    if has_files { out.push(count_text(disk)) }
+    out
 }
 
 /// Such as "2 files deleted, 1 changed back, 1 brought back".

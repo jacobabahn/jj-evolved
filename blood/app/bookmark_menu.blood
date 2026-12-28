@@ -172,13 +172,13 @@ priv fn targets_text(b: jjevolved.model.Bookmark, on: Map<str, jjevolved.model.R
 }
 
 /// The deletion with its other answer to whether the remotes are included, when some track the bookmark.
-fn other_deletion(action: jjevolved.model.Mutation) -> Option<jjevolved.model.Mutation> {
+pub fn other_deletion(action: jjevolved.model.Mutation) -> Option<jjevolved.model.Mutation> {
     let .BookmarkDelete { name, remotes, push } = action else { return .None }
     if remotes.is_empty() { .None } else { .Some(.BookmarkDelete { name: name.clone(), remotes: remotes.clone(), push: !push }) }
 }
 
 /// What `r` does in the review of a deletion.
-fn deletion_hint(action: jjevolved.model.Mutation) -> Option<str> {
+pub fn deletion_hint(action: jjevolved.model.Mutation) -> Option<str> {
     let .BookmarkDelete { remotes, push, .. } = action else { return .None }
     if remotes.is_empty() { return .None }
     .Some("${if push { "keep it on" } else { "also delete on" }} ${std.text.join(remotes, ", ")}")
