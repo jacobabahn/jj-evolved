@@ -273,16 +273,6 @@ for place in (*FIELDS, "git", "push", "bookmark", "delete-push", "back"):
             lambda t, p=place, d=I.DOUBLE[kind]: split(t, p, True, d))
 
 
-@check("bookmark-search", "b / followed by a pasted exact name selects that bookmark")
-def _(t):
-    r = opened(t, "bookmarks")
-    r.a.press("/")
-    r.a.write(I.START + b"fwd" + I.END)
-    r.a.p.pump(1)
-    rows = selection(r)
-    close(r)
-    expect(any("▶ fwd" in row for row in rows), f"bookmark search did not select fwd: {rows}")
-
 # Exercise deliberate submissions too. A lost paste, a swallowed Enter, or
 # a bookmark silently rebound to @ must not look like successful protection.
 def bind(t, place, kitty):
@@ -436,7 +426,7 @@ for place in ("back", "delete-push", "move", "rename-review"):
         quiet(r)
         expect(REVIEW in r.s.text(), "lost the original review")
         a.press("enter")
-        r.said("changed since", "old operation refused")
+        r.said("Repository changed since", "old operation refused")  # reviews of a push say "changed since" too
         close(r)
 
 

@@ -98,6 +98,11 @@ while [ ! -e "{go}" ] && [ $n -lt {most} ]; do sleep 0.02; n=$((n + 1)); done
 """
 
 
+def chosen(s):
+    """The highlighted row of an open list."""
+    return [line for line in s.lines() if "▶" in line]
+
+
 class Remote:
     """The app, with its remotes beside the repository."""
 
@@ -178,7 +183,10 @@ class Remote:
             for _ in range(12):
                 if row.search(self.s.text()):
                     break
+                # Over a slow link the screen lags behind the keys: go on only once it shows this move.
+                before = chosen(self.s)
                 self.a.press("j")
+                self.a.p.pump(5, lambda s: chosen(s) != before)
                 self.a.p.settle(0.1)
             expect(row.search(self.s.text()), f"no row {name}")
             self.a.p.pump(0.8)  # an Enter soon after another counts as the same one, held down
@@ -432,8 +440,8 @@ def _(t):
     r.arrived(gate)
     r.shim.rule("oplog", "fail", "Error: planted refresh failure\n")
     r.open(gate)
-    # BUSY also matches a truncated "Reading the history again failed" message.
-    r.a.wait(lambda s: "Fetched origin" in s.lines()[1] and "Reading the history again failed" in s.lines()[1], "the fetch and the failed refresh")
+    # The line at the top has no room for all of it; Ctrl+E shows the rest.
+    r.a.wait(lambda s: "Fetched origin" in s.lines()[1] and "full error" in s.lines()[1], "the fetch and the failed refresh")
     report = "".join(r.full().split())
     expect("Readingthehistoryagainfailed" in report and "plantedrefreshfailure" in report, "the failed refresh isn't reported")
     r.shim.clear()
@@ -1055,7 +1063,7 @@ def bookmark_review(r, action):
             a.p.pump(0.8)
             a.press("enter")
     r.review()
-    expect("fwd" in r.s.text(), "the review doesn't name the bookmark")
+    a.wait(lambda s: "fwd" in s.text(), "the review names the bookmark")
     if action in ("backward", "set", "move"):
         target = r.ids["F1" if action == "backward" else "X"][1]
         expect(target[:12] in r.s.text(), "the reviewed target differs")
