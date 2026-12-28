@@ -96,12 +96,19 @@ priv fn follows_review(root: str, head: WriteHead, selected: jjevolved.model.Rev
     fields[0] == head.operation && fields[1] == selected.change_id && fields.contains(selected.commit_id)
 }
 
+/// What to say when jj refuses to make a commit with the same text, author and time as one there is already, as when
+/// something is undone and done again quickly. jj's own words follow, for ^E.
+priv fn same_commit(failure: str) -> Option<str> {
+    if !failure.contains("Newly-created commit") || !failure.contains("already exists") { return .None }
+    .Some("Nothing was changed. jj made the same commit a moment ago; try again.\n$failure")
+}
+
 priv fn check_write(root: str, p: jjevolved.model.PreparedMutation, marker: str, failure: str = "") -> jjevolved.model.Applied needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.ApplyError } {
     try {
         let head = write_head(root, p.operation_id, marker)?
         if !head.wrote && !failure.is_empty() {
             if failure.contains("The revset has fewer than the expected 1 revisions (got 0)") { fail jjevolved.model.ApplyError.Failed { message: REWRITTEN_MESSAGE } }
-            fail jjevolved.model.ApplyError.Failed { message: failure.clone() }
+            fail jjevolved.model.ApplyError.Failed { message: same_commit(failure) ?? failure.clone() }
         }
         // Undo can legitimately restore divergent versions. Compare with the state it restores
         // as well as the review, while still checking for divergence caused by a late snapshot.

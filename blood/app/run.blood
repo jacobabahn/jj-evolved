@@ -429,7 +429,7 @@ priv fn answer(root: str, helper: jjevolved.repository.Helper, job: Job) -> Repl
             let operation = jjevolved.repository.latest_operation(root)?
             // Files edited a moment ago make a new operation. Undoing that would take the edits away, unasked.
             if jjevolved.repository.snapshot_op_id(root)? != operation.id {
-                fail jjevolved.model.JjError { message: "Files were just edited. Press u again to review undoing that." }
+                fail jjevolved.model.JjError { message: "Files were just edited. Undo again to review taking that back." }
             }
             .Prepared { request, prepared: jjevolved.repository.prepare(helper, .Undo { operation })? }
         }

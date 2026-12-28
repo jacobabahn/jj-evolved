@@ -344,7 +344,7 @@ def reviewing(s):
 
 
 def any_review(s):
-    return reviewing(s) or (bool(re.search(r"(Squash|Abandon|Edit) pre(view|…)", s.text())) and "Enter apply" in s.text())
+    return reviewing(s) or (bool(re.search(r"(Squash|Abandon|Edit|Split|Absorb|Restore files|Restore operation) pre(view|…)", s.text())) and "Enter apply" in s.text())
 
 
 def choosing(s):
@@ -389,7 +389,7 @@ class T(BaseT):
         (self.path / name).write_text(text)
 
 
-VERBS = ("rebase", "op", "new", "edit", "describe", "abandon", "squash")
+VERBS = ("rebase", "op", "new", "edit", "describe", "abandon", "squash", "split", "absorb", "restore")
 
 
 def check_marker(args):
@@ -419,11 +419,11 @@ def write_args(t, command):
     result = list(command)
     if command[0] in ("new", "edit", "abandon", "describe"):
         result[1] = revision_arg(t, command[1])
-    elif command[0] in ("rebase", "squash"):
+    elif command[0] in ("rebase", "squash", "split", "absorb", "restore"):
         for i, flag in enumerate(command):
             if flag in ("--", "--message"):
                 break
-            if flag in ("--source", "--revisions", "--onto", "--insert-before", "--insert-after", "--from", "--into"):
+            if flag in ("--source", "--revisions", "--onto", "--insert-before", "--insert-after", "--from", "--into", "--revision", "--changes-in"):
                 result[i + 1] = revision_arg(t, command[i + 1])
     return result
 

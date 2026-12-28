@@ -17,6 +17,8 @@ pub struct PickRow {
 /// Rows with one of them selected, never a header.
 pub struct Picker {
     pub title: str
+    /// One line to a row, without the descriptions.
+    pub is_compact: bool = false
     priv all: Vec<PickRow> = []
     /// Indexes into `all` of the rows the filter leaves.
     priv shown: Vec<u64> = []
@@ -100,10 +102,10 @@ priv fn picker_first(p: Picker, rows: u64) -> u64 {
     if first > 0 { first - 1 } else if p.at > 0 { 1 } else { 0 }
 }
 
-/// Draws the list, two lines to a row.
+/// Draws the list, two lines to a row unless it is compact.
 pub fn Picker.draw<Msg>(p: Picker, mut v: tui.View<Msg>, theme: Theme, width: u16, height: u16) {
     let method = v.width_method
-    let count = height.to_u64() / 2
+    let count = if p.is_compact { height.to_u64() } else { height.to_u64() / 2 }
     let first = picker_first(p, count)
     // A column of padding and the marker come before the text.
     let room = std.u64.saturating_sub(width.to_u64(), 3)
@@ -124,6 +126,7 @@ pub fn Picker.draw<Msg>(p: Picker, mut v: tui.View<Msg>, theme: Theme, width: u1
             let indent = if key_cols > 0 { std.text.repeat(" ", key_cols + 2) } else { "" }
             picker_line(mut v, ui.tokens.fit(name, room, ui.tokens.Cut.Right), if is_selected { "▶" } else { " " }
                 if is_selected { theme.menu_text } else { theme.text }, back, width)
+            if p.is_compact { continue }
             picker_line(mut v, ui.tokens.fit("$indent${clean(row.description)}", room, ui.tokens.Cut.Right), " "
                 if is_selected { theme.menu_text } else { theme.muted }, back, width)
         }

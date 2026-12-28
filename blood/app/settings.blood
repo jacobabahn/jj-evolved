@@ -23,6 +23,7 @@ fn State.open_themes(mut s: State) {
     }
     s.theme_before = .Some(s.theme_name.clone())
     s.act(open("Theme", entries, false))
+    s.picker.is_compact = true
     s.picker.select(at)
     s.preview_entry()
 }

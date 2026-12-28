@@ -2679,7 +2679,7 @@ def _(t):
     a.p.settle()
     (t.path / "late.txt").write_text("late edit\n")
     a.press("u")
-    a.wait(lambda s: browsing(s) and ("Files were just edited. Press u again to review undoing that." if t.app.startswith("blood") else "The latest operation changed") in s.lines()[1], "an error instead of a review")
+    a.wait(lambda s: browsing(s) and ("Files were just edited. Undo again to review taking that back." if t.app.startswith("blood") else "The latest operation changed") in s.lines()[1], "an error instead of a review")
     expect(not calls() and "before" in t.repo.read("bookmark", "list") and (t.path / "late.txt").exists(), "something was undone")
 
 
