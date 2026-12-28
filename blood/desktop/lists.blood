@@ -568,8 +568,26 @@ priv fn Tab.name_it(mut t: Tab, naming: jjevolved.app.Naming) {
 fn Tab.read_menu(mut t: Tab, what: jjevolved.app.MenuRead) {
     if t.is_busy || t.operation.is_empty() { return }
     t.begin(.Menu, jjevolved.app.read_label(what))
+    t.is_git_menu = what is .Git { .. }
     let request = t.request
     t.run(.Menu { request, what: what.clone() })
+}
+
+/// Whether the Git menu was asked for and isn't there yet.
+fn Tab.is_opening_git(t: Tab) -> bool { t.is_busy && t.work is .Menu && t.is_git_menu }
+
+/// Presses in the Git menu what was typed before it was there, so that g p does the same however fast it is typed.
+fn App.press_typed(mut a: App, now: u64) {
+    for typed in std.mem.replace(mut a.tabs[a.at].typed_ahead, []) {
+        // All that follows a key that started something or closed the menu is dropped.
+        if a.tabs[a.at].is_busy || !(a.tabs[a.at].sheet is .List { kind: .Menu { .. }, .. }) { return }
+        match typed {
+            .Text { text, is_held } => a.on_sheet_text(text, is_held, now)
+            // An Enter would choose a row nobody has seen, so it and what follows are dropped.
+            .Key { key, .. } if key is .Enter => return
+            .Key { key, mods, is_repeat } => a.on_sheet_key(key, mods, is_repeat, now)
+        }
+    }
 }
 
 fn Tab.on_menu(mut t: Tab, act: jjevolved.app.MenuAct) {

@@ -278,3 +278,117 @@ priv fn nu_open(mut s: State, act: MenuAct) {
     mt_key(mut s, 'r')
     nu_answer(mut s, act)
 }
+
+/// What came of `keys` after g on b, pressed before the Git menu is there or in it.
+priv fn nu_after(keys: [u32], names: str, remotes: str, is_quick: bool) -> str {
+    let s = mt_ready("a b w")
+    mt_pick(mut s, "b")
+    s.effects.clear()
+    mt_key(mut s, 'g')
+    let request = s.request
+    let all: Vec<jjevolved.model.Remote> = if remotes.is_empty() { [] } else { nu_remotes(remotes) }
+    let preferred: Option<jjevolved.model.Remote> = if all.len() > 0 && all[0].name == "origin" { .Some(all[0].clone()) } else { .None }
+    let menu: MenuAct = if all.is_empty() { .Notice { title: "Git", text: "No remotes" } } else { git_menu(all, preferred, .Some(mt_revision("b")), nu_found(names)) }
+    if is_quick { for key in keys { mt_key(mut s, key) } }
+    s.on_reply(.MenuAnswered { request, act: menu.clone() }, 0)
+    if !is_quick { for key in keys { mt_key(mut s, key) } }
+    let selected = if s.graph.selection() is .Some(r) { r.commit_id.clone() } else { "" }
+    "${mt_asked(mut s)} in ${mt_mode(s)} ${s.picker.title} ${s.picker.selection() ?? 99}, ${s.message}, on $selected, preview ${s.is_preview_shown}, help ${s.help.is_some()}"
+}
+
+test "menu: a key pressed before the Git menu is there does what it does in it" {
+    // Entries the menu has, ones it lacks here, and keys that mean something else without it.
+    let keys: Vec<u32> = ['p', 'n', 'f', 'F', 's', 'r', 'j', 'k', 'h', 'q', 'd', 'e', 'a', '?', '/', 'g', 'B', terminal.KEY_DOWN, terminal.KEY_TAB]
+    for remotes in ["origin", "origin two", "one two", ""] {
+        for names in ["", "x", "x y"] {
+            for key in keys {
+                let slow = nu_after([key], names, remotes, false)
+                assert nu_after([key], names, remotes, true) == slow
+                assert nu_after([key, 'f'], names, remotes, true) == nu_after([key, 'f'], names, remotes, false)
+            }
+        }
+    }
+    assert nu_after(['p'], "x", "origin", true).starts_with("read git, prepare Push completed. in pick Git")
+}
+
+/// Asked for the Git menu on b, which isn't there yet.
+priv fn nu_opening() -> State {
+    let s = mt_ready("a b w")
+    mt_pick(mut s, "b")
+    s.effects.clear()
+    mt_key(mut s, 'g', 10 * SECOND)
+    assert mt_asked(mut s) == "read git"
+    s
+}
+
+priv fn nu_opened(mut s: State, now: u64) {
+    let request = s.request
+    let remotes = nu_remotes("origin")
+    s.on_reply(.MenuAnswered { request, act: git_menu(remotes, .Some(remotes[0].clone()), .Some(mt_revision("b")), nu_found("x")) }, now)
+}
+
+test "menu: an Enter or a held key from before the Git menu is there starts nothing" {
+    let s = nu_opening()
+    mt_key(mut s, 'j', 11 * SECOND)
+    mt_enter(mut s, 11 * SECOND)
+    nu_opened(mut s, 11 * SECOND + 200_000_000)
+    assert mt_asked(mut s) == "" && !s.is_busy && mt_mode(s) == "pick" && s.is_preview_shown
+    // It is still down.
+    mt_enter(mut s, 11 * SECOND + 300_000_000)
+    assert mt_asked(mut s) == ""
+    mt_enter(mut s, 13 * SECOND)
+    assert mt_asked(mut s) == "read name"
+    let after = nu_opening()
+    mt_enter(mut after, 11 * SECOND)
+    mt_key(mut after, 'f', 11 * SECOND)
+    nu_opened(mut after, 12 * SECOND)
+    assert mt_asked(mut after) == "" && !after.is_busy && mt_mode(after) == "pick"
+    let held = nu_opening()
+    held.on_event(.Key { code: 'f', mods: 0, kind: terminal.KEY_REPEAT }, 11 * SECOND)
+    nu_opened(mut held, 12 * SECOND)
+    assert mt_asked(mut held) == "" && !held.is_busy
+}
+
+test "menu: only the first key pressed early starts something" {
+    let s = nu_opening()
+    let keys: Vec<u32> = ['f', 'p', 's']
+    for key in keys { mt_key(mut s, key, 11 * SECOND) }
+    nu_opened(mut s, 12 * SECOND)
+    assert mt_asked(mut s) == "prepare Fetch completed." && s.typed_ahead.is_empty()
+}
+
+test "menu: Escape gives the Git menu up with what was pressed for it, and so does a failure" {
+    let s = nu_opening()
+    let request = s.request
+    mt_key(mut s, 'p', 11 * SECOND)
+    mt_key(mut s, terminal.KEY_ESCAPE, 11 * SECOND)
+    assert !s.is_busy && s.is_browsing() && s.message == "Ready." && s.is_preview_shown
+    s.on_reply(.MenuAnswered { request, act: git_menu(nu_remotes("origin"), .None, .Some(mt_revision("b")), nu_found("x")) }, 12 * SECOND)
+    assert mt_asked(mut s) == "" && s.is_browsing()
+    mt_key(mut s, 'p', 12 * SECOND)
+    assert !s.is_preview_shown
+    let failing = nu_opening()
+    mt_key(mut failing, 'p', 11 * SECOND)
+    mt_failed(mut failing, "no remotes to read", 12 * SECOND)
+    assert mt_asked(mut failing) == "" && failing.is_browsing() && failing.message == "no remotes to read" && failing.is_preview_shown
+    // The next menu doesn't get it either.
+    mt_key(mut failing, 'g', 13 * SECOND)
+    nu_opened(mut failing, 14 * SECOND)
+    assert mt_asked(mut failing) == "read git" && !failing.is_busy
+}
+
+test "menu: the Git menu stays on its change, and takes early keys from the action menu too" {
+    let s = nu_opening()
+    s.on_msg(.SelectRevision(0), 11 * SECOND)
+    assert mt_selected(s) == "cb"
+    nu_opened(mut s, 12 * SECOND)
+    let from = mt_ready("a b w")
+    mt_pick(mut from, "b")
+    mt_key(mut from, ' ', 10 * SECOND)
+    from.picker.select(mt_row("Git"))
+    mt_enter(mut from, 10 * SECOND)
+    from.effects.clear()
+    mt_key(mut from, 'f', 10 * SECOND)
+    nu_opened(mut from, 11 * SECOND)
+    assert mt_asked(mut from) == "prepare Fetch completed."
+}

@@ -724,3 +724,90 @@ test "the details are read again when the working copy moves to the same commit"
     a.on_letter(Letter { tab: 1, news: .Reply { reply: .Loaded { request: a.tabs[0].request, revset: "all()", limit: 200, operation: "op2", snapshot, bookmarks: .Some([]) } } }, 30 * SECOND)
     assert a.tabs[0].selected == 1 && diffs_asked(mut a) == 1
 }
+
+/// The Git menu of a repository with one remote, for `revision`.
+fn sample_git_menu(revision: jjevolved.model.Revision) -> jjevolved.app.MenuAct {
+    let rows: Vec<jjevolved.ui.PickRow> = []
+    let acts: Vec<jjevolved.app.MenuAct> = [
+        .Apply { action: .Publish { remote: "origin", name: "x", revision: revision.clone() } }
+        .Read { what: .PublishName { remote: "origin", revision: revision.clone() } }
+        .Apply { action: .Fetch { remote: "origin" } }
+        .Read { what: .Stack { revision: revision.clone() } }
+        .Read { what: .Remotes }
+    ]
+    for key in ["p", "n", "f", "s", "r"] { rows.push(jjevolved.ui.PickRow { id: rows.len(), key: key.clone(), name: "Row $key", is_hotkey: true }) }
+    .Open { title: "Git", rows, acts, has_source: true }
+}
+
+/// What came of `text` after g on the third revision, typed before the Git menu is there or in it.
+fn after_git(text: str, is_quick: bool) -> str {
+    let a = sample_app(5)
+    a.on(.SelectRevision { at: 2 }, 0)
+    press(mut a, "g", SECOND)
+    let request = a.tabs[0].request
+    let menu = sample_git_menu(sample_revision(2))
+    if is_quick { press(mut a, text, SECOND) }
+    a.on_letter(Letter { tab: 1, news: .Reply { reply: .MenuAnswered { request, act: menu.clone() } } }, 2 * SECOND)
+    if !is_quick { press(mut a, text, 3 * SECOND) }
+    let asked = ""
+    for e in a.effects {
+        if e is .Order { order: .Job { job: .Prepare { action, .. }, .. }, .. } { asked = jjevolved.app.done_text(action) }
+        if e is .Order { order: .Job { job: .Menu { what: .Stack { .. } | .Remotes | .PublishName { .. }, .. }, .. }, .. } { asked = "a menu" }
+    }
+    let t = a.tabs[0]
+    "$asked, busy ${t.is_busy}, list ${t.sheet is .List { .. }} ${t.list.at}, on ${t.selected}, inspector ${a.is_inspector_shown} ${a.is_expanded}"
+}
+
+test "a key pressed before the Git menu is there does what it does in it" {
+    for text in ["p", "n", "f", "F", "s", "r", "j", "k", "d", "e", "?", "g"] { assert after_git(text, true) == after_git(text, false) }
+    assert after_git("p", true).starts_with("Push completed., busy true, list true")
+}
+
+test "an Enter, Escape or failure before the Git menu is there starts nothing" {
+    for way in ["enter", "escape", "failure", "click"] {
+        let a = sample_app(5)
+        a.on(.SelectRevision { at: 2 }, 0)
+        press(mut a, "g", SECOND)
+        let request = a.tabs[0].request
+        a.effects = []
+        if way == "enter" { press_key(mut a, .Enter, SECOND) }
+        if way == "click" { a.on(.SelectRevision { at: 0 }, SECOND) } else { press(mut a, "f", SECOND) }
+        if way == "escape" { press_key(mut a, .Escape, SECOND) }
+        if way == "failure" { answer(mut a, { request => .Failed { request, message: "no" } }, SECOND) }
+        else { a.on_letter(Letter { tab: 1, news: .Reply { reply: .MenuAnswered { request, act: sample_git_menu(sample_revision(2)) } } }, 2 * SECOND) }
+        assert !a.tabs[0].is_busy && a.tabs[0].typed_ahead.is_empty() && a.tabs[0].selected == 2
+        assert a.tabs[0].sheet is .List { .. } == (way == "enter" || way == "click")
+        for e in a.effects { assert !(e is .Order { order: .Job { job: .Prepare { .. }, .. }, .. }) }
+    }
+}
+
+/// Which tabs had a write prepared.
+fn tabs_prepared(a: App) -> Vec<u64> {
+    let tabs: Vec<u64> = []
+    for e in a.effects { if e is .Order { order: .Job { tab, job: .Prepare { .. } }, .. } { tabs.push(tab) } }
+    tabs
+}
+
+test "what is typed for the Git menu acts once and in its own tab" {
+    // The menu comes while another tab is shown.
+    let a = sample_app(5)
+    a.tabs.push(a.tabs[0].clone())
+    a.tabs[1].id = 2
+    press(mut a, "g", SECOND)
+    let request = a.tabs[0].request
+    press(mut a, "f", SECOND)
+    a.at = 1
+    a.effects = []
+    a.on_letter(Letter { tab: 1, news: .Reply { reply: .MenuAnswered { request, act: sample_git_menu(sample_revision(0)) } } }, 2 * SECOND)
+    assert a.at == 1 && !a.tabs[1].is_busy && a.tabs[0].typed_ahead.is_empty()
+    a.on_letter(Letter { tab: 1, news: .Reply { reply: .Failed { request, message: "old" } } }, 3 * SECOND)
+    assert tabs_prepared(a) == [1]
+    // Another tab's answer comes first.
+    let b = sample_app(5)
+    b.tabs.push(b.tabs[0].clone())
+    b.tabs[1].id = 2
+    press(mut b, "g", SECOND)
+    press(mut b, "f", SECOND)
+    b.on_letter(Letter { tab: 2, news: .Reply { reply: .Failed { request: 0, message: "old" } } }, 2 * SECOND)
+    assert b.tabs[0].typed_ahead.len() == 1 && tabs_prepared(b).is_empty()
+}

@@ -24,6 +24,8 @@ fn Tab.begin(mut t: Tab, work: Work, message: str) {
     t.request += 1
     t.is_checking = false
     t.is_busy = true
+    t.is_git_menu = false
+    t.typed_ahead = []
     t.work = work
     t.tell(message, false)
 }
@@ -250,6 +252,7 @@ fn list_disk(mut out: Vec<HeadRow>, title: str, paths: Vec<str>) {
 /// Reading the scope or preparing failed, so nothing was changed.
 fn Tab.on_not_prepared(mut t: Tab, message: str) {
     t.is_busy = false
+    t.typed_ahead = []
     t.source = .None
     t.last_error = message.clone()
     if t.sheet is .List { .. } { t.sync = .None }
@@ -470,6 +473,7 @@ fn Tab.go_back(mut t: Tab, now: u64) -> bool {
 fn Tab.drop_request(mut t: Tab) {
     t.request += 1
     t.is_busy = false
+    t.typed_ahead = []
     t.say("", false)
 }
 

@@ -233,6 +233,12 @@ pub enum ListKind {
 /// A list that Escape goes back to, as it was left.
 pub struct Level { pub kind: ListKind, pub title: str, pub all: Vec<Item>, pub text: str, pub at: u64 }
 
+/// Text or a key that is for a menu that isn't there yet.
+pub enum Typed {
+    Text { text: str, is_held: bool }
+    Key { key: ui.KeyIn, mods: ui.Mods, is_repeat: bool }
+}
+
 /// The graph of the revset, while revisions from outside it are shown.
 pub struct Behind { pub snapshot: jjevolved.model.Snapshot, pub selected: u64, pub scroll: f32 }
 
@@ -355,6 +361,9 @@ pub struct Tab {
     pub sync: Option<jjevolved.app.Sync> = .None
     /// The lists below the open sheet.
     pub trail: Vec<Level> = []
+    /// Whether the menu being read is the Git menu, and what was typed for it before it was there.
+    pub is_git_menu: bool = false
+    pub typed_ahead: Vec<Typed> = []
     /// What was searched for, and what that found in the revset.
     pub query: str = ""
     pub matches: Vec<jjevolved.model.Revision> = []

@@ -147,7 +147,10 @@ pub fn App.on_letter(mut a: App, move letter: Letter, now: u64) {
             a.tabs[at].say("This folder couldn't be opened.", true)
             a.tabs[at].hold(message, true)
         }
-        .Reply { reply } => a.tabs[at].on_reply(move reply, now)
+        .Reply { reply } => {
+            a.tabs[at].on_reply(move reply, now)
+            if !a.tabs[at].is_opening_git() { a.press_typed(now) }
+        }
         .Found { request, matches, is_last, error } => a.tabs[at].on_found(request, move matches, is_last, error, now)
         .Named { request, resolution } => a.tabs[at].on_resolved(request, resolution, now)
     }
@@ -212,7 +215,8 @@ pub fn App.on(mut a: App, move msg: Msg, now: u64) {
             a.wants_focus = true
             a.close_tab(at)
         }
-        .SelectRevision { at } => if a.has_tab() {
+        // The Git menu is about the change it was opened on.
+        .SelectRevision { at } => if a.has_tab() && !a.tabs[a.at].is_opening_git() {
             a.wants_focus = true
             a.tabs[a.at].pane = .History
             a.tabs[a.at].select(at, now)
@@ -328,6 +332,8 @@ fn App.on_key(mut a: App, key: ui.KeyIn, mods: ui.Mods, is_repeat: bool, now: u6
     if !a.has_tab() && !(mods.cmd && key is .Char { .. }) { return }
     if a.has_tab() && !(a.tabs[a.at].sheet is .Nothing) { return a.on_sheet_key(key, mods, is_repeat, now) }
     let plain = mods == ui.Mods {}
+    // Escape gives the menu up instead.
+    if a.has_tab() && a.tabs[a.at].is_opening_git() && !mods.cmd && !mods.ctrl && !mods.opt && !(key is .Escape) { return a.tabs[a.at].typed_ahead.push(.Key { key, mods, is_repeat }) }
     if mods.cmd && key is .Char { ch } {
         match ch | 32 {
             'o' | 'k' => if !is_repeat { a.act(.OpenFolder, now) }
@@ -392,6 +398,7 @@ fn App.on_text(mut a: App, text: str, is_held: bool, now: u64) {
     if !(a.tabs[a.at].sheet is .Nothing) { return a.on_sheet_text(text, is_held, now) }
     // While a destination is chosen, only the keys that move and choose do something.
     if a.tabs[a.at].choice.is_some() && !(text == "j" || text == "k" || text == "@" || text == "[" || text == "]" || text == "m" || text == "p" || text == "/") { return }
+    if a.tabs[a.at].is_opening_git() { return a.tabs[a.at].typed_ahead.push(.Text { text: text.clone(), is_held }) }
     let is_files = a.tabs[a.at].pane is .Files
     match text {
         "j" => if is_files { a.tabs[a.at].step_file(true) } else { a.tabs[a.at].move_by(1, now) }

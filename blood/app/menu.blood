@@ -7,6 +7,7 @@ priv fn naming_height(naming: Naming) -> OverlayHeight { .Rows { rows: if naming
 /// Reads what a menu needs, while the box that asked stays open.
 fn State.read_menu(mut s: State, what: MenuRead) {
     s.begin(.Menu)
+    s.is_git_menu = what is .Git { .. }
     if s.is_live() { s.announce(read_label(what)) } else { s.report(read_label(what), false) }
     s.effects.push(.Run(.Menu { request: s.request, what: what.clone() }))
 }
@@ -20,7 +21,24 @@ fn State.on_menu_answer(mut s: State, act: MenuAct, now: u64) {
     }
     if s.is_live() { s.end_announcement() } else { s.report("", false) }
     s.act(act)
+    s.press_typed(now)
     s.refresh_if_wanted(now)
+}
+
+/// Whether the Git menu was asked for and isn't there yet.
+fn State.is_opening_git(s: State) -> bool { s.is_busy && s.help.is_none() && s.work == Work.Menu && s.is_git_menu }
+
+/// Presses in the Git menu what was pressed before it was there, so that g p does the same however fast it is typed.
+priv fn State.press_typed(mut s: State, now: u64) {
+    let last_enter_ns = s.last_enter_ns
+    for (code, mods, is_held) in std.mem.replace(mut s.typed_ahead, []) {
+        // An Enter would choose an entry nobody has seen, so it and what follows are dropped. So is all that follows a key
+        // that started something or closed the menu.
+        if code == terminal.KEY_ENTER || s.is_busy || !(s.mode is .Pick { pick: Pick { kind: .Menu, .. } }) { break }
+        s.on_key(code, mods, is_held, now)
+    }
+    // One that is still down mustn't choose in the menu either.
+    s.last_enter_ns = last_enter_ns
 }
 
 /// Enter or a key in a menu. A notice has nothing to choose, so Enter closes it.

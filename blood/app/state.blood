@@ -73,7 +73,8 @@ pub fn State.start(mut s: State) {
 pub fn State.on_msg(mut s: State, msg: Msg, now: u64) {
     let is_back = s.note_input(now)
     match msg {
-        .SelectRevision { at } => if s.help.is_none() && !s.is_covered() && !(s.mode is .Files { .. } | .Search | .SetBookmark { .. }) {
+        // The Git menu is about the change it was opened on.
+        .SelectRevision { at } => if s.help.is_none() && !s.is_covered() && !s.is_opening_git() && !(s.mode is .Files { .. } | .Search | .SetBookmark { .. }) {
             let before = s.graph.selected
             let height = s.rows_inside()
             s.graph.select(at, height)
@@ -319,8 +320,8 @@ fn State.on_key(mut s: State, typed: u32, mods: u8, is_held: bool, now: u64) {
         return
     }
     if typed == 'c' && mods == terminal.MOD_CTRL { return s.effects.push(.Quit) }
-    // What is typed ahead is matched when its field is open.
-    if s.is_reading_candidates() { return s.type_ahead(typed, mods, is_held, now) }
+    // What is typed ahead is matched when its field or menu is open.
+    if s.is_reading_candidates() || s.is_opening_git() { return s.type_ahead(typed, mods, is_held, now) }
     let .Some(scope) = s.key_scope() else {
         s.keys.forget()
         return s.run_key(typed, mods, is_held, is_repeat, now)
@@ -572,6 +573,7 @@ fn State.begin(mut s: State, work: Work) {
     s.request += 1
     s.is_busy = true
     s.is_checking = false
+    s.is_git_menu = false
     s.work = work
 }
 
