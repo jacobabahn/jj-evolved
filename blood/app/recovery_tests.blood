@@ -1,0 +1,265 @@
+namespace jjevolved.app
+
+priv fn rt_answer(mut s: State, act: MenuAct) {
+    let request = s.request
+    s.on_reply(.MenuAnswered { request, act: act.clone() }, 0)
+}
+
+priv fn rt_operations(n: u64) -> Vec<jjevolved.model.Operation> {
+    let all: Vec<jjevolved.model.Operation> = []
+    for i in 0..n { all.push(jjevolved.model.Operation { id: "${std.text.repeat("0", 9)}${i + 100}${std.text.repeat("f", 116)}", description: "op $i\nmore", time: "now", is_current: i == 0 }) }
+    all
+}
+
+/// The files of b with the second of three marked.
+priv fn rt_files() -> State {
+    let s = mt_ready("a b w")
+    mt_pick(mut s, "b")
+    mt_key(mut s, 'l')
+    let request = s.files_request
+    let files: Vec<jjevolved.model.ChangedFile> = []
+    for path in ["a.txt", "b.txt", "c.txt"] { files.push(jjevolved.model.ChangedFile { path: path.clone(), status: .Modified }) }
+    s.on_reply(.Filed { request, revision: mt_revision("b"), files }, 0)
+    mt_key(mut s, 'j')
+    mt_key(mut s, ' ')
+    s.effects.clear()
+    s
+}
+
+priv fn rt_changed() -> Vec<jjevolved.model.ChangedFile> {
+    let files: Vec<jjevolved.model.ChangedFile> = []
+    for path in ["a.txt", "b.txt", "c.txt"] { files.push(jjevolved.model.ChangedFile { path: path.clone(), status: .Modified }) }
+    files
+}
+
+priv fn rt_abouts(mut s: State) -> u64 {
+    let n: u64 = 0
+    for e in s.effects { if e is .Run(.About { .. }) { n += 1 } }
+    s.effects.clear()
+    n
+}
+
+test "recovery: operations are listed with what each did, and one can be inspected or restored" {
+    let s = mt_ready("a b w")
+    mt_key(mut s, 'o')
+    assert mt_asked(mut s) == "read operations 50"
+    rt_answer(mut s, operations_menu(rt_operations(3), 50))
+    assert s.picker.title == "Operation history" && s.pick_title == "Selection preview" && rt_abouts(mut s) == 1
+    let request = s.diff_request
+    s.on_reply(.Diffed { request, commit_id: "", diff: jjevolved.preview.parse("what it did") }, 0)
+    let app = screen_app(s)
+    assert app.contains("@ op 0") && app.contains("what it did") && !app.contains("Source ") && !app.contains("Load older")
+    mt_key(mut s, 'j')
+    assert rt_abouts(mut s) == 1 && s.pick_view.diff.text == "Loading…"
+    // The answer for the one before is late.
+    s.on_reply(.Diffed { request, commit_id: "", diff: jjevolved.preview.parse("late") }, 0)
+    assert s.pick_view.diff.text == "Loading…"
+    mt_enter(mut s, 10 * SECOND)
+    assert s.picker.title == "Operation actions"
+    mt_enter(mut s, 20 * SECOND)
+    assert s.picker.title == "Operation 000000000101"
+    assert screen_app(s).contains("j/k scroll")
+    mt_key(mut s, terminal.KEY_ESCAPE)
+    mt_key(mut s, 'j')
+    s.effects.clear()
+    mt_enter(mut s, 30 * SECOND)
+    assert mt_asked(mut s) == "prepare Restored the repository to operation 000000000101."
+}
+
+test "recovery: older operations are added to the list, with the first of them selected" {
+    let s = mt_ready("a b w")
+    mt_key(mut s, 'o')
+    rt_answer(mut s, operations_menu(rt_operations(50), 50))
+    s.picker.select(50)
+    s.effects.clear()
+    mt_enter(mut s, 10 * SECOND)
+    assert mt_asked(mut s) == "read operations 100"
+    rt_answer(mut s, operations_menu(rt_operations(70), 100))
+    assert s.picker.selection() == .Some(50) && s.menu.rows.len() == 70 && s.trail.is_empty()
+    mt_key(mut s, terminal.KEY_ESCAPE)
+    assert mt_mode(s) == "browse" && s.preview.diff.text.contains("About")
+}
+
+test "recovery: v lists the versions of a change as of one operation" {
+    let s = mt_ready("a b w")
+    mt_pick(mut s, "b")
+    s.effects.clear()
+    mt_key(mut s, 'v')
+    assert mt_asked(mut s) == "read evolution 50"
+    let versions: Vec<jjevolved.model.Version> = []
+    for id in ["cb", "older"] { versions.push(jjevolved.model.Version { commit_id: id.clone(), description: "", operation: "describe", time: "now" }) }
+    rt_answer(mut s, evolution_menu(mt_revision("b"), versions, true, 50, "op-then"))
+    let app = screen_app(s)
+    assert app.contains("Selected · cb (no description)") && app.contains("Source ")
+    s.picker.select(2)
+    mt_enter(mut s, 10 * SECOND)
+    assert s.effects.any({ e => e is .Run(.Menu { what: .Evolution { limit: 100, operation_id: .Some(at), .. }, .. }) && at == "op-then" })
+}
+
+test "recovery: actions on chosen files go back to the list as it was" {
+    let actions: [(u32, str); 2] = [('A', "prepare Absorbed edits of change-b."), ('r', "prepare Restored files in change-b.")]
+    for (code, expected) in actions {
+        let s = rt_files()
+        mt_key(mut s, code)
+        assert mt_asked(mut s) == expected && mt_mode(s) == "files"
+        s.on_reply(.Prepared { request: s.request, prepared: mt_plan(.RestoreFiles { revision: mt_revision("b"), from: .None, files: ["b.txt"] }) }, 0)
+        assert mt_mode(s) == "review" && s.graph_title() == "Revisions · files of change-b"
+        mt_key(mut s, terminal.KEY_ESCAPE)
+        assert mt_mode(s) == "files" && s.graph.files.marked() == ["b.txt"] && s.graph.files.selected_path() == .Some("b.txt") && s.preview_title == "b.txt"
+        mt_key(mut s, code)
+        s.on_reply(.Prepared { request: s.request, prepared: mt_plan(.RestoreFiles { revision: mt_revision("b"), from: .None, files: ["b.txt"] }) }, 0)
+        mt_enter(mut s, 10 * SECOND)
+        s.on_reply(.Written { failure: .None }, 11 * SECOND)
+        mt_loaded(mut s, "a b w", "op2")
+        assert mt_mode(s) == "browse" && !s.graph.is_expanded() && s.message == "Restored files in change-b."
+    }
+}
+
+test "recovery: the file menu names the files, and its squash form goes back to it" {
+    let s = rt_files()
+    mt_key(mut s, 'm')
+    let app = screen_app(s)
+    assert s.picker.title == "File actions · 1 selected" && app.contains("Split · 1 selected") && s.pick_view.diff.text == "File:\n  b.txt"
+    mt_key(mut s, 'S')
+    assert mt_mode(s) == "form" && s.form.source.commit_id == "cb"
+    mt_key(mut s, terminal.KEY_ESCAPE)
+    assert mt_mode(s) == "pick"
+    mt_key(mut s, terminal.KEY_ESCAPE)
+    assert mt_mode(s) == "files" && s.graph.files.marked() == ["b.txt"]
+}
+
+test "recovery: files can be restored from another revision, which can't be their own" {
+    let s = rt_files()
+    mt_key(mut s, 'm')
+    s.picker.select(6)
+    s.effects.clear()
+    mt_enter(mut s, 10 * SECOND)
+    assert mt_asked(mut s) == "candidates all()"
+    s.on_reply(.CandidatesRead { request: s.request, revisions: [mt_revision("a"), mt_revision("b"), mt_revision("w")] }, 0)
+    assert s.picker.title == "Restore 1 selected of change-b from" && s.listed.len() == 2
+    s.effects.clear()
+    mt_enter(mut s, 20 * SECOND)
+    assert s.effects.any({ e => e is .Run(.Prepare { action: .RestoreFiles { from: .Some(from), files, .. }, .. }) && from.commit_id == "ca" && files == ["b.txt"] })
+}
+
+test "recovery: H shows a file's history, and ^O brings the revset and the files back" {
+    let s = rt_files()
+    mt_key(mut s, 'H')
+    assert s.effects.any({ e => e is .Run(.Load { revset: .Some(asked), .. }) && asked == "files(root-file:\"b.txt\")" }) && mt_mode(s) == "files"
+    s.on_reply(.Loaded { request: s.request, revset: "files(root-file:\"b.txt\")", limit: 200, operation: "op", snapshot: mt_snapshot("b") }, 0)
+    assert mt_mode(s) == "browse" && s.message == "^O goes back." && mt_selected(s) == "cb" && screen_app(s).contains("^O return")
+    s.effects.clear()
+    mt_ctrl(mut s, 'o')
+    assert s.effects.any({ e => e is .Run(.Load { revset: .Some(asked), .. }) && asked == "log" })
+    mt_loaded(mut s, "a b w")
+    assert mt_mode(s) == "files" && s.graph.files.marked() == ["b.txt"] && s.graph.files.selected_path() == .Some("b.txt") && s.file_returns.is_empty() && s.preview_title == "b.txt"
+}
+
+test "recovery: a history that jj refuses leaves the files open, and one whose change is gone says so" {
+    let s = rt_files()
+    mt_key(mut s, 'H')
+    mt_failed(mut s, "no such thing")
+    assert mt_mode(s) == "files" && s.message == "no such thing" && s.file_returns.is_empty()
+    mt_key(mut s, 'H')
+    s.on_reply(.Loaded { request: s.request, revset: "files(root-file:\"b.txt\")", limit: 200, operation: "op", snapshot: mt_snapshot("b") }, 0)
+    mt_ctrl(mut s, 'o')
+    mt_loaded(mut s, "a w")
+    assert mt_mode(s) == "browse" && s.message == "Collapsed changed files: the change left the graph."
+}
+
+test "split: files are ticked, described and reviewed, and Escape goes back through every step" {
+    let s = rt_files()
+    mt_key(mut s, 's')
+    assert mt_asked(mut s) == "read split b.txt"
+    rt_answer(mut s, .ChooseFiles { choice: SplitChoice.new(mt_revision("b"), rt_changed(), ["b.txt"], "1 selected") })
+    assert s.picker.title == "Split files · 1 selected" && s.menu.rows[1].name == "[x] M b.txt" && s.menu.rows[3].name == "Continue with 1 file"
+    s.effects.clear()
+    mt_key(mut s, ' ')
+    assert s.menu.rows[0].name == "[x] M a.txt" && s.picker.selection() == .Some(0) && s.effects.is_empty()
+    mt_enter(mut s, 10 * SECOND)
+    assert s.menu.rows[0].name == "[ ] M a.txt"
+    mt_key(mut s, 'c')
+    assert mt_mode(s) == "naming" && screen_app(s).contains("First change description")
+    let typed: [u32; 3] = ['o', 'n', 'e']
+    for c in typed { mt_key(mut s, c) }
+    mt_enter(mut s, 20 * SECOND)
+    assert s.picker.title == "Second change description"
+    mt_key(mut s, 'j')
+    mt_enter(mut s, 30 * SECOND)
+    assert mt_mode(s) == "naming" && s.field.text() == "About b"
+    mt_enter(mut s, 40 * SECOND)
+    assert s.effects.any({ e => e is .Run(.Prepare { action: .Split { files, description, second: .Some(second), .. }, .. }) && files == ["b.txt"] && description == "one" && second == "About b" })
+    mt_prepared(mut s, 40 * SECOND)
+    assert mt_mode(s) == "review"
+    mt_key(mut s, terminal.KEY_ESCAPE)
+    assert mt_mode(s) == "naming" && s.field.text() == "About b"
+    mt_key(mut s, terminal.KEY_ESCAPE)
+    mt_key(mut s, terminal.KEY_ESCAPE)
+    assert mt_mode(s) == "naming" && s.field.text() == "one"
+    mt_key(mut s, terminal.KEY_ESCAPE)
+    assert s.picker.title.starts_with("Split files") && s.menu.rows[1].name == "[x] M b.txt"
+    mt_key(mut s, terminal.KEY_ESCAPE)
+    assert mt_mode(s) == "files" && s.graph.files.marked() == ["b.txt"]
+}
+
+test "split: neither no file nor every file can be split off" {
+    let s = mt_ready("a b w")
+    mt_key(mut s, 's')
+    let files: Vec<jjevolved.model.ChangedFile> = [jjevolved.model.ChangedFile { path: "x", status: .Added }, jjevolved.model.ChangedFile { path: "y", status: .Added }]
+    rt_answer(mut s, .ChooseFiles { choice: SplitChoice.new(mt_revision("w"), files, [], "") })
+    mt_key(mut s, 'c')
+    assert s.is_error && s.message == "Select at least one file." && screen_app(s).contains("Select at least one file.")
+    // The key went to the last row.
+    for _ in 0..2 {
+        mt_key(mut s, 'k')
+        mt_key(mut s, ' ')
+    }
+    mt_key(mut s, 'c')
+    assert s.is_error && s.message == "Leave at least one file for the second change." && mt_mode(s) == "pick"
+    let one = mt_ready("a b w")
+    mt_key(mut one, 's')
+    rt_answer(mut one, .ChooseFiles { choice: SplitChoice.new(mt_revision("w"), [jjevolved.model.ChangedFile { path: "x", status: .Added }], [], "") })
+    assert screen_app(one).contains("fewer than two changed files")
+}
+
+test "tools: an editor that changed nothing goes back to the files, and one that did closes them" {
+    for changed in [false, true] {
+        let s = rt_files()
+        mt_key(mut s, 'm')
+        s.picker.select(1)
+        s.effects.clear()
+        mt_enter(mut s, 10 * SECOND)
+        assert s.message == "Opening JJ's diff editor for split…" && s.effects.any({ e => e is .Run(.Confirm { tool: .Split { files, .. }, .. }) && files == ["b.txt"] })
+        s.on_reply(.Confirmed { request: s.request, tool: .Split { revision: mt_revision("b"), files: ["b.txt"] }, reviewed: "op" }, 0)
+        s.on_edited(if changed { .None } else { .Some("Interactive split did not complete (exit code 1).") }, 0)
+        let next = mt_snapshot("a b w")
+        if changed { next.revisions[1].commit_id = "cb2" }
+        s.on_reply(.Loaded { request: s.request, revset: "log", limit: 200, operation: "op2", snapshot: next }, 0)
+        assert mt_mode(s) == if changed { "browse" } else { "files" }
+        assert s.is_error == !changed && (changed || s.message.starts_with("Interactive split did not complete") && s.graph.files.marked() == ["b.txt"])
+    }
+}
+
+test "tools: squashing in the diff editor asks where to first, and only a conflicted change offers to resolve" {
+    let s = mt_ready("a b w")
+    mt_pick(mut s, "b")
+    mt_key(mut s, ' ')
+    assert !s.menu.rows.any({ r => r.name == "Resolve conflicts" })
+    s.picker.select(mt_row("Resolve conflicts"))
+    assert s.picker.selection() != .Some(mt_row("Resolve conflicts"))
+    s.picker.select(mt_row("Squash in diff editor"))
+    s.effects.clear()
+    mt_enter(mut s, 10 * SECOND)
+    assert mt_asked(mut s) == "candidates all()"
+    s.on_reply(.CandidatesRead { request: s.request, revisions: [mt_revision("a"), mt_revision("b")] }, 0)
+    assert s.picker.title == "Squash in diff editor into"
+    s.effects.clear()
+    mt_enter(mut s, 20 * SECOND)
+    assert s.effects.any({ e => e is .Run(.Confirm { tool: .Squash { destination, .. }, .. }) && destination.commit_id == "ca" })
+    // Escape after a list was closed leaves nothing for the next one.
+    let other = mt_ready("a b w")
+    mt_key(mut other, 'S')
+    mt_key(mut other, '/')
+    other.on_reply(.CandidatesRead { request: other.request, revisions: [mt_revision("a"), mt_revision("w")] }, 0)
+    assert other.picker.title == "Choose destination"
+}

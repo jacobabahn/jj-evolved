@@ -46,12 +46,18 @@ def squashing(s):
     return "─ Squash: choose" in s.text() and not reviewing(s)
 
 
+def form_rows(s):
+    """The rows of the squash or rebase form, or None."""
+    rows = inside(s, "Squash changes")
+    return inside(s, "Rebase change") if rows is None else rows
+
+
 def in_form(s):
-    return inside(s, "Squash changes") is not None
+    return form_rows(s) is not None
 
 
 def on_row(s, text):
-    return bool(re.search(r"[▶›>] *" + re.escape(text), "\n".join(inside(s, "Squash changes") or [])))
+    return bool(re.search(r"[▶›>] *" + re.escape(text), "\n".join(form_rows(s) or [])))
 
 
 def written(s):
@@ -82,7 +88,7 @@ def split_message(args):
 class Act(S.Plan):
     says, opens, gone = "", None, ()
 
-    def __init__(self, source, dest=None, **kw):
+    def __init__(self, source=None, dest=None, **kw):
         super().__init__(source, dest)
         self.__dict__.update(kw)
 
@@ -150,6 +156,43 @@ class Form(Squash):
     menu = False
 
 
+class RebaseForm(Act):
+    """In the rebase form of the action menu."""
+    verb, says, edited = "rebase form", "Rebased", None
+
+    def args(self, repo):
+        return ["rebase", "--revisions", repo.commit(self.source), "--onto", repo.commit(self.dest)]
+
+
+class Split(Act):
+    verb, says, files, first = "split", "Split", ("c.txt",), "first part"
+
+    def args(self, repo):
+        return ["split", "--revision", repo.commit(self.source), "--message", self.first, "--", *map(literal, self.files)]
+
+
+class Absorb(Act):
+    verb, says = "absorb", "Absorbed"
+
+    def args(self, repo):
+        return ["absorb", "--from", repo.commit(self.source), "--"]
+
+
+class RestoreFile(Act):
+    verb, says, file = "restore", "Restored files in", "c.txt"
+
+    def args(self, repo):
+        return ["restore", "--changes-in", repo.commit(self.source), "--", literal(self.file)]
+
+
+class RestoreOp(Act):
+    """The operation before the latest one, from the operation history."""
+    verb, says = "restore operation", "Restored the repository to operation"
+
+    def args(self, repo):
+        return ["op", "restore", repo.ops()[1], "--what", "repo"]
+
+
 def repo_methods():
     def names(repo):
         if not hasattr(repo, "named"):
@@ -204,8 +247,36 @@ class ActFlow(Flow):
         self.a.p.pump(0.9 if self.t.port else 0)
 
     def choose(self):
-        self.goto(self.plan.source)
-        if isinstance(self.plan, Form):
+        a, plan = self.a, self.plan
+        if isinstance(plan, RestoreOp):
+            a.press("o")
+            a.wait(lambda s: inside(s, "Operation history") is not None, "the operation history")
+            a.p.settle(0.15)
+            a.press("j", "enter")
+            a.wait(lambda s: inside(s, "Operation actions") is not None, "the operation's actions")
+            a.press("j")
+            a.wait(lambda s: any("▶ Restore this operation" in r for r in inside(s, "Operation actions") or []), "Restore is selected")
+            return
+        self.goto(plan.source)
+        if isinstance(plan, RebaseForm):
+            menu(a, "Rebase")
+            a.wait(in_form, "the rebase form")
+        elif isinstance(plan, Split):
+            a.press("s")
+            a.wait(lambda s: any("▶" in r and plan.files[0] in r for r in inside(s, "Split files") or []), "the files to split off")
+            a.press("enter")
+            a.wait(lambda s: any("[x]" in r and plan.files[0] in r for r in inside(s, "Split files") or []), f"{plan.files[0]} is ticked")
+            a.press("c")
+            a.wait(lambda s: inside(s, "First change description") is not None, "the first description")
+            a.write(plan.first)
+            a.press("enter")
+            a.wait(lambda s: any("▶ Keep original" in r for r in inside(s, "Second change description") or []), "the second description")
+            a.p.pump(0.9 if self.t.port else 0)  # without key releases, an Enter this soon after another counts as held
+        elif isinstance(plan, RestoreFile):
+            a.press("l")
+            a.wait(lambda s: file_at(s) is not None, "the changed files")
+            self.seek(plan.file)
+        elif isinstance(plan, Form):
             self.open_form()
         elif isinstance(self.plan, Squash):
             self.a.press("S")
@@ -245,7 +316,7 @@ class ActFlow(Flow):
         a, change = self.a, self.repo.names()[self.plan.dest]
         a.wait(lambda s: on_row(s, "Destination"), "the form's first row")
         a.press("enter")
-        a.wait(lambda s: re.search(r"[▶›>] *[k-z]{8} ", "\n".join(inside(s, "Squash changes") or [])), "the destinations")
+        a.wait(lambda s: re.search(r"[▶›>] *[k-z]{8} ", "\n".join(form_rows(s) or [])), "the destinations")
         for _ in range(40):
             if on_row(a.s, change[:8]):
                 break
@@ -271,7 +342,7 @@ class ActFlow(Flow):
         a.wait(ready, "the form's preview with the new description", 15)
 
     def row(self, name):
-        here = lambda s: [r for r in inside(s, "Squash changes") or [] if re.match(r" *[▶›>] ", r)]
+        here = lambda s: [r for r in form_rows(s) or [] if re.match(r" *[▶›>] ", r)]
         for _ in range(8):
             if on_row(self.s, name):
                 return
@@ -292,11 +363,11 @@ class ActFlow(Flow):
             a.p.settle(0.15)
         else:
             self.choose()
-            if isinstance(plan, Form):
+            if isinstance(plan, (Form, RebaseForm)):
                 self.fill()
                 self.row("Apply")
             else:
-                a.press("a" if isinstance(plan, Abandon) else "enter")
+                a.press({Abandon: "a", Absorb: "A", RestoreFile: "r"}.get(type(plan), "enter"))
                 a.wait(reviewing, "the review", 15)
             a.p.settle(0.15)
             a.p.pump(1.0 if self.t.port else 0)
@@ -325,7 +396,7 @@ Act.flow = ActFlow
 
 
 def ready(s):
-    text = "\n".join(inside(s, "Squash changes") or [])
+    text = "\n".join(form_rows(s) or [])
     return "Current tree" in text and "Apply" in text and "Preparing" not in text
 
 
@@ -350,8 +421,10 @@ def menu(a, name):
 
 NEW, EDIT, TEXT = New("D"), Edit("C"), Describe("D", gone=("D",))
 DROP, INTO, FORM = Abandon("D", gone=("D",)), Squash("D", "side", gone=("D",)), Form("C", "A")
-PLANS = {"new": NEW, "edit": EDIT, "describe": TEXT, "abandon": DROP, "squash": INTO, "form": FORM}
-REVIEWED = {k: PLANS[k] for k in ("abandon", "squash", "form")}
+PLANS = {"new": NEW, "edit": EDIT, "describe": TEXT, "abandon": DROP, "squash": INTO, "form": FORM,
+         "rebase-form": RebaseForm("D", "side"), "split": Split("C", gone=("C",)), "absorb": Absorb("C"), "restore": RestoreFile("C"), "restore-op": RestoreOp()}
+MORE = ("rebase-form", "split", "absorb", "restore", "restore-op")
+REVIEWED = {k: PLANS[k] for k in ("abandon", "squash", "form", *MORE)}
 AT_ONCE = {k: PLANS[k] for k in ("new", "edit", "describe")}
 STAYS = {k: PLANS[k] for k in ("describe", "abandon", "squash", "form")}  # the working copy stays the same change
 
@@ -430,7 +503,7 @@ def _(t, plan):
     f.once()
     f.is_state("after")
     for w in f.writes():
-        expect(all(re.fullmatch(r"[0-9a-f]{40}", x) for x in w.args[2:] if re.fullmatch(r"[0-9a-f]{8,}", x)), f"shortened IDs: {w.args}")
+        expect(all(re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{128}", x) for x in w.args[2:] if re.fullmatch(r"[0-9a-f]{8,}", x)), f"shortened IDs: {w.args}")
     f.truth()
     g = Flow(t, UNDO, f.a).review()
     g.a.press("enter")
@@ -985,17 +1058,19 @@ def _(t, plan):
     f.truth()
 
 
-@each({k: p for k, p in PLANS.items() if k != "new"}, "immutable", "the change became immutable meanwhile: jj's message shows, nothing changes")
+@each({k: p for k, p in PLANS.items() if k not in ("new", "restore-op")}, "immutable", "the change became immutable meanwhile: jj's message shows, nothing changes")
 def _(t, plan):
     f = begin(t, plan).review()
     t.conf.write_text(S.fixtures.CONFIG_TEXT + f"\n[revset-aliases]\n'immutable_heads()' = '{t.repo.names()[plan.source]}'\n")
     f.fire()
-    f.a.wait(lambda s: "immutable" in message(s), "jj's message")
+    # jj leaves an absorb with nowhere to go alone, without an error.
+    says, status = ("Nothing was absorbed", 0) if isinstance(plan, Absorb) else ("immutable", 1)
+    f.a.wait(lambda s: says in message(s), "jj's message")
     f.a.p.settle()
     if isinstance(plan, Describe):
         f.text_kept("after jj refused")
     t.conf.write_text(S.fixtures.CONFIG_TEXT)
-    expect(len(f.writes()) <= 1 and all(w.status == 1 for w in f.writes()), f"writes: {f.writes()}")
+    expect(len(f.writes()) <= 1 and all(w.status == status for w in f.writes()), f"writes: {f.writes()}")
     f.is_state("before")
     if not isinstance(plan, Describe):
         f.leave()
@@ -1187,7 +1262,7 @@ def _(t, plan):
         f.a.p.settle(0.3)
         f.a.alive()
         expect(not f.writes(), f"pasting {text!r} applied it")
-        expect(in_form(f.s) if isinstance(plan, Form) else reviewing(f.s), f"pasting {text!r} closed the review")
+        expect(in_form(f.s) if isinstance(plan, (Form, RebaseForm)) else reviewing(f.s), f"pasting {text!r} closed the review")
     f.is_state("before")
     f.a.p.pump(1.0 if t.port else 0)
     f.fire()
@@ -1635,7 +1710,7 @@ HEADS = {"Deleted from disk": "deleted", "Changed": "changed", "Brought back": "
 
 def told(s):
     """What the review says of files on disk: ({kind: number}, {kind: names}, {kind: number not named})."""
-    rows = next(filter(None, (inside(s, "Review before applying"), inside(s, "Squash changes"))), None)
+    rows = next(filter(None, (inside(s, "Review before applying"), form_rows(s))), None)
     expect(rows, "no review")
     at = next((i for i, r in enumerate(rows) if r.startswith("This changes files on disk")), None)
     counts, names, more, kind = {}, {}, {}, None

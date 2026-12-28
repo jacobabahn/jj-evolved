@@ -562,7 +562,7 @@ for _name in ("gains", "loses"):
     for _marked in (False, True):
         _end = f"{_name}{'-marked' if _marked else ''}"
 
-        @check(f"squash-files-{_end}", f"the listed change {_name} a file elsewhere and S is pressed while its files are being read again, d.txt {'marked' if _marked else 'highlighted'}: refused, saying that the change was rewritten and S can be pressed again; then S takes what the new list shows")
+        @check(f"squash-files-{_end}", f"the listed change {_name} a file elsewhere and S is pressed while its files are being read again, d.txt {'marked' if _marked else 'highlighted'}: refused, saying that the change was rewritten and when to try again; then S takes what the new list shows")
         def _(t, loses=_name == "loses", marked=_marked):
             f = Rewritten(t, loses, marked)
             a = f.a
@@ -586,7 +586,7 @@ for _name in ("gains", "loses"):
                 f.apply()
                 return f.unmoved()
             expect(not f.is_open(a.s), "the form opened with files of a commit that is gone")
-            expect(re.search("rewritten", said) and re.search(r"\bS\b.*again|again.*\bS\b", said), "it doesn't say that the change was rewritten and S can be pressed again")
+            expect(re.search("rewritten", said) and "Try again once they are listed" in said, "it doesn't say that the change was rewritten and when to try again")
             a.p.pump(5)
             expect(not f.is_open(a.s), "the form opened by itself, late")
             expect("side.txt" in a.s.text() and f.lists(a.s) != loses, "the list wasn't read again")

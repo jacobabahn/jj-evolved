@@ -38,8 +38,8 @@ pub enum Job {
     Resolve { request: u64, query: str }
     /// Reads the tags and aliases to complete a revset with. They are good whenever they come.
     Symbols
-    /// Makes sure `revision` is still current before its description is edited.
-    Confirm { request: u64, revision: jjevolved.model.Revision }
+    /// Makes sure the commits `tool` is about are still current before it gets the terminal.
+    Confirm { request: u64, tool: jjevolved.model.Tool }
     /// Reads and parses a diff, of one file when there is a `path`.
     Diff { request: u64, revision: jjevolved.model.Revision, path: Option<str>, style: DiffStyle = DiffStyle.Main }
     /// Reads which files `revision` changes.
@@ -54,6 +54,8 @@ pub enum Job {
     Form { form: u64, ask: jjevolved.history.FormAction }
     /// Reads which revisions move along when `revision` is rebased with its descendants.
     Scope { request: u64, revision: jjevolved.model.Revision }
+    /// Reads what a list shows below it about one of its entries.
+    About { request: u64, about: About }
     /// Works out what `action` would do. Runs behind the loads and checks, so none of them is snapshotting once it is done.
     Prepare { request: u64, action: jjevolved.model.Mutation }
     /// The same for undoing the latest operation.
@@ -76,7 +78,7 @@ pub enum Reply {
     Unchanged { request: u64 }
     /// A load, check or confirmation failed.
     Failed { request: u64, message: str }
-    Confirmed { request: u64, revision: jjevolved.model.Revision, reviewed: str }
+    Confirmed { request: u64, tool: jjevolved.model.Tool, reviewed: str }
     Diffed { request: u64, commit_id: str, diff: jjevolved.preview.Diff }
     DiffFailed { request: u64, message: str }
     Filed { request: u64, revision: jjevolved.model.Revision, files: Vec<jjevolved.model.ChangedFile> }
@@ -128,10 +130,10 @@ pub struct BeforeSearch {
     pub revset_view: Option<SavedView>
 }
 
-/// Choosing from a list of all revisions: a destination for the rebase or squash `choice`, or else where to move `bookmark`.
+/// Choosing from a list of all revisions: a destination for the rebase or squash `choice`, or else for what `goal` says.
 pub struct Destinations {
     pub choice: Option<Choice> = .None
-    pub bookmark: str = ""
+    pub goal: TargetGoal = .Bookmark { name: "" }
     /// Whether the search in `State.field` has the keys.
     pub is_typing: bool = true
     /// Whether jj is still to say what the search names. An Enter that comes before is kept until it has.
@@ -142,8 +144,8 @@ pub struct Destinations {
 /// What `State` asks of the run loop, in order.
 pub enum Effect {
     Run { job: Job }
-    /// Give the terminal to the description editor, then call `State.on_edited`.
-    Edit { revision: jjevolved.model.Revision, reviewed: str }
+    /// Give the terminal to `tool`, then call `State.on_edited`.
+    Edit { tool: jjevolved.model.Tool, reviewed: str }
     /// Change the repository. Answered once by `Reply.Written`, which nothing cancels.
     Write { prepared: jjevolved.model.PreparedMutation }
     /// Ask the fetch or push that runs to stop. `Reply.Written` still comes, and says how it ended.
@@ -221,6 +223,8 @@ pub struct Menu {
     pub rows: Vec<jjevolved.ui.PickRow> = []
     /// What each row does, by its id.
     pub acts: Vec<MenuAct> = []
+    /// What is shown below the list about each row, by its id. Without rows the only one fills the box.
+    pub previews: Vec<About> = []
     /// Shown in place of rows.
     pub notice: str = ""
     /// Whether it is about the selected change, which is then named above the rows.
@@ -235,6 +239,9 @@ pub enum NamingGoal {
     Publish { remote: str, revision: jjevolved.model.Revision }
     /// The new name of the bookmark `name`.
     Rename { name: str }
+    /// The descriptions of the two parts of `State.split`.
+    SplitFirst
+    SplitSecond
 }
 
 /// A box that Escape goes back to, as it was left.
@@ -243,8 +250,10 @@ pub enum Level {
     Menu { menu: Menu, entry: u64 }
     Naming { naming: Naming, text: str }
     SetBookmark { revision: jjevolved.model.Revision, text: str }
-    /// Where to move the bookmark `name`, with `commit_id` selected.
-    Targets { name: str, revisions: Vec<jjevolved.model.Revision>, commit_id: str }
+    /// The list of files, still open in the graph.
+    Files { files: Files }
+    /// Where `goal` goes, with `commit_id` selected.
+    Targets { goal: TargetGoal, revisions: Vec<jjevolved.model.Revision>, commit_id: str }
 }
 
 /// Fetching from `remote` and then reviewing the rebase of the stack of `revision` onto trunk.
@@ -307,6 +316,7 @@ pub struct State {
     pub trail: Vec<Level> = []
     /// The sync under way, up to the end of its review.
     pub sync: Option<Sync> = .None
+    pub drag: Option<Drag> = .None
     /// The change selected in a list of revisions, below the list.
     pub pick_view: jjevolved.preview.PreviewView
     pub pick_title: str = ""
@@ -316,7 +326,6 @@ pub struct State {
     /// What is being navigated to, in words: "parent".
     pub direction: str = ""
     /// Whether the rebase being started takes the descendants along.
-    pub wants_descendants: bool = false
     pub search: Search = Search {}
     /// The revisions that a search or a list of destinations looks through, while either is open.
     pub candidates: Vec<jjevolved.model.Revision> = []
@@ -329,6 +338,14 @@ pub struct State {
     pub reveal_request: Option<u64> = .None
     /// The revset's graph while a temporary view is shown in its place.
     pub revset_view: Option<SavedView> = .None
+    pub split: Option<SplitChoice> = .None
+    /// What has the terminal, or is about to.
+    pub tool: Option<jjevolved.model.Tool> = .None
+    /// What a destination is being read for, when it isn't for a rebase or squash in the graph.
+    pub goal: Option<TargetGoal> = .None
+    /// The files to go back to from the history of one, the latest last. `file_return` is that of the history being loaded.
+    pub file_returns: Vec<FileReturn> = []
+    pub file_return: Option<FileReturn> = .None
     /// The commit IDs shown that are outside the revset.
     pub outside: Vec<str> = []
     /// Whether the load under way keeps the search and the temporary view.
@@ -346,7 +363,7 @@ pub struct State {
     pub mode: Mode = .Browse
     pub review_view: jjevolved.history.ReviewView
     pub editor: jjevolved.history.Editor
-    pub form: jjevolved.history.SquashForm
+    pub form: jjevolved.history.HistoryForm
     pub form_work: FormWork = FormWork {}
     /// The one-line field in the status row.
     pub field: jjevolved.ui.Field
@@ -414,6 +431,10 @@ pub struct State {
     pub rows: u16
     pub colors: jjevolved.ui.TerminalColors = jjevolved.ui.TerminalColors {}
     pub theme: jjevolved.ui.Theme
+    pub theme_name: str = "terminal"
+    /// The theme to go back to, while others are tried out.
+    pub theme_before: Option<str> = .None
+    pub keys: jjevolved.ui.Keymap
     pub effects: Vec<Effect> = []
 }
 
@@ -426,9 +447,9 @@ pub fn State.new(root: str, cols: u16, rows: u16, now: u64) -> State {
         root: root.clone(), graph: jjevolved.revisions.GraphView.new(), preview: jjevolved.preview.PreviewView.new()
         review_view: jjevolved.history.ReviewView.new(), editor: jjevolved.history.Editor.new(""), field: jjevolved.ui.Field.line(""), picker: jjevolved.ui.Picker.new("", [])
         pick_view: jjevolved.preview.PreviewView.new()
-        form: jjevolved.history.SquashForm.new(nothing, [])
+        form: jjevolved.history.HistoryForm.new(nothing, [])
         completions: jjevolved.revisions.Completions.new("", [])
-        cols, rows, theme: jjevolved.ui.Theme.terminal(), last_snapshot_ns: now, last_input_ns: now
+        cols, rows, theme: jjevolved.ui.Theme.terminal(), keys: jjevolved.ui.Keymap.preset("jjui"), last_snapshot_ns: now, last_input_ns: now
     }
 }
 

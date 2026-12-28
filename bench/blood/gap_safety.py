@@ -75,7 +75,7 @@ def gap(t, name, plan, case):
     locations = saved_edit(r, ops) if case in ("file", "current") else []
     screen = f.s.text()
     text = details(f.a)
-    for title in ("Describe ", "Squash changes", "Review before"):
+    for title in ("Describe ", "Squash changes", "Rebase change", "Review before"):
         rows = L.inside(f.s, title)
         if rows:
             text += " " + " ".join(row.strip() for row in rows)

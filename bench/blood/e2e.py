@@ -2679,7 +2679,7 @@ def _(t):
     a.p.settle()
     (t.path / "late.txt").write_text("late edit\n")
     a.press("u")
-    a.wait(lambda s: browsing(s) and ("Files were just edited. Press u again to review undoing that." if t.app.startswith("blood") else "The latest operation changed") in s.lines()[1], "an error instead of a review")
+    a.wait(lambda s: browsing(s) and ("Files were just edited. Undo again to review taking that back." if t.app.startswith("blood") else "The latest operation changed") in s.lines()[1], "an error instead of a review")
     expect(not calls() and "before" in t.repo.read("bookmark", "list") and (t.path / "late.txt").exists(), "something was undone")
 
 
@@ -5507,9 +5507,9 @@ for _name in MODES:
 # ---- keys whose actions the port leaves out
 
 # Batch 1 gives these no action in the graph. Enter isn't pressed behind them: it opens the description editor.
-OTHER_KEYS = ["A", "s", "v", "o", "t", "c", "m", "H", "R", "f", "ctrl+s", "home", "end"]
+OTHER_KEYS = ["c", "m", "H", "R", "f", "ctrl+s", "home", "end"]
 # These have one in the graph, but none while a destination is chosen.
-GRAPH_KEYS = ["b", "B", "g", "L", "'", '"', "[", "]", "ctrl+o", "D", "e", "S", "a", "n", "space", "l", "right", "h", "left", "d", "w", "ctrl+e", "ctrl+n", "ctrl+p", "ctrl+u", "ctrl+d"]
+GRAPH_KEYS = ["A", "s", "v", "o", "t", "b", "B", "g", "L", "'", '"', "[", "]", "ctrl+o", "D", "e", "S", "a", "n", "space", "l", "right", "h", "left", "d", "w", "ctrl+e", "ctrl+n", "ctrl+p", "ctrl+u", "ctrl+d"]
 
 
 @check("other-keys-browse", "each key of the original whose action the port leaves out, alone and followed by y, neither changes the repository nor ends the app",

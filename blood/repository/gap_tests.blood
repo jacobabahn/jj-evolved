@@ -18,6 +18,27 @@ priv fn in_gap(kind: str, dirty: bool = false, late_error: bool = false) -> str 
         "abandon" => review(root, .Abandon { revision: top.clone() })?
         "squash" => review(root, .Squash { squash: jjevolved.model.Squash { revision: top.clone(), destination: the(root, "@-")? } })?
         "rebase" => review(root, .Rebase { rebase: jjevolved.model.Rebase { revision: top.clone(), destination: base.clone(), descendants: true } })?
+        "absorb" => {
+            std.sys.write_text("$root/new", "newer")?
+            jj(root, ["status"])?
+            jj(root, ["new", "-m", "fix"])?
+            std.sys.write_text("$root/new", "newest")?
+            jj(root, ["status"])?
+            top = the(root, "@")?
+            review(root, .Absorb { revision: top.clone(), files: [] })?
+        }
+        "restore" => review(root, .RestoreFiles { revision: top.clone(), from: .None, files: ["new"] })?
+        "split" | "split-both" => {
+            std.sys.write_text("$root/second", "second")?
+            jj(root, ["status"])?
+            top = the(root, "@")?
+            review(root, .Split { revision: top.clone(), files: ["new"], description: "first", second: if kind == "split" { .None } else { .Some("rest") } })?
+        }
+        "restore-op" | "restore-op-edit" => {
+            let earlier = latest_operation(root)?
+            jj(root, ["bookmark", "create", "later"])?
+            review(root, .RestoreOperation { operation: earlier })?
+        }
         _ => review(root, .Undo { operation: latest_operation(root)? })?
     }
     let args = mutation_args(p.action)?
@@ -34,9 +55,9 @@ priv fn in_gap(kind: str, dirty: bool = false, late_error: bool = false) -> str 
         assert !output.stderr.contains("Warning: Unknown")
         return try { check_write(root, p, marker, "Concurrent checkout")?.report.clone() } catch { _ => "unexpected failure" }
     }
-    if dirty || kind == "snapshot" { std.sys.write_text("$root/edited", "keep")? }
-    else if kind == "describe" || kind == "abandon" { jj(root, ["describe", "-m", "outside"])? }
-    else if kind == "undo" { jj(root, ["bookmark", "create", "outside"])? }
+    if dirty || kind == "snapshot" || kind == "restore-op-edit" { std.sys.write_text("$root/edited", "keep")? }
+    else if kind == "describe" || kind == "abandon" || kind == "restore" || kind.starts_with("split") { jj(root, ["describe", "-m", "outside"])? }
+    else if kind == "undo" || kind == "restore-op" { jj(root, ["bookmark", "create", "outside"])? }
     else { jj(root, ["new", "-m", "outside"])? }
     let answer = try {
         let applied = apply_local(root, p, args)?
@@ -104,6 +125,28 @@ test "concurrent write before undo" {
     }
 }
 
+test "concurrent write before absorb, restore, split and restoring an operation" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        for kind in ["restore", "split", "split-both"] { assert in_gap(kind)? == REWRITTEN_MESSAGE }
+        for kind in ["absorb", "restore-op"] {
+            let result = in_gap(kind)?
+            assert result.contains("Another jj command") && result.contains("jj op log")
+        }
+    }
+}
+
+test "the same commit made twice says to try again, and keeps jj's own words" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = make_history(dir.path())?
+        let p = review(root, .New { parent: the(root, "base")? })?
+        let said = "Internal error: Unexpected error from backend\nCaused by: Newly-created commit 0123 already exists"
+        let message = try { let _ = check_write(root, p, write_marker(), said)?; "" } catch { jjevolved.model.ApplyError.Failed { message } => message.clone(), _ => "another error" }
+        assert message.starts_with("Nothing was changed. jj made the same commit a moment ago; try again.\n") && message.ends_with(said)
+    }
+}
+
 test "concurrent write before snapshot" {
     provide { std.sys.Host, std.sys.ProcSys } {
         let result = in_gap("snapshot")?
@@ -117,6 +160,16 @@ test "a save on the target in the gap protects the edited commit" {
             assert in_gap(kind, true)? == REWRITTEN_MESSAGE
         }
         assert in_gap("undo", true)?.contains("divergent")
+    }
+}
+
+test "restoring an operation says when it also put back a file edited after the review" {
+    provide { std.sys.Host, std.sys.ProcSys } { assert in_gap("restore-op-edit")?.contains("Files edited after the review were put back too. Operation ") }
+}
+
+test "a save on the target of a split, absorb or restore in the gap is kept too" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        for kind in ["absorb", "restore", "split", "split-both"] { assert in_gap(kind, true)? == REWRITTEN_MESSAGE }
     }
 }
 
@@ -201,7 +254,7 @@ test "the editor's operation is identifiable even after jj reconciles a concurre
             let marker = write_marker()
             std.sys.write_text("${dir.path()}/editor", "#!/bin/sh\nset -e\n$during\necho written > \"$$1\"\n")?
             let status = sh(root, "chmod +x ../editor; JJ_EDITOR=../editor jj --no-pager $marker describe --editor '${visible(selected.commit_id)}' || echo $?")?
-            let report = check_editor_write(root, reviewed, selected, marker, status.contains("255"))?
+            let report = check_editor_write(root, reviewed, .Describe { revision: selected.clone() }, marker, status.contains("255"))?
             if status.contains("255") { assert report.contains("update-stale") }
             if during == ":" { assert report.is_empty() }
             else {
@@ -221,6 +274,15 @@ test "exit 255 after a committed operation warns instead of offering a retry" {
             let message = in_gap(kind, false, true)?
             assert message.contains("Done with a warning") && message.contains("jj workspace update-stale")
             if kind == "describe" { assert message.contains("holds the typed description") }
+        }
+    }
+}
+
+test "exit 255 after a split, absorb or restore warns too" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        for kind in ["absorb", "restore", "split", "restore-op"] {
+            let message = in_gap(kind, false, true)?
+            assert message.contains("Done with a warning") && message.contains("jj workspace update-stale")
         }
     }
 }

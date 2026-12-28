@@ -3,6 +3,7 @@ namespace jjevolved.app
 
 /// `/` while choosing in the graph: reads every revision, then takes a search.
 fn State.start_destinations(mut s: State) {
+    s.goal = .None
     s.begin(.Destinations)
     s.report("Loading destinations…", false)
     s.effects.push(.Run(.Candidates { request: s.request, revset: "all()" }))
@@ -11,9 +12,9 @@ fn State.start_destinations(mut s: State) {
 fn State.open_destinations(mut s: State, move revisions: Vec<jjevolved.model.Revision>) {
     s.is_busy = false
     s.report("", false)
-    if s.moving_bookmark() is .Some(name) {
+    if std.mem.replace(mut s.goal, .None) is .Some(goal) {
         s.leave_level()
-        return s.open_targets(name, revisions)
+        return s.open_targets(goal, revisions)
     }
     let .Choose { choice } = s.mode.clone() else { return }
     s.candidates = []
@@ -25,16 +26,18 @@ fn State.open_destinations(mut s: State, move revisions: Vec<jjevolved.model.Rev
     s.fit_panes()
 }
 
-/// Lists `revisions` to move the bookmark `name` to.
-fn State.open_targets(mut s: State, name: str, revisions: Vec<jjevolved.model.Revision>, selected: u64 = 0) {
+/// Lists `revisions` to choose one for `goal`.
+fn State.open_targets(mut s: State, goal: TargetGoal, revisions: Vec<jjevolved.model.Revision>, selected: u64 = 0) {
     s.request += 1
     s.is_checking = false
     s.candidates = revisions.clone()
+    let own = match goal { .Restore { revision, .. } | .SquashTool { revision, .. } => revision.commit_id.clone(), .Bookmark { .. } => "" }
+    s.candidates.retain { r => r.commit_id != own }
     s.field = jjevolved.ui.Field.line("")
-    s.picker = jjevolved.ui.Picker.new("Bookmark target", [])
-    s.mode = .Destinations { list: Destinations { bookmark: name.clone(), is_typing: false } }
+    s.picker = jjevolved.ui.Picker.new(goal_title(goal), [])
+    s.mode = .Destinations { list: Destinations { goal: goal.clone(), is_typing: false } }
     s.report("", false)
-    s.list_destinations(revisions.clone(), selected)
+    s.list_destinations(s.candidates.clone(), selected)
     s.fit_panes()
 }
 
@@ -81,7 +84,7 @@ fn State.on_destinations_key(mut s: State, move list: Destinations, code: u32, m
             s.search_at_ns = .None
             s.field = jjevolved.ui.Field.line("")
             s.report(jjevolved.revisions.destination_count(s.candidates.len()), false)
-            s.mode = .Destinations { list: Destinations { choice: list.choice.clone(), bookmark: list.bookmark.clone(), is_typing: false } }
+            s.mode = .Destinations { list: Destinations { choice: list.choice.clone(), goal: list.goal.clone(), is_typing: false } }
             s.list_destinations(s.candidates.clone())
             return
         }
@@ -119,7 +122,7 @@ priv fn State.find_destinations(mut s: State, list: Destinations, now: u64) {
     s.wait_to_search(now)
     let is_resolving = !query.trim().is_empty()
     if !is_resolving { s.search_at_ns = .None }
-    s.mode = .Destinations { list: Destinations { choice: list.choice.clone(), bookmark: list.bookmark.clone(), is_resolving } }
+    s.mode = .Destinations { list: Destinations { choice: list.choice.clone(), goal: list.goal.clone(), is_resolving } }
     if count == 0 && is_resolving { s.report("No text matches. Checking it as a revset…", false) }
     else { s.report(jjevolved.revisions.destination_count(count), count == 0) }
     s.list_destinations(move found)
@@ -142,7 +145,7 @@ fn State.on_resolved(mut s: State, resolution: jjevolved.model.Resolution, now: 
         s.list_destinations(move found)
     } else if s.listed.is_empty() { s.preview_target() }
     let accepts = list.accepts
-    s.mode = .Destinations { list: Destinations { choice: list.choice.clone(), bookmark: list.bookmark.clone() } }
+    s.mode = .Destinations { list: Destinations { choice: list.choice.clone(), goal: list.goal.clone() } }
     if accepts { s.take_destination(list, now) }
 }
 
@@ -163,7 +166,7 @@ priv fn State.close_destinations(mut s: State, list: Destinations, now: u64) {
 priv fn State.take_destination(mut s: State, list: Destinations, now: u64) {
     let .Some(id) = s.picker.selection() else { return }
     let .Some(target) = s.listed.get_cloned(id) else { return }
-    if list.choice.is_none() { return s.prepare(.BookmarkMove { name: list.bookmark.clone(), revision: target }) }
+    if list.choice.is_none() { return s.act(goal_act(list.goal, target)) }
     s.close_destinations(list, now)
     s.reveal(target, now)
 }

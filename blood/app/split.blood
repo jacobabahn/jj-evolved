@@ -1,0 +1,129 @@
+/// Splitting a change: choosing the files of its first part, then the two descriptions. And handing the terminal to an
+/// editor or viewer.
+namespace jjevolved.app
+
+/// A split while it is put together. The boxes on the way read it, so Escape finds it as it was.
+pub struct SplitChoice {
+    pub revision: jjevolved.model.Revision
+    pub files: Vec<jjevolved.model.ChangedFile>
+    /// The paths for the first change.
+    pub chosen: Vec<str>
+    /// What the files list called them, or empty.
+    pub label: str = ""
+    pub description: str = ""
+}
+
+/// The rows that tick a file have its index as their act, and this one goes on.
+priv const CONTINUE: str = "Continue"
+
+fn SplitChoice.new(revision: jjevolved.model.Revision, files: Vec<jjevolved.model.ChangedFile>, chosen: [str], label: str) -> SplitChoice {
+    let ticked: Vec<str> = []
+    for f in files { if chosen.any({ path => path == f.path }) { ticked.push(f.path.clone()) } }
+    SplitChoice { revision: revision.clone(), files: files.clone(), chosen: ticked, label: label.clone() }
+}
+
+priv fn split_file_name(c: SplitChoice, at: u64) -> str {
+    let f = c.files[at]
+    "${if c.chosen.contains(f.path) { "[x]" } else { "[ ]" }} ${jjevolved.model.status_letter(f.status)} ${jjevolved.repository.shown_path(f.path)}"
+}
+
+/// The name and description of the row that goes on.
+priv fn split_continue(c: SplitChoice) -> (str, str) {
+    let n = c.chosen.len()
+    if n == 0 { return (CONTINUE.clone(), "Select at least one file first") }
+    ("$CONTINUE with $n ${if n == 1 { "file" } else { "files" }}", "Describe the first change, which gets these files")
+}
+
+fn split_menu(c: SplitChoice) -> MenuAct {
+    let title = if c.label.is_empty() { "Split files" } else { "Split files · ${c.label}" }
+    if c.files.len() < 2 { return .Notice { title, text: "This change has fewer than two changed files, so there is nothing to split off by file. Split in diff editor, in the action menu, can split inside a file." } }
+    let entries: Vec<Entry> = []
+    for i in 0..c.files.len() {
+        entries.push(Entry { name: split_file_name(c, i), about: .File { revision: c.revision.clone(), path: c.files[i].path.clone() }, does: .TickFile { at: i } })
+    }
+    let (name, description) = split_continue(c)
+    entries.push(Entry { key: "c", name, description, does: .FilesChosen })
+    open(title, entries)
+}
+
+/// `s`: asks which files of the selected change go first.
+fn State.start_split(mut s: State) {
+    if s.graph.selection() is .Some(r) { s.read_menu(.SplitFiles { revision: r.to_owned(), chosen: [], label: "" }) }
+}
+
+/// `s` in the files list, with those files ticked.
+fn State.split_files(mut s: State) {
+    if s.chosen_files() is .Some((files, targets)) { s.read_menu(.SplitFiles { revision: files.revision.clone(), chosen: targets.paths.clone(), label: targets.label.clone() }) }
+}
+
+fn State.choose_split_files(mut s: State, choice: SplitChoice) {
+    s.split = .Some(choice.clone())
+    s.act(split_menu(choice))
+}
+
+/// Ticks a file or takes its tick away, in place.
+fn State.tick_file(mut s: State, at: u64) {
+    let .Some(c) = s.split.clone() else { return }
+    if at >= c.files.len() { return }
+    let path = c.files[at].path.clone()
+    if c.chosen.contains(path) { c.chosen.retain { p => p != path } } else { c.chosen.push(path) }
+    s.menu.rows[at].name = split_file_name(c, at)
+    let last = s.menu.rows.len() - 1
+    let (name, description) = split_continue(c)
+    s.menu.rows[last].name = name
+    s.menu.rows[last].description = description
+    s.split = .Some(c)
+    s.picker.set_rows(s.menu.rows.clone())
+    s.picker.select(at)
+    s.report("", false)
+}
+
+fn State.accept_split_files(mut s: State) {
+    let .Some(c) = s.split.clone() else { return }
+    if c.chosen.is_empty() { return s.report("Select at least one file.", true) }
+    if c.chosen.len() == c.files.len() { return s.report("Leave at least one file for the second change.", true) }
+    s.leave_level()
+    s.open_naming(Naming { goal: .SplitFirst }, c.description)
+}
+
+/// The first description is typed: asks what becomes of the one there was.
+fn State.accept_split_first(mut s: State, description: str) {
+    let .Some(c) = s.split.clone() else { return }
+    c.description = description.clone()
+    let text = c.revision.description.trim().clone()
+    let entries: Vec<Entry> = [
+        Entry { name: "Keep original description", description: if text.is_empty() { "(no description)" } else { draw_first_line(text) }, does: .Confirm { action: split_action(c, .None) } }
+        Entry { name: "Edit second description", description: "Enter a replacement description", does: .AskSecond { text: if text.contains("\n") { "" } else { text } } }
+    ]
+    s.split = .Some(c)
+    s.act(open("Second change description", entries))
+}
+
+fn State.accept_split_second(mut s: State, description: str) {
+    if s.split.clone() is .Some(c) { s.prepare(split_action(c, .Some(description.clone()))) }
+}
+
+priv fn split_action(c: SplitChoice, move second: Option<str>) -> jjevolved.model.Mutation {
+    .Split { revision: c.revision.clone(), files: c.chosen.clone(), description: c.description.clone(), second }
+}
+
+/// Makes sure the commits are still there, then gives the terminal to `tool`.
+fn State.start_tool(mut s: State, tool: jjevolved.model.Tool) {
+    s.begin(.Edit)
+    s.report("Opening ${jjevolved.model.tool_name(tool)}…", false)
+    s.tool = .Some(tool.clone())
+    s.effects.push(.Run(.Confirm { request: s.request, tool: tool.clone() }))
+}
+
+/// The terminal is the app's again. `failure` says what went wrong or what to look at.
+pub fn State.on_edited(mut s: State, failure: Option<str>, now: u64) {
+    s.edit_error = failure.clone() ?? ""
+    // The files list stays only while its change does, which the load will tell.
+    if s.files_behind() is .Some(files) {
+        s.trail = []
+        s.mode = .Files { files: Files { revision: files.revision.clone() } }
+        s.fit_panes()
+    } else if !(s.mode is .Browse) { s.browse() }
+    let limit = s.limit
+    s.load(.AfterEdit, limit, now)
+}

@@ -35,6 +35,9 @@ pub enum Work {
     Reveal
     /// Loading the revset that was typed.
     Revset
+    /// Loading the history of a file, and the revset from before it again.
+    History
+    LeaveHistory
     /// Working out what an action would do.
     Prepare
     /// The same for an action that is applied at once, without a review.
@@ -90,6 +93,8 @@ pub fn State.on_event(mut s: State, ev: terminal.Event, now: u64) {
             if code == terminal.KEY_ENTER { s.last_enter_ns = .None }
         } else {
             let is_back = s.note_input(now)
+            // Any key lets go, and Escape does no more than that.
+            if s.cancel_drag() && code == terminal.KEY_ESCAPE { return }
             s.on_key(code, mods, kind == terminal.KEY_REPEAT, now)
             if is_back { s.on_tick(now) }
         }
@@ -118,8 +123,9 @@ pub fn State.on_event(mut s: State, ev: terminal.Event, now: u64) {
             s.fit_form()
             s.watch_form(now)
             s.scroll_help(0)
+            let _ = s.cancel_drag()
         }
-        _ => if s.colors.hear(ev) { s.theme = jjevolved.ui.Theme.terminal(s.colors) }
+        _ => if s.colors.hear(ev) { s.paint() }
     }
 }
 
@@ -150,7 +156,7 @@ pub fn State.on_reply(mut s: State, move r: Reply, now: u64) {
             s.clear_check_error()
         }
         .Failed { request, message } => if request == s.request { s.on_failed(message, now) }
-        .Confirmed { request, revision, reviewed } => if request == s.request { s.effects.push(.Edit { revision, reviewed }) }
+        .Confirmed { request, tool, reviewed } => if request == s.request { s.effects.push(.Edit { tool, reviewed }) }
         .Scoped { request, scope } => if request == s.request { s.on_scoped(move scope) }
         .Prepared { request, prepared } => if request == s.request { s.on_prepared(move prepared, now) }
         .Written { failure, applied } => s.on_written(failure, applied, now)
@@ -177,7 +183,7 @@ pub fn State.on_reply(mut s: State, move r: Reply, now: u64) {
 }
 
 pub fn State.on_tick(mut s: State, now: u64) {
-    if s.is_busy || s.is_checking || s.operation.is_empty() || !s.is_live() { return }
+    if s.is_busy || s.is_checking || s.operation.is_empty() || !s.is_live() || s.drag.is_some() { return }
     let snapshot = s.wants_snapshot || now >= s.last_snapshot_ns + SNAPSHOT_NS
     if snapshot {
         s.last_snapshot_ns = now
@@ -190,15 +196,15 @@ pub fn State.on_tick(mut s: State, now: u64) {
     s.effects.push(.Run(.Check { request: s.request, revset: s.revset.clone(), limit: s.limit, seen: s.operation.clone(), snapshot, keep: s.kept() }))
 }
 
-pub fn State.on_edited(mut s: State, failure: Option<str>, now: u64) {
-    s.edit_error = failure.clone() ?? ""
-    let limit = s.limit
-    s.load(.AfterEdit, limit, now)
-}
-
 fn State.on_loaded(mut s: State, move revset: str, limit: u64, move operation: str, move snapshot: jjevolved.model.Snapshot, move found: Found, now: u64) {
     let is_typed = s.is_busy && s.work == Work.Revset
     if is_typed { s.close_applied_revset() }
+    let is_history = s.is_busy && s.work == Work.History
+    if is_history {
+        // The list is still open, for when jj had refused.
+        s.browse()
+        if std.mem.replace(mut s.file_return, .None) is .Some(back) { s.file_returns.push(back) }
+    } else if revset != s.revset && !(s.is_busy && s.work == Work.LeaveHistory) { s.file_returns = [] }
     let is_first = s.operation.is_empty()
     let before = s.graph.snapshot.revisions.get_cloned(s.graph.selected)
     if s.asks_default { s.default_revset = .Some(revset.clone()) }
@@ -207,7 +213,7 @@ fn State.on_loaded(mut s: State, move revset: str, limit: u64, move operation: s
     s.operation = move operation
     s.take_snapshot(move snapshot, move found)
     let height = s.rows_inside()
-    if is_first { s.graph.select_working_copy(height) } else if is_typed && !s.has_selected(before) { s.graph.select(0, height) }
+    if is_first { s.graph.select_working_copy(height) } else if (is_typed || is_history) && !s.has_selected(before) { s.graph.select(0, height) }
     if !s.is_busy {
         s.is_checking = false
         s.clear_check_error()
@@ -220,6 +226,8 @@ fn State.on_loaded(mut s: State, move revset: str, limit: u64, move operation: s
     }
     s.is_busy = false
     s.check_error = ""
+    // The list of files stays when the editor left its change as it was.
+    if s.work == Work.AfterEdit && s.mode is .Files { files } && !(s.graph.selection() is .Some(r) && r.commit_id == files.revision.commit_id) { s.browse() }
     // A refresh by itself keeps the status or an error in the preview; one the user asked for doesn't.
     if !s.is_view_kept { s.leave_aside() }
     if !s.edit_error.is_empty() {
@@ -238,6 +246,10 @@ fn State.on_loaded(mut s: State, move revset: str, limit: u64, move operation: s
         s.follow_described()
         s.follow_set_bookmark()
         s.follow_form()
+    } else if is_history {
+        s.report("${s.keys.label(.Revisions, .Return)} goes back.", false)
+    } else if s.work == Work.LeaveHistory {
+        if s.reopen_files() { s.report("Ready.", false) } else { s.report("Collapsed changed files: the change left the graph.", false) }
     } else if s.lost_source() {
         s.browse()
         s.report("The selected revision has changed. Select it again.", true)
@@ -266,7 +278,8 @@ fn State.on_failed(mut s: State, message: str, now: u64) {
     if s.work == Work.AfterEdit {
         let warning = std.mem.replace(mut s.edit_error, "")
         let prefix = if warning.is_empty() { "" } else { "$warning\n" }
-        s.hold("${prefix}Refreshing after JJ's description editor failed. Press ^R to reload before repeating the action. $message")
+        let name: str = match s.tool { .Some(tool) => jjevolved.model.tool_name(tool), .None => "the editor" }
+        s.hold("${prefix}Refreshing after $name failed. Press ${s.keys.label(.Revisions, .Refresh)} to reload before repeating the action. $message")
     } else if s.work == Work.AfterWrite {
         s.written = .None
         s.fail_refresh(message)
@@ -305,39 +318,74 @@ fn State.on_key(mut s: State, typed: u32, mods: u8, is_held: bool, now: u64) {
         }
         return
     }
+    if typed == 'c' && mods == terminal.MOD_CTRL { return s.effects.push(.Quit) }
+    // What is typed ahead is matched when its field is open.
+    if s.is_reading_candidates() { return s.type_ahead(typed, mods, is_held, now) }
+    let .Some(scope) = s.key_scope() else {
+        s.keys.forget()
+        return s.run_key(typed, mods, is_held, is_repeat, now)
+    }
+    match s.keys.feed(scope, typed, mods) {
+        .Key { code, mods: with } => s.run_key(code, with, is_held, is_repeat, now)
+        // Whatever is bound, Escape gets out of what covers the diff.
+        .Nothing => if typed == terminal.KEY_ESCAPE && s.aside == Aside.LastError { s.run_key(typed, mods, is_held, is_repeat, now) }
+        .Pending => {}
+        .Unbound { keys } => s.report("$keys is not bound.", true)
+        .Cancelled { keys } => s.report("Cancelled $keys.", false)
+    }
+}
+
+/// Whose bindings the next key is matched against. None while text is typed into a search or filter, or the keys are fixed.
+fn State.key_scope(s: State) -> Option<jjevolved.ui.KeyScope> {
+    if s.help.is_some() { return .Some(.Menu) }
+    match s.mode {
+        .Browse => .Some(.Revisions)
+        .Files { files } => if files.typing.is_some() { .None } else { .Some(.Files) }
+        .Choose { .. } => .Some(.Destination)
+        .Pick { pick } => if pick.is_filtering { .None } else { .Some(.Menu) }
+        .Destinations { list } => if list.is_typing { .None } else { .Some(.Menu) }
+        .Form { .. } => if s.form.is_editing() || s.form.is_searching() { .None } else { .Some(.Menu) }
+        .Review { .. } => .None
+        .Search | .Revset | .Describe { .. } | .Naming { .. } | .SetBookmark { .. } => .Some(.Prompt)
+    }
+}
+
+/// The first key of `action` where the user is, as it is written.
+fn State.key(s: State, action: jjevolved.ui.KeyAction) -> str { s.keys.label(s.key_scope() ?? .Revisions, action) }
+
+fn State.key_pair(s: State, first: jjevolved.ui.KeyAction, second: jjevolved.ui.KeyAction) -> str { s.keys.pair(s.key_scope() ?? .Revisions, first, second) }
+
+/// Does what a key of the `jjui` preset does. `is_repeat` is true when Enter was already down, or was a moment ago.
+priv fn State.run_key(mut s: State, typed: u32, mods: u8, is_held: bool, is_repeat: bool, now: u64) {
     if s.mode.clone() is .Describe { describe } {
-        if typed == 'c' && mods == terminal.MOD_CTRL { s.effects.push(.Quit) } else { s.on_describe_key(describe, typed, mods, is_held, now) }
+        s.on_describe_key(describe, typed, mods, is_held, now)
         return
     }
-    if s.mode.clone() is .Pick { pick } && !(typed == 'c' && mods == terminal.MOD_CTRL) {
+    if s.mode.clone() is .Pick { pick } {
         s.on_pick_key(pick, typed, mods, is_held, is_repeat, now)
         return
     }
-    if s.mode.clone() is .Naming { naming } && !(typed == 'c' && mods == terminal.MOD_CTRL) {
+    if s.mode.clone() is .Naming { naming } {
         s.on_naming_key(naming, typed, mods, is_repeat, now)
         return
     }
-    if s.mode.clone() is .SetBookmark { revision } && !(typed == 'c' && mods == terminal.MOD_CTRL) {
+    if s.mode.clone() is .SetBookmark { revision } {
         s.on_set_bookmark_key(revision, typed, mods, is_repeat, now)
         return
     }
     if s.mode is .Form { .. } {
-        if typed == 'c' && mods == terminal.MOD_CTRL { s.effects.push(.Quit) } else { s.on_form_key(typed, mods, is_held, is_repeat, now) }
+        s.on_form_key(typed, mods, is_held, is_repeat, now)
         return
     }
-    if !(typed == 'c' && mods == terminal.MOD_CTRL) {
-        if s.is_reading_candidates() { return s.type_ahead(typed, mods, is_held, now) }
-        if s.mode is .Search { return s.on_search_key(typed, mods, now) }
-        if s.mode is .Revset { return s.on_revset_key(typed, mods, is_held, now) }
-        if s.mode.clone() is .Destinations { list } { return s.on_destinations_key(list, typed, mods, is_held, now) }
-    }
-    if s.is_typing() && !(typed == 'c' && mods == terminal.MOD_CTRL) {
+    if s.mode is .Search { return s.on_search_key(typed, mods, now) }
+    if s.mode is .Revset { return s.on_revset_key(typed, mods, is_held, now) }
+    if s.mode.clone() is .Destinations { list } { return s.on_destinations_key(list, typed, mods, is_held, now) }
+    if s.is_typing() {
         s.on_filter_key(typed, mods, now)
         return
     }
     if (mods & (terminal.MOD_ALT | terminal.MOD_SUPER)) != 0 { return }
     if (mods & terminal.MOD_CTRL) != 0 {
-        if typed == 'c' { s.effects.push(.Quit) }
         if s.help.is_some() { return }
         if typed == 'e' && s.is_browsing() { s.show_last_error() }
         if s.is_live() {
@@ -357,7 +405,7 @@ fn State.on_key(mut s: State, typed: u32, mods: u8, is_held: bool, now: u64) {
             s.load(.Silent, limit, now)
         }
         if typed == 'l' && !(s.mode is .Files { .. }) && !s.operation.is_empty() { s.load_more(now) }
-        if typed == 'o' && s.is_browsing() { s.leave_reveal(now) }
+        if typed == 'o' && s.is_browsing() { if s.revset_view.is_some() { s.leave_reveal(now) } else { s.leave_file_history(now) } }
         return
     }
     // Some terminals send the unshifted key and the modifier.
@@ -435,6 +483,12 @@ fn State.on_key(mut s: State, typed: u32, mods: u8, is_held: bool, now: u64) {
         'u' => if !s.is_busy && !s.operation.is_empty() { s.start_undo() }
         'S' => if !s.is_busy && !s.operation.is_empty() { s.start_squash() }
         'a' => if !s.is_busy && !s.operation.is_empty() { s.start_abandon() }
+        's' => if !is_held && !s.is_busy && !s.operation.is_empty() { s.start_split() }
+        'A' => if !is_held && !s.is_busy && !s.operation.is_empty() && s.graph.selection() is .Some(r) { s.prepare(.Absorb { revision: r.to_owned(), files: [] }) }
+        'v' => if !is_held && !s.is_busy && !s.operation.is_empty() && s.graph.selection() is .Some(r) { s.read_menu(first_versions(r.to_owned())) }
+        't' => if !is_held && !s.is_busy { s.open_themes() }
+        _ if code == jjevolved.ui.PUBLISH_KEY => if !is_held && !s.is_busy && !s.operation.is_empty() && s.graph.selection() is .Some(r) { s.read_menu(.Publish { revision: r.to_owned() }) }
+        'o' => if !is_held && !s.is_busy && !s.operation.is_empty() { s.read_menu(first_operations()) }
         // Nothing asks before these two, so a key held down must not do them again.
         'n' => if !is_held && s.graph.snapshot.revisions.get_cloned(s.graph.selected) is .Some(r) { s.apply_now(.New { parent: r }, "Creating child change…") }
         'e' => if !is_held && s.graph.snapshot.revisions.get_cloned(s.graph.selected) is .Some(r) { s.apply_now(.Edit { revision: r }, "Switching working copy…") }
@@ -493,7 +547,7 @@ fn State.scroll_help(mut s: State, delta: i64) {
 
 fn State.load_more(mut s: State, now: u64) {
     if s.revset_view.is_some() {
-        s.report("Press ^O to return to history before loading more.", false)
+        s.report("Press ${s.keys.label(.Revisions, .Return)} to return to history before loading more.", false)
         return
     }
     if !s.graph.snapshot.has_more {
@@ -510,9 +564,7 @@ fn State.edit_description(mut s: State) {
         s.report("Select a revision first.", true)
         return
     }
-    s.report("Opening JJ's description editor…", false)
-    s.begin(.Edit)
-    s.effects.push(.Run(.Confirm { request: s.request, revision }))
+    s.start_tool(.Describe { revision })
 }
 
 /// Starts work that nothing else may run beside. A check that is under way is dropped.
@@ -588,7 +640,7 @@ fn State.load_diff(mut s: State, is_reload: bool) {
     s.waiting_diff = .None
     let .Some(revision) = s.graph.snapshot.revisions.get_cloned(s.graph.selected) else {
         s.shown_change = ""
-        s.show("No revisions", jjevolved.preview.parse("No revisions match this revset. Press L to change it."), false)
+        s.show("No revisions", jjevolved.preview.parse("No revisions match this revset. Press ${s.keys.label(.Revisions, .Filter)} to change it."), false)
         return
     }
     let path = s.shown_file()
@@ -762,11 +814,11 @@ priv fn st_asked(mut s: State) -> str {
         out.push(match e {
             .Quit => "quit"
             .Cancel => "cancel"
-            .Edit { revision, .. } => "edit ${revision.commit_id}"
+            .Edit { tool, .. } => "edit ${jjevolved.model.tool_revision(tool).commit_id}"
             .Run(job) => match job {
                 .Load { revset, limit, .. } => "load ${revset.clone() ?? "-"} $limit"
                 .Check { revset, limit, seen, snapshot, .. } => "check $revset $limit $seen${if snapshot { " snapshot" } else { "" }}"
-                .Confirm { revision, .. } => "confirm ${revision.commit_id}"
+                .Confirm { tool, .. } => "confirm ${jjevolved.model.tool_revision(tool).commit_id}"
                 .Diff { revision, path, .. } => "diff ${revision.commit_id}${if path is .Some(p) { " $p" } else { "" }}"
                 .Files { revision, .. } => "files ${revision.commit_id}"
                 .Candidates { revset, .. } => "candidates $revset"
@@ -780,6 +832,7 @@ priv fn st_asked(mut s: State) -> str {
                 .PrepareUndo { .. } => "undo"
                 .Form { .. } => "form"
                 .Menu { .. } => "menu"
+                .About { .. } => "about"
             }
             .Write { prepared } => "write ${done_text(prepared.action)}"
         })
@@ -1148,7 +1201,7 @@ test "D confirms the revision, opens the editor and refreshes afterwards" {
     st_key(mut s, 'd', terminal.MOD_SHIFT)
     assert s.is_busy && s.message == "Opening JJ's description editor…" && st_asked(mut s) == "confirm ca"
     let request = s.request
-    s.on_reply(.Confirmed { request, revision: st_revision("a"), reviewed: "before" }, 0)
+    s.on_reply(.Confirmed { request, tool: .Describe { revision: st_revision("a") }, reviewed: "before" }, 0)
     assert s.is_busy && st_asked(mut s) == "edit ca"
     s.on_edited(.None, 0)
     assert s.is_busy && st_asked(mut s) == "load log 200"

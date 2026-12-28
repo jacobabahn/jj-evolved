@@ -1,0 +1,83 @@
+/// Dragging a change or a bookmark onto another change with the mouse, which previews the rebase or the move.
+namespace jjevolved.app
+
+/// What was pressed, and where it would be dropped.
+pub struct Drag {
+    pub revision: jjevolved.model.Revision
+    /// The local bookmark, or none when the change itself is dragged.
+    pub bookmark: Option<jjevolved.revisions.Label> = .None
+    /// Whether the mouse has moved since.
+    pub is_moving: bool = false
+    /// The message from before the hint.
+    pub message: str = ""
+    pub is_error: bool = false
+}
+
+/// The graph row and column at a place on the screen.
+priv fn State.graph_spot(s: State, col: u32, row: u32) -> Option<(u64, u64)> {
+    let top: u64 = if s.rows > 5 { 3 + s.view_rows().to_u64() + s.hint_rows().to_u64() } else { 1 }
+    let p = s.panes()
+    let (x, y) = (col.to_u64(), row.to_u64())
+    if x < 1 || x > p.left_width().to_u64() || y < top || y >= top + p.inner_height().to_u64() { return .None }
+    .Some((x - 1, y - top))
+}
+
+/// The change under the mouse that the dragged one can be dropped on.
+priv fn State.drop_target(s: State, drag: Drag, col: u32, row: u32) -> Option<jjevolved.model.Revision> {
+    let .Some((_, y)) = s.graph_spot(col, row) else { return .None }
+    let .Some(at) = s.graph.revision_at(y, s.rows_inside()) else { return .None }
+    let r = s.graph.snapshot.revisions[at].clone()
+    if r.commit_id == drag.revision.commit_id { .None } else { .Some(r) }
+}
+
+/// Follows the mouse. The press also selects what is under it, elsewhere.
+pub fn State.on_drag(mut s: State, kind: u8, button: u8, col: u32, row: u32) {
+    if kind == terminal.MOUSE_PRESS {
+        let _ = s.cancel_drag()
+        if button != 0 || s.is_busy || !(s.mode is .Browse) || s.help.is_some() { return }
+        let .Some((x, y)) = s.graph_spot(col, row) else { return }
+        let .Some(at) = s.graph.revision_at(y, s.rows_inside()) else { return }
+        let bookmark = s.graph.label_at(x, y, s.rows_inside(), s.preview.width_method)
+        s.drag = .Some(Drag { revision: s.graph.snapshot.revisions[at].clone(), bookmark })
+        return
+    }
+    let .Some(drag) = s.drag.clone() else { return }
+    if s.is_busy || !(s.mode is .Browse) || s.help.is_some() {
+        let _ = s.cancel_drag()
+        return
+    }
+    if kind == terminal.MOUSE_DRAG {
+        if !drag.is_moving {
+            drag.is_moving = true
+            drag.message = s.message.clone()
+            drag.is_error = s.is_error
+        }
+        let target = s.drop_target(drag, col, row)
+        let what = if drag.bookmark is .Some(b) { "Move ${jjevolved.repository.terminal_text(b.name)}" } else { "Rebase ${change_start(drag.revision)} (only this change)" }
+        let where: str = if target is .Some(r) { change_start(r) } else { "choose another change" }
+        s.message = "$what → $where  release to preview  Esc cancel"
+        s.is_error = false
+        s.graph.drag = .Some(jjevolved.revisions.Dragged {
+            commit_id: drag.revision.commit_id.clone(), bookmark: drag.bookmark.clone(), drop: if target is .Some(r) { r.commit_id.clone() } else { "" }
+        })
+        s.drag = .Some(drag)
+        return
+    }
+    if kind != terminal.MOUSE_RELEASE { return }
+    let target = s.drop_target(drag, col, row)
+    let _ = s.cancel_drag()
+    if !drag.is_moving { return }
+    let .Some(destination) = target else { return }
+    if drag.bookmark is .Some(b) { return s.prepare(.BookmarkMove { name: b.name.clone(), revision: destination }) }
+    s.prepare(.Rebase { rebase: jjevolved.model.Rebase { revision: drag.revision.clone(), destination, descendants: false } })
+}
+
+/// Lets go of what is dragged where it was. False when nothing had been moved.
+fn State.cancel_drag(mut s: State) -> bool {
+    let .Some(drag) = std.mem.replace(mut s.drag, .None) else { return false }
+    s.graph.drag = .None
+    if !drag.is_moving { return false }
+    s.message = drag.message.clone()
+    s.is_error = drag.is_error
+    true
+}

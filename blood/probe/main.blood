@@ -186,6 +186,7 @@ priv fn answer(
         for v in jjevolved.repository.rebase_scope(helper, find(seen, r.revision)?)? { scope.commit_ids.push(v.commit_id.clone()) }
         return std.json.encode<Scope>(scope)
     }
+    if r.op == "keymap" { return std.json.encode<Text>(Text { text: jjevolved.ui.Keymap.parse(r.path, r.name)?.dump() }) }
     if r.op == "diff" { return std.json.encode<Text>(Text { text: helper.diff_files(find(seen, r.revision)?.commit_id, r.files, { => false })? }) }
     if r.op == "files" {
         let shown = Files { files: [] }

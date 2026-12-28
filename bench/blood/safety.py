@@ -344,7 +344,7 @@ def reviewing(s):
 
 
 def any_review(s):
-    return reviewing(s) or (bool(re.search(r"(Squash|Abandon|Edit) pre(view|…)", s.text())) and "Enter apply" in s.text())
+    return reviewing(s) or (bool(re.search(r"(Squash|Abandon|Edit|Split|Absorb|Restore files|Restore operation) pre(view|…)", s.text())) and "Enter apply" in s.text())
 
 
 def choosing(s):
@@ -389,7 +389,7 @@ class T(BaseT):
         (self.path / name).write_text(text)
 
 
-VERBS = ("rebase", "op", "new", "edit", "describe", "abandon", "squash")
+VERBS = ("rebase", "op", "new", "edit", "describe", "abandon", "squash", "split", "absorb", "restore")
 
 
 def check_marker(args):
@@ -419,11 +419,11 @@ def write_args(t, command):
     result = list(command)
     if command[0] in ("new", "edit", "abandon", "describe"):
         result[1] = revision_arg(t, command[1])
-    elif command[0] in ("rebase", "squash"):
+    elif command[0] in ("rebase", "squash", "split", "absorb", "restore"):
         for i, flag in enumerate(command):
             if flag in ("--", "--message"):
                 break
-            if flag in ("--source", "--revisions", "--onto", "--insert-before", "--insert-after", "--from", "--into"):
+            if flag in ("--source", "--revisions", "--onto", "--insert-before", "--insert-after", "--from", "--into", "--revision", "--changes-in"):
                 result[i + 1] = revision_arg(t, command[i + 1])
     return result
 
@@ -764,6 +764,12 @@ def window(t, what, plan):
     expect(heads == 1, f"{heads} operation heads")
     divergent = t.repo.read("log", "--no-graph", "-r", "divergent()", "-T", 'description.first_line() ++ ", "')
     alive = kept()
+    if not alive and getattr(plan, "verb", "") == "restore operation":
+        # Everything goes back to how it was then, so it says what else went, and an undo brings that back.
+        expect("Done with a warning" in message(f.s), "no word about what else was taken back")
+        t.repo.jj("undo")
+        alive = kept()
+        t.repo.jj("redo")
     if what.startswith("abandon") and not alive:  # a commit named by ID is visible again once something is put on it; nothing is lost
         t.notes.append("the abandoned revision is visible again")
     expect(alive or what.startswith("abandon"), "the change from outside is lost")

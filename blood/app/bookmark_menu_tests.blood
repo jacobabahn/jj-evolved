@@ -272,7 +272,7 @@ test "set bookmark: Tab takes an existing one, whose move is reviewed" {
 test "set bookmark: from the menu it closes the menu, as Escape shows" {
     let s = mt_ready("a b w")
     mt_key(mut s, ' ')
-    s.picker.select(11)
+    s.picker.select(mt_row("Set bookmark"))
     mt_enter(mut s, 0)
     assert mt_mode(s) == "set bookmark" && s.trail.is_empty()
     mt_key(mut s, terminal.KEY_ESCAPE)

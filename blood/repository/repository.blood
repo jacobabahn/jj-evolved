@@ -42,7 +42,7 @@ priv fn full_description(root: str, commit_id: str) -> str needs { std.sys.Proce
 }
 
 /// Snapshots the working copy, then fails unless `r` is still a visible commit of its change. Call it before
-/// `edit_description`.
+/// `run_tool`.
 pub fn check_current(root: str, r: jjevolved.model.Revision) -> str needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
     run(root, ["status"])?
     let reviewed = op_id(root)?
@@ -53,19 +53,6 @@ pub fn check_current(root: str, r: jjevolved.model.Revision) -> str needs { std.
         fail jjevolved.model.JjError { message: "The selected revision has changed. Refresh and select it again." }
     }
     reviewed
-}
-
-/// The command that edits `commit_id`'s description in the user's editor, on the caller's terminal.
-///
-/// `std.sys.Process.run_status` always gives a child an empty stdin, so an editor needs `edit_description` instead.
-pub fn describe_command(root: str, commit_id: str, marker: str) -> std.sys.Command needs { std.sys.Env } {
-    let cmd = std.sys.command("jj")
-    for a in ["--no-pager", marker.clone(), "describe", "--editor", visible(commit_id)] { std.sys.arg(mut cmd, a) }
-    std.sys.in_dir(mut cmd, root)
-    cmd.stdout = .Inherit
-    cmd.stderr = .Inherit
-    cmd.env = .Some(env_with([("JJ_INTERACTIVE", "1")]))
-    cmd
 }
 
 /// Keep jj's terminal attached, including stderr for terminal editors. A private
@@ -93,43 +80,4 @@ priv fn editor_draft(dir: str) -> str needs { std.sys.Fs, std.sys.Env } {
         }
     }
     ""
-}
-
-/// Runs `describe_command` with the caller's stdin, stdout and stderr, in the caller's process group, and waits for it.
-/// Release the terminal first.
-pub fn edit_description(root: str, revision: jjevolved.model.Revision, reviewed: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Random } fails { jjevolved.model.JjError } {
-    let marker = write_marker()
-    let cmd = describe_command(root, revision.commit_id, marker)
-    let argv: Vec<std.bytes.Bytes> = [std.bytes.Bytes.from_vec(std.bytes.of_str(cmd.program))]
-    for a in cmd.args { argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(a))) }
-    let raw = std.sys.RawCommand.new(move argv)
-    std.sys.RawCommand.in_dir(mut raw, cmd.cwd)
-    let dir = editor_dir(root)
-    // Remove only an empty directory. Never remove a draft or an editor's backup.
-    defer close_editor_dir(dir)
-    raw.env = .Some(try {
-        let env = std.sys.Env.snapshot().set("JJ_INTERACTIVE", "1")?
-        if dir.is_empty() { move env } else { env.set("TMPDIR", dir)? }
-    } catch {
-        std.Malformed { .. } => fail jjevolved.model.JjError { message: "The environment could not be read." }
-    })
-    let options = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
-    let status = std.sys.run_raw_inherit(raw, options) catch {
-        std.sys.IoError { kind, .. } => fail start_error(root, kind, TIMEOUT_NS)
-    }
-    let how = match status {
-        .Code { code } => if code == 0 { "" } else { "exit code $code" }
-        .Signal { number } => "signal $number"
-        .Unknown => "unknown exit"
-    }
-    let failed = !how.is_empty()
-    let report = check_editor_write(root, reviewed, revision, marker, failed) catch {
-        jjevolved.model.JjError { message } => fail jj_error("$message${editor_draft(dir)}")
-    }
-    if !failed { return report }
-    let draft = editor_draft(dir)
-    if !report.is_empty() { return "$report$draft" }
-    let visible_now = run(root, ["--ignore-working-copy", "--at-op=@", "log", "--no-graph", "-r", "${revision.commit_id} & ::visible_heads()", "-T", "commit_id"]) ?? "unknown"
-    if visible_now.is_empty() && draft.is_empty() { fail jj_error(REWRITTEN_MESSAGE) }
-    fail jj_error("Description editor did not complete ($how).$draft")
 }

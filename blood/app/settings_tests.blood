@@ -1,0 +1,98 @@
+namespace jjevolved.app
+
+test "keys from a file work everywhere, and the footer and menus show them" {
+    let s = mt_ready("a b w")
+    s.keys = jjevolved.ui.Keymap.parse("{\"bindings\": {\"down\": [\"x\", \"down\"], \"git\": [\"g g\"], \"theme\": [\"g t\"], \"publish\": [\"g p\"], \"quit\": []}, \"scopes\": {\"destination\": {\"rebaseTarget\": [\"z\"]}, \"menu\": {\"down\": [\"J\"]}}}")?
+    mt_pick(mut s, "a")
+    mt_key(mut s, 'j')
+    assert mt_selected(s) == "ca"
+    mt_key(mut s, 'x')
+    assert mt_selected(s) == "cb" && screen_app(s).contains("x/k move")
+    s.effects.clear()
+    mt_key(mut s, 'q')
+    assert s.effects.is_empty()
+    mt_key(mut s, 'g')
+    assert screen_app(s).contains("g … then  g git") && s.effects.is_empty()
+    mt_key(mut s, 'z')
+    assert s.is_error && s.message == "g z is not bound." && screen_app(s).contains("x/k move")
+    mt_key(mut s, 'g')
+    mt_key(mut s, 'p')
+    assert mt_asked(mut s).starts_with("read publish")
+    let menu = mt_ready("a b w")
+    menu.keys = s.keys.clone()
+    mt_key(mut menu, ' ')
+    assert screen_app(menu).contains("J/k choose")
+    menu.picker.select(mt_row("Git"))
+    assert screen_app(menu).contains("g g")
+    let first = menu.picker.selection()
+    mt_key(mut menu, 'j')
+    assert menu.picker.selection() == first
+    mt_key(mut menu, 'J')
+    assert menu.picker.selection() != first
+    let choosing = mt_ready("a b w")
+    choosing.keys = s.keys.clone()
+    mt_pick(mut choosing, "b")
+    mt_key(mut choosing, 'r')
+    let request = choosing.request
+    choosing.on_reply(.Scoped { request, scope: [mt_revision("b")] }, 0)
+    mt_key(mut choosing, 'm')
+    assert choosing.choice() is .Some(c) && c.target is .Onto
+    mt_key(mut choosing, 'z')
+    assert choosing.choice() is .Some(later) && later.target is .Before && screen_app(choosing).contains("z target: before")
+    // Ctrl+C is nobody's to bind.
+    s.effects.clear()
+    mt_ctrl(mut s, 'c')
+    assert s.effects.len() == 1 && s.effects[0] is .Quit
+}
+
+test "themes are tried out while they are selected, and Escape puts back the one before" {
+    let s = mt_ready("a b w")
+    let before = s.theme
+    s.effects.clear()
+    mt_key(mut s, 't')
+    assert s.picker.title == "Theme" && screen_app(s).contains("Terminal  (current)") && s.effects.is_empty()
+    mt_key(mut s, 'j')
+    assert s.theme != before && s.theme == jjevolved.ui.Theme.named("dark") && screen_app(s).contains("Hello, Jujutsu!")
+    mt_key(mut s, terminal.KEY_ESCAPE)
+    assert s.theme == before && s.theme_name == "terminal" && mt_mode(s) == "browse"
+    mt_key(mut s, 't')
+    mt_key(mut s, 'j')
+    mt_key(mut s, 'j')
+    mt_enter(mut s, 10 * SECOND)
+    assert s.theme_name == "light" && s.message == "Theme: Light, until you quit" && mt_mode(s) == "browse"
+    // A report of the terminal's colours doesn't change a theme with its own.
+    s.on_event(.Background { light: false, rgb: .Some(0x101010) }, 0)
+    assert s.theme == jjevolved.ui.Theme.named("light")
+    mt_key(mut s, 't')
+    assert s.picker.selection() == .Some(2)
+}
+
+priv fn se_setting(theme: str, keys: str, env: Vec<(str, str)>) -> str needs { std.sys.Fs } {
+    let all = std.sys.EnvMap.from(env) ?? std.sys.EnvMap.from([]) ?? return "bad test"
+    provide { std.sys.Env.Fixed(all) } {
+        try {
+            let s = read_settings(theme, keys)?
+            "${s.theme} ${s.keys.name}"
+        } catch { jjevolved.model.JjError { message } => message }
+    }
+}
+
+test "options go before the environment, and that before the files" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        assert se_setting("", "", [("HOME", home.clone())]) == "terminal jjui"
+        std.sys.Fs.make_dir_all("$home/.config/jj-evolved")?
+        std.sys.write_text("$home/.config/jj-evolved/theme", "vesper\n")?
+        std.sys.write_text("$home/.config/jj-evolved/keybindings.json", "{\"preset\": \"legacy\"}")?
+        assert se_setting("", "", [("HOME", home.clone())]) == "vesper legacy"
+        assert se_setting("", "", [("HOME", home.clone()), ("JJ_EVOLVED_THEME", "dark"), ("JJ_EVOLVED_KEYS", "jjui")]) == "dark jjui"
+        assert se_setting("light", "legacy", [("HOME", home.clone()), ("JJ_EVOLVED_THEME", "dark"), ("JJ_EVOLVED_KEYS", "jjui")]) == "light legacy"
+        assert se_setting("mauve", "", [("HOME", home.clone())]) == "Unknown theme \"mauve\". Choose terminal, dark, light, gruvbox, tokyonight, catppuccin, vesper."
+        assert se_setting("", "vim", [("HOME", home.clone())]) == "Unknown preset \"vim\" from --keys. Use one of: jjui, legacy."
+        std.sys.write_text("$home/.config/jj-evolved/keybindings.json", "{\"bindings\": {\"up\": [\"j\"]}}")?
+        assert se_setting("", "", [("HOME", home.clone())]).starts_with("Cannot load keybindings from $home/.config/jj-evolved/keybindings.json: Key j conflicts between down and up")
+        assert se_setting("", "", [("HOME", home.clone()), ("XDG_CONFIG_HOME", "$home/none")]) == "terminal jjui"
+    }
+}

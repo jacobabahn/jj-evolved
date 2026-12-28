@@ -1,0 +1,221 @@
+namespace jjevolved.repository
+
+/// `base` has a.txt with four lines and b.txt; `more` changes a line of each; the working copy, `work`, changes another
+/// line of both, and renames `old name`.
+priv fn fw_make(dir: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { jjevolved.model.JjError, std.sys.IoError } {
+    jj(dir, ["git", "init", "repo"])?
+    let root = "$dir/repo"
+    std.sys.write_text("$root/a.txt", "one\ntwo\nthree\nfour\n")?
+    std.sys.write_text("$root/b.txt", "one\ntwo\nthree\nfour\n")?
+    std.sys.write_text("$root/old name", "a name\nwith lines\nto recognise it by\n")?
+    jj(root, ["describe", "-m", "base"])?
+    jj(root, ["new", "-m", "more"])?
+    std.sys.write_text("$root/a.txt", "ONE\ntwo\nthree\nfour\n")?
+    std.sys.write_text("$root/b.txt", "ONE\ntwo\nthree\nfour\n")?
+    jj(root, ["new", "-m", "work\n\nwith a body"])?
+    std.sys.write_text("$root/a.txt", "ONE!\ntwo\nthree\nfour\n")?
+    std.sys.write_text("$root/b.txt", "ONE!\ntwo\nthree\nfour\n")?
+    std.sys.Fs.rename("$root/old name", "$root/new name")?
+    jj(root, ["status"])?
+    root
+}
+
+priv fn fw_file(root: str, revset: str, path: str) -> str needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    jj(root, ["file", "show", "-r", revset.clone(), literal_path(path)])?
+}
+
+priv fn fw_paths(root: str, revset: str) -> str needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    jj(root, ["log", "--no-graph", "-r", revset.clone(), "-T", "self.diff().files().map(|f| f.status() ++ \" \" ++ f.path()).join(\", \")"])?
+}
+
+test "absorb moves only the chosen file's edits, and says where they go" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = fw_make(dir.path())?
+        let p = review(root, .Absorb { revision: the(root, "@")?, files: ["a.txt"] })?
+        assert p.summary.contains("Only edits in this file can move") && p.summary.contains("\n  a.txt\n")
+        assert p.summary.contains("Receiving revisions:\n") && p.summary.contains("more")
+        let moved = p.summary[(p.summary.find("Edits that move:") ?? 0)..(p.summary.find("Remaining in source:") ?? 0)].clone()
+        assert moved.contains("+ONE!") && moved.contains("a.txt") && !moved.contains("b.txt")
+        assert p.summary[(p.summary.find("Remaining in source:") ?? 0)..].contains("b.txt")
+        assert disk_text(p.disk) == "" && p.caution.is_none()
+        assert apply_outcome(root, p) == "done"
+        assert fw_file(root, "subject(more)", "a.txt")?.starts_with("ONE!") && fw_file(root, "subject(more)", "b.txt")?.starts_with("ONE\n")
+        assert !fw_paths(root, "@")?.contains("a.txt") && fw_paths(root, "@")?.contains("b.txt")
+        // What stays can't move twice.
+        let again = review(root, .Absorb { revision: the(root, "@")?, files: ["a.txt"] })?
+        assert again.summary.ends_with("Nothing to absorb. No changes will move.")
+        assert apply_outcome(root, again) == "failed: Nothing was absorbed: jj found no edits to move."
+    }
+}
+
+test "absorb of a whole change can use it up" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = fw_make(dir.path())?
+        std.sys.Fs.rename("$root/new name", "$root/old name")?
+        jj(root, ["describe", "-m", ""])?
+        let p = review(root, .Absorb { revision: the(root, "@")?, files: [] })?
+        assert p.summary.ends_with("The source becomes empty and is abandoned. JJ creates a new empty working-copy revision.")
+        assert apply_outcome(root, p) == "done"
+        assert fw_file(root, "subject(more)", "a.txt")?.starts_with("ONE!") && fw_file(root, "subject(more)", "b.txt")?.starts_with("ONE!")
+    }
+}
+
+test "restoring files from the parent undoes a rename whole and leaves the others" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = fw_make(dir.path())?
+        let p = review(root, .RestoreFiles { revision: the(root, "@")?, from: .None, files: ["new name", "a.txt"] })?
+        assert p.summary.starts_with("From its parent ") && p.summary.contains("\nInto ")
+        assert p.summary.contains("  Delete new name (absent from the source)\n") && p.summary.contains("  Overwrite a.txt\n") && p.summary.contains("  Restore old name\n")
+        assert p.summary.contains("No descendants are rebased.")
+        assert disk_text(p.disk).contains("deleted new name")
+        assert apply_outcome(root, p) == "done"
+        assert fw_paths(root, "@")? == "modified b.txt"
+        assert std.sys.Fs.exists("$root/old name")? && !std.sys.Fs.exists("$root/new name")?
+        assert std.sys.Fs.read_text("$root/a.txt")?.starts_with("ONE\n")
+    }
+}
+
+test "restoring files from another revision counts what is rebased, and refuses what isn't there" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = fw_make(dir.path())?
+        let more = the(root, "subject(more)")?
+        let p = review(root, .RestoreFiles { revision: more.clone(), from: .Some(the(root, "subject(base)")?), files: ["a.txt"] })?
+        assert p.summary.starts_with("Warning: Restoring these files will create 1 new conflict.\n\nFrom ") && p.summary.contains("Descendants of ") && p.summary.contains("are rebased onto the result (1):")
+        assert p.caution is .Some(why) && why.contains("create 1 new conflict.")
+        assert apply_outcome(root, p) == "done"
+        assert fw_file(root, "subject(more)", "a.txt")? == "one\ntwo\nthree\nfour\n"
+        let choices: Vec<Vec<str>> = [["nowhere"], []]
+        for files in choices {
+            let h = helper_with(root, "", IDLE_NS)
+            defer Helper.release(move h)
+            let why = try { prepare(h, .RestoreFiles { revision: the(root, "@")?, from: .None, files: files.clone() })?; "" } catch { jjevolved.model.JjError { message } => message }
+            assert why.contains(if files.is_empty() { "Choose at least one file" } else { "nowhere is not among the changed files" })
+        }
+    }
+}
+
+test "a split puts the chosen files first, and one undo takes back both descriptions" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let first = "first \\n * $(date) `x`  two  spaces\n\n\tkept"
+        let seconds: Vec<Option<str>> = [.None, .Some("second \"quoted\" $$HOME \\t\n\nbody")]
+        for second in seconds {
+            let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let root = fw_make(dir.path())?
+            let source = the(root, "@")?
+            let p = review(root, .Split { revision: source.clone(), files: ["new name"], description: first.clone(), second: second.clone() })?
+            assert p.summary.starts_with("Split ") && p.summary.contains("Files:\n  new name\n\nSecond change:\n") && p.summary.contains("Files:\n  a.txt\n  b.txt\n")
+            assert apply_outcome(root, p) == "done"
+            assert the(root, "@-")?.change_id == source.change_id
+            assert full_description(root, the(root, "@-")?.commit_id)?.trim_end() == first
+            assert full_description(root, the(root, "@")?.commit_id)?.trim_end() == (second.clone() ?? "work\n\nwith a body")
+            assert fw_paths(root, "@-")? == "renamed new name" && fw_paths(root, "@")? == "modified a.txt, modified b.txt"
+            assert apply_outcome(root, review(root, .Undo { operation: latest_operation(root)? })?) == "done"
+            assert the(root, "@")?.commit_id == source.commit_id
+        }
+    }
+}
+
+test "a split that jj couldn't write as reviewed is refused" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = fw_make(dir.path())?
+        let h = helper_with(root, "", IDLE_NS)
+        defer Helper.release(move h)
+        let r = the(root, "@")?
+        let refused: [(Vec<str>, str, Option<str>, str); 4] = [
+            (["a.txt", "b.txt", "new name"], "all", .None, "Select some, but not all")
+            ([], "none", .None, "Choose at least one file")
+            (["a.txt"], "one\nJJ: gone", .Some("two"), "jj drops lines that start with")
+            (["a.txt"], "one", .Some("JJ: gone"), "jj drops lines that start with")
+        ]
+        for (files, first, second, expected) in refused {
+            let why = try { prepare(h, .Split { revision: r.clone(), files: files.clone(), description: first.clone(), second: second.clone() })?; "" } catch { jjevolved.model.JjError { message } => message }
+            assert why.contains(expected)
+        }
+    }
+}
+
+test "restoring an operation brings its files back, and the current one is refused" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = fw_make(dir.path())?
+        let then = operations(root, 5)?[0].clone()
+        assert then.is_current
+        jj(root, ["abandon", "@"])?
+        jj(root, ["bookmark", "create", "late", "-r", "@"])?
+        let p = review(root, .RestoreOperation { operation: then.clone() })?
+        assert p.summary.starts_with("Restore repository state and local bookmarks to:\n") && p.summary.contains(then.id[0..12])
+        assert disk_text(p.disk).contains("new name")
+        assert apply_outcome(root, p) == "done"
+        assert std.sys.Fs.exists("$root/new name")? && the(root, "@")?.description.starts_with("work")
+        assert jj(root, ["bookmark", "list"])? == ""
+        let h = helper_with(root, "", IDLE_NS)
+        defer Helper.release(move h)
+        let now = operations(root, 1)?[0].clone()
+        let why = try { prepare(h, .RestoreOperation { operation: now })?; "" } catch { jjevolved.model.JjError { message } => message }
+        assert why == "This is the current operation already."
+    }
+}
+
+test "evolution lists the versions with what each changed, as many as asked for" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = fw_make(dir.path())?
+        jj(root, ["describe", "-m", "renamed work"])?
+        let r = the(root, "@")?
+        let at = op_id(root)?
+        let (versions, has_more) = evolution(root, r, at, 2)?
+        assert versions.len() == 2 && has_more && versions[0].commit_id == r.commit_id && versions[0].description.starts_with("renamed work")
+        assert versions[1].description.starts_with("work")
+        assert version_text(root, versions[0], at)?.contains("Changes introduced in this version:")
+        assert version_text(root, versions[1], at)?.contains("ONE!")
+        assert operation_text(root, at)?.contains("describe")
+    }
+}
+
+test "editors get the terminal for exactly the chosen files, and what they did is checked" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = fw_make(dir.path())?
+        let h = helper_with(root, "", IDLE_NS)
+        defer Helper.release(move h)
+        let command = tool_command(root, .Split { revision: the(root, "@")?, files: ["new name", "old name"] }, "--config=jje.write=1")
+        assert std.text.join(command.args, " ").ends_with(" -- root-file:\"new name\" root-file:\"old name\"")
+        // A diff editor that takes everything it is offered, and one that is quit.
+        std.sys.write_text("${dir.path()}/config.toml", "ui.diff-editor = [\"true\"]\n")?
+        std.sys.write_text("${dir.path()}/quit.toml", "ui.diff-editor = [\"false\"]\n")?
+        for is_quit in [true, false] {
+            let source = the(root, "@")?
+            let before = op_id(root)?
+            let (tool, reviewed) = check_tool(h, .Split { revision: source.clone(), files: ["new name"] })?
+            assert tool is .Split { files, .. } && files == ["new name", "old name"]
+            let config = "${dir.path()}/${if is_quit { "quit" } else { "config" }}.toml"
+            let report = try {
+                provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("JJ_CONFIG", config)?.set("JJ_EDITOR", "true")?) } { run_tool(root, tool, reviewed)? }
+            } catch {
+                jjevolved.model.JjError { message } => message
+                _ => ?
+            }
+            if is_quit {
+                assert report.contains("Interactive split did not complete (exit code") && op_id(root)? == before
+            } else {
+                assert report == "" && fw_paths(root, "@-")? == "renamed new name" && the(root, "@-")?.change_id == source.change_id
+            }
+        }
+        let gone = try { check_tool(h, .Resolve { revision: revision("0000", "kkkk", "") })?; "" } catch { jjevolved.model.JjError { message } => message }
+        assert !gone.is_empty()
+    }
+}

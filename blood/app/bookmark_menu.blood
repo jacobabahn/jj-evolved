@@ -62,7 +62,7 @@ priv fn bookmark_entry(name: str, same: Vec<jjevolved.model.Bookmark>, remotes: 
     let .Some(here) = local else { return remote_only_entry(name, others, on) }
 
     let entries = resolve_entries(here, others, on)
-    entries.push(Entry { name: "Move bookmark", description: "Choose a new target revision", does: .AskTarget { name: name.clone() } })
+    entries.push(Entry { name: "Move bookmark", description: "Choose a new target revision", does: .AskTarget { goal: .Bookmark { name: name.clone() } } })
     entries.push(Entry { name: "Rename bookmark", description: "Give it a new name; it stays where it is", does: .AskRename { name: name.clone() } })
     let there: Vec<str> = []
     for r in tracked { there.push("$name@$r") }
@@ -291,16 +291,9 @@ fn State.follow_set_bookmark(mut s: State) {
 }
 
 /// Reads every revision to move the bookmark `name` to, while its menu stays open.
-fn State.start_target(mut s: State) {
+fn State.start_target(mut s: State, goal: TargetGoal) {
+    s.goal = .Some(goal.clone())
     s.begin(.Destinations)
     s.report("Loading destinations…", false)
     s.effects.push(.Run(.Candidates { request: s.request, revset: "all()" }))
-}
-
-/// The bookmark whose target is being read, which is the entry chosen in the menu.
-fn State.moving_bookmark(s: State) -> Option<str> {
-    if !(s.mode is .Pick { pick: Pick { kind: .Menu, .. } }) { return .None }
-    let .Some(id) = s.picker.selection() else { return .None }
-    if id >= s.menu.acts.len() { return .None }
-    if s.menu.acts[id] is .AskTarget { name } { .Some(name.clone()) } else { .None }
 }

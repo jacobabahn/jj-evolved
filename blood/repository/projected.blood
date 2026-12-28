@@ -66,10 +66,17 @@ priv fn among(revisions: [jjevolved.model.Revision]) -> str {
 
 /// Runs `args` without making the result current, and answers its operation, or the same one when nothing would change.
 priv fn project_operation(root: str, operation_id: str, args: [str]) -> str needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    let (id, _) = project_report(root, operation_id, args)?
+    id
+}
+
+/// The same with what jj said about it.
+priv fn project_report(root: str, operation_id: str, args: [str]) -> (str, str) needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
     let all: Vec<str> = ["--at-op", operation_id.clone(), "--no-integrate-operation"]
     for a in args { all.push(a.clone()) }
-    let said = run_output(root, all)?
-    projected_id(operation_id, "${said.stdout}\n${said.stderr}")?
+    let said = run_output(root, all) catch { jjevolved.model.JjError { message } => fail jj_error(same_commit(message) ?? message) }
+    let text = "${said.stdout}\n${said.stderr}"
+    (projected_id(operation_id, text)?, text)
 }
 
 /// The operation jj announced. It also prints descriptions, which anyone may have written, but only after other text on

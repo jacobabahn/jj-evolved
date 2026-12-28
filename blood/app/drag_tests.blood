@@ -1,0 +1,82 @@
+namespace jjevolved.app
+
+/// Changes a, b and the working copy w, each on two rows from row 3 on, with the bookmark `main` on a.
+priv fn dg_ready() -> State {
+    let s = mt_ready("a b w")
+    let request = s.loaded_request
+    s.on_reply(.Bookmarked { request, bookmarks: [
+        jjevolved.model.Bookmark { name: "main", remote: "", targets: ["ca"], has_conflict: false, is_tracked: false, is_local_only: false, ahead: 0, behind: 0 }
+    ] }, 0)
+    s.effects.clear()
+    s
+}
+
+/// The screen row and column where `text` starts.
+priv fn dg_find(s: State, text: str) -> (u32, u32) {
+    let app = screen_app(s)
+    // The preview shows the selected change's ID too.
+    let inside = s.panes().left_width().to_u64()
+    for row in 0..s.rows.to_u64() {
+        let line = app.row(row)
+        let at = line.find(text) ?? continue
+        let before = line[0..at].clone()
+        let col = ui.tokens.str_width_with(before, ui.tokens.WidthMethod.Unicode)
+        if col <= inside { return (col.to_u32(), row.to_u32()) }
+    }
+    assert text == "not on screen"
+    (0, 0)
+}
+
+test "a change dragged onto another one previews the rebase of only that change" {
+    let s = dg_ready()
+    let (x, y) = dg_find(s, "change-a")
+    let (_, to) = dg_find(s, "change-w")
+    s.on_drag(terminal.MOUSE_PRESS, 0, x, y)
+    assert s.message == "Ready." && s.graph.drag.is_none()
+    s.on_drag(terminal.MOUSE_DRAG, 0, x + 1, y)
+    assert s.message == "Rebase change-a (only this change) → choose another change  release to preview  Esc cancel"
+    s.on_drag(terminal.MOUSE_DRAG, 0, x, to + 1)
+    assert s.message.contains("→ change-w  release") && screen_app(s).row(to.to_u64()).contains("→")
+    // Nothing is checked meanwhile.
+    s.effects.clear()
+    s.on_tick(100 * SECOND)
+    assert s.effects.is_empty()
+    s.on_drag(terminal.MOUSE_RELEASE, 0, x, to)
+    assert s.message == "Preparing operation preview…" && s.drag.is_none() && s.graph.drag.is_none()
+    assert s.effects.any({ e => e is .Run(.Prepare { action: .Rebase { rebase }, .. }) && rebase.revision.commit_id == "ca" && rebase.destination.commit_id == "cw" && !rebase.descendants })
+}
+
+test "a bookmark's label is dragged by itself, whatever is selected" {
+    let s = dg_ready()
+    let (x, y) = dg_find(s, "[main]")
+    let (_, to) = dg_find(s, "change-b")
+    s.on_drag(terminal.MOUSE_PRESS, 0, x, y)
+    s.on_drag(terminal.MOUSE_DRAG, 0, x, to)
+    assert s.message.starts_with("Move main → change-b") && screen_app(s).row(to.to_u64()).contains("change-b [main]")
+    s.on_drag(terminal.MOUSE_RELEASE, 0, x, to)
+    assert s.effects.any({ e => e is .Run(.Prepare { action: .BookmarkMove { name, revision }, .. }) && name == "main" && revision.commit_id == "cb" })
+}
+
+test "a press without moving, a drop elsewhere, another button and Escape do nothing" {
+    let s = dg_ready()
+    let (x, y) = dg_find(s, "change-a")
+    let (_, to) = dg_find(s, "change-b")
+    for (button, last) in [(0u8, y), (0u8, 0u32), (0u8, 200u32), (2u8, to)] {
+        s.on_drag(terminal.MOUSE_PRESS, button, x, y)
+        s.on_drag(terminal.MOUSE_DRAG, button, x, last)
+        s.on_drag(terminal.MOUSE_RELEASE, button, x, last)
+        assert s.effects.is_empty() && s.message == "Ready." && s.drag.is_none()
+    }
+    s.on_drag(terminal.MOUSE_PRESS, 0, x, y)
+    s.on_drag(terminal.MOUSE_RELEASE, 0, x, to)
+    assert s.effects.is_empty()
+    s.on_drag(terminal.MOUSE_PRESS, 0, x, y)
+    s.on_drag(terminal.MOUSE_DRAG, 0, x, to)
+    mt_key(mut s, terminal.KEY_ESCAPE)
+    s.on_drag(terminal.MOUSE_RELEASE, 0, x, to)
+    assert s.effects.is_empty() && s.message == "Ready."
+    // Not while a box is open.
+    mt_key(mut s, ' ')
+    s.on_drag(terminal.MOUSE_PRESS, 0, x, y)
+    assert s.drag.is_none()
+}

@@ -17,12 +17,12 @@ priv fn draw_choose_shortcuts(s: State, choice: Choice) -> jjevolved.ui.Shortcut
     if choice.is_squash {
         return jjevolved.ui.ShortcutLine {
             left: [
-                draw_shortcut("j/k", "destination")
+                draw_shortcut(s.key_pair(.Down, .Up), "destination")
                 draw_shortcut("Enter", "preview")
-                draw_shortcut("/", "search")
-                draw_shortcut("^L", "load more")
-                draw_shortcut("PgDn/PgUp", "scroll preview")
-                draw_shortcut("p", if s.is_preview_shown { "hide preview" } else { "show preview" })
+                draw_shortcut(s.key(.Search), "search")
+                draw_shortcut(s.key(.LoadMore), "load more")
+                draw_shortcut(s.key_pair(.PageDown, .PageUp), "scroll preview")
+                draw_shortcut(s.key(.TogglePreview), if s.is_preview_shown { "hide preview" } else { "show preview" })
             ]
             right: [draw_shortcut("Esc", "cancel")]
         }
@@ -36,14 +36,14 @@ priv fn draw_choose_shortcuts(s: State, choice: Choice) -> jjevolved.ui.Shortcut
     let is_first = choice.target is .Between && !choice.is_second
     jjevolved.ui.ShortcutLine {
         left: [
-            draw_shortcut("j/k", "destination"),
-            draw_shortcut("Tab", "descendants"),
-            draw_shortcut("m", "target: $target"),
+            draw_shortcut(s.key_pair(.Down, .Up), "destination"),
+            draw_shortcut(s.key(.RebaseScope), "descendants"),
+            draw_shortcut(s.key(.RebaseTarget), "target: $target"),
             draw_shortcut("Enter", if is_first { "next" } else { "preview" }),
-            draw_shortcut("/", "search"),
-            draw_shortcut("^L", "load more"),
-            draw_shortcut("PgDn/PgUp", "scroll preview"),
-            draw_shortcut("p", if s.is_preview_shown { "hide preview" } else { "show preview" }),
+            draw_shortcut(s.key(.Search), "search"),
+            draw_shortcut(s.key(.LoadMore), "load more"),
+            draw_shortcut(s.key_pair(.PageDown, .PageUp), "scroll preview"),
+            draw_shortcut(s.key(.TogglePreview), if s.is_preview_shown { "hide preview" } else { "show preview" }),
         ]
         right: [draw_shortcut("Esc", if choice.is_second { "back" } else { "cancel" })]
     }
@@ -92,27 +92,43 @@ priv fn files_shortcuts(s: State, files: Files) -> Vec<jjevolved.ui.ShortcutLine
             jjevolved.ui.ShortcutLine { left: [] }
         ]
     }
-    let toggle = draw_shortcut("p", if s.is_preview_shown { "hide preview" } else { "show preview" })
+    let toggle = draw_shortcut(s.key(.TogglePreview), if s.is_preview_shown { "hide preview" } else { "show preview" })
     let top: Vec<jjevolved.ui.Shortcut> = if s.focus == Pane.Preview {
-        [draw_shortcut("j/k", "scroll"), draw_shortcut("PgDn/PgUp", "page"), draw_shortcut("^D/^U", "half page"), draw_shortcut("Tab", "focus files"), toggle]
+        [draw_shortcut(s.key_pair(.Down, .Up), "scroll"), draw_shortcut(s.key_pair(.PageDown, .PageUp), "page"), draw_shortcut(s.key_pair(.PreviewHalfDown, .PreviewHalfUp), "half page"), draw_shortcut(s.key(.Focus), "focus files"), toggle]
     } else {
         [
-            draw_shortcut("j/k", "file"), draw_shortcut("/", "filter")
-            draw_shortcut(if s.is_preview_shown { "Enter/Tab" } else { "Enter" }, "focus diff"), draw_shortcut("PgDn/PgUp", "scroll diff"), toggle
+            draw_shortcut(s.key_pair(.Down, .Up), "file"), draw_shortcut(s.key(.FilterFiles), "filter"), draw_shortcut(s.key(.FileHistory), "history")
+            draw_shortcut(if s.is_preview_shown { jjevolved.ui.both_keys("Enter", s.key(.Focus)) } else { "Enter" }, "focus diff"), draw_shortcut(s.key_pair(.PageDown, .PageUp), "scroll diff"), toggle
         ]
     }
     let bottom: Vec<jjevolved.ui.Shortcut> = [
-        draw_shortcut("Esc/h/l", if s.graph.files.filter().is_empty() { "collapse" } else { "clear filter" }), draw_shortcut("Space", "select")
+        draw_shortcut(collapse_keys(s), if s.graph.files.filter().is_empty() { "collapse" } else { "clear filter" }), draw_shortcut(s.key(.SelectFile), "select")
     ]
-    if !s.graph.files.marked().is_empty() { bottom.push(draw_shortcut("c", "clear")) }
+    if !s.graph.files.marked().is_empty() { bottom.push(draw_shortcut(s.key(.ClearSelection), "clear")) }
+    bottom.push(draw_shortcut(s.key(.FileActions), "actions · ${if s.graph.files.targets() is .Some(targets) { targets.label.clone() } else { "no file" }}"))
     [
         jjevolved.ui.ShortcutLine { left: top }
-        jjevolved.ui.ShortcutLine { left: bottom, right: [draw_shortcut("?", "help"), draw_shortcut("q", "quit")] }
+        jjevolved.ui.ShortcutLine { left: bottom, right: [draw_shortcut(s.key(.Help), "help"), draw_shortcut(s.key(.Quit), "quit")] }
     ]
+}
+
+/// The keys that close the list of files.
+priv fn collapse_keys(s: State) -> str {
+    let keys: Vec<str> = ["Esc"]
+    for key in [s.key(.Back), s.key(.Files)] { if key != "unbound" { keys.push(key.clone()) } }
+    jjevolved.ui.join_keys(keys)
 }
 
 fn draw_shortcut_lines(s: State) -> Vec<jjevolved.ui.ShortcutLine> {
     let lines = mode_shortcut_lines(s)
+    // Halfway through a sequence, the keys that can finish it.
+    if !s.is_network_busy() && s.key_scope() is .Some(scope) && s.keys.continuations(scope) is .Some((typed, next)) {
+        let first: Vec<jjevolved.ui.Shortcut> = [draw_shortcut("$typed …", "then")]
+        for item in next { first.push(draw_shortcut(item.keys, item.label)) }
+        let out: Vec<jjevolved.ui.ShortcutLine> = [jjevolved.ui.ShortcutLine { left: first, right: [draw_shortcut("Esc", "cancel")] }]
+        for _ in 1..lines.len() { out.push(jjevolved.ui.ShortcutLine { left: [] }) }
+        return out
+    }
     if !s.is_network_busy() { return lines }
     // As many as before, so that nothing moves.
     let out: Vec<jjevolved.ui.ShortcutLine> = []
@@ -126,10 +142,10 @@ priv fn mode_shortcut_lines(s: State) -> Vec<jjevolved.ui.ShortcutLine> {
     let out: Vec<jjevolved.ui.ShortcutLine> = []
     if s.help is .Some(_) {
         let left: Vec<jjevolved.ui.Shortcut> = [
-            draw_shortcut("j/k", "scroll"),
+            draw_shortcut(s.key_pair(.Down, .Up), "scroll"),
             draw_shortcut("PgDn/PgUp", "page"),
         ]
-        let right: Vec<jjevolved.ui.Shortcut> = [draw_shortcut("Esc/?", "close")]
+        let right: Vec<jjevolved.ui.Shortcut> = [draw_shortcut(jjevolved.ui.both_keys("Esc", s.key(.Help)), "close")]
         out.push(jjevolved.ui.ShortcutLine { left, right })
         return out
     }
@@ -138,13 +154,22 @@ priv fn mode_shortcut_lines(s: State) -> Vec<jjevolved.ui.ShortcutLine> {
         .Files { files } => return files_shortcuts(s, files)
         .Pick { pick } => {
             let close: str = if s.trail.is_empty() { "close" } else { "back" }
+            if s.has_abouts() && s.menu.rows.is_empty() {
+                out.push(jjevolved.ui.ShortcutLine { left: [draw_shortcut(s.key_pair(.Down, .Up), "scroll"), draw_shortcut("PgDn/PgUp", "page")], right: [draw_shortcut("Esc", close)] })
+                return out
+            }
             if pick.kind is .Menu && !s.menu.notice.is_empty() {
                 out.push(jjevolved.ui.ShortcutLine { left: [draw_shortcut("Enter", "dismiss")], right: [draw_shortcut("Esc", close)] })
                 return out
             }
-            let left: Vec<jjevolved.ui.Shortcut> = [draw_shortcut(if pick.is_filtering { "^N/^P" } else { "j/k" }, "choose"), draw_shortcut("Enter", "select")]
+            if s.theme_before.is_some() {
+                out.push(jjevolved.ui.ShortcutLine { left: [draw_shortcut(s.key_pair(.Down, .Up), "preview"), draw_shortcut("Enter", "keep for now")], right: [draw_shortcut("Esc", "restore")] })
+                return out
+            }
+            let left: Vec<jjevolved.ui.Shortcut> = [draw_shortcut(if pick.is_filtering { "^N/^P" } else { s.key_pair(.Down, .Up) }, "choose"), draw_shortcut("Enter", "select")]
             if pick.kind is .Actions && !pick.is_filtering { left.push(draw_shortcut("/", "filter")) }
-            if pick.kind is .Revisions { .. } { left.push(draw_shortcut("PgDn/PgUp", "scroll preview")) }
+            if s.split.is_some() && s.menu.acts.any({ a => a is .FilesChosen }) { left.push(draw_shortcut("c", "continue")) }
+            if s.is_listing_revisions() { left.push(draw_shortcut("PgDn/PgUp", "scroll preview")) }
             out.push(jjevolved.ui.ShortcutLine { left, right: [draw_shortcut("Esc", if pick.is_filtering { "clear" } else { close })] })
             return out
         }
@@ -154,12 +179,12 @@ priv fn mode_shortcut_lines(s: State) -> Vec<jjevolved.ui.ShortcutLine> {
         }
         .Revset => {
             out.push(jjevolved.ui.ShortcutLine {
-                left: [draw_shortcut("Enter", "apply"), draw_shortcut("Tab/Shift-Tab", "complete")], right: [draw_shortcut("Esc", "cancel")]
+                left: [draw_shortcut("Enter", "apply"), draw_shortcut(jjevolved.ui.both_keys(s.key(.NextCompletion), "Shift-Tab"), "complete")], right: [draw_shortcut("Esc", "cancel")]
             })
             return out
         }
         .Destinations { list } => {
-            let left: Vec<jjevolved.ui.Shortcut> = [draw_shortcut(if list.is_typing { "^N/^P" } else { "j/k" }, "choose"), draw_shortcut("Enter", "select")]
+            let left: Vec<jjevolved.ui.Shortcut> = [draw_shortcut(if list.is_typing { "^N/^P" } else { s.key_pair(.Down, .Up) }, "choose"), draw_shortcut("Enter", "select")]
             if !list.is_typing {
                 left.push(draw_shortcut("/", "search all destinations"))
                 left.push(draw_shortcut("PgDn/PgUp", "scroll preview"))
@@ -168,7 +193,7 @@ priv fn mode_shortcut_lines(s: State) -> Vec<jjevolved.ui.ShortcutLine> {
             return out
         }
         .SetBookmark { .. } => {
-            out.push(jjevolved.ui.ShortcutLine { left: [draw_shortcut("Enter", "set"), draw_shortcut("Tab/Shift-Tab", "complete")], right: [draw_shortcut("Esc", "cancel")] })
+            out.push(jjevolved.ui.ShortcutLine { left: [draw_shortcut("Enter", "set"), draw_shortcut(jjevolved.ui.both_keys(s.key(.NextCompletion), "Shift-Tab"), "complete")], right: [draw_shortcut("Esc", "cancel")] })
             return out
         }
         .Naming { .. } => {
@@ -177,12 +202,12 @@ priv fn mode_shortcut_lines(s: State) -> Vec<jjevolved.ui.ShortcutLine> {
         }
         .Describe { .. } => {
             out.push(jjevolved.ui.ShortcutLine {
-                left: [draw_shortcut("^S", "save"), draw_shortcut("Enter", "newline")], right: [draw_shortcut("Esc", if !s.trail.is_empty() { "back" } else { "cancel" })]
+                left: [draw_shortcut(s.key(.SaveDescription), "save"), draw_shortcut("Enter", "newline")], right: [draw_shortcut("Esc", if !s.trail.is_empty() { "back" } else { "cancel" })]
             })
             return out
         }
         .Form { .. } => {
-            out.push(s.form.shortcuts())
+            out.push(s.form.shortcuts(s.keys.pair(.Menu, .Down, .Up)))
             return out
         }
         .Choose { choice } => {
@@ -202,48 +227,48 @@ priv fn mode_shortcut_lines(s: State) -> Vec<jjevolved.ui.ShortcutLine> {
         }
     }
     let right: Vec<jjevolved.ui.Shortcut> = [
-        draw_shortcut("Space", "actions"),
-        draw_shortcut("?", "help"),
-        draw_shortcut("q", "quit"),
+        draw_shortcut(s.key(.Actions), "actions"),
+        draw_shortcut(s.key(.Help), "help"),
+        draw_shortcut(s.key(.Quit), "quit"),
     ]
     if s.focus == Pane.Preview {
         let top: Vec<jjevolved.ui.Shortcut> = [
-            draw_shortcut("j/k", "scroll"),
-            draw_shortcut("PgDn/PgUp", "page"),
-            draw_shortcut("^D/^U", "half page"),
+            draw_shortcut(s.key_pair(.Down, .Up), "scroll"),
+            draw_shortcut(s.key_pair(.PageDown, .PageUp), "page"),
+            draw_shortcut(s.key_pair(.PreviewHalfDown, .PreviewHalfUp), "half page"),
         ]
         let bottom: Vec<jjevolved.ui.Shortcut> = [
-            draw_shortcut("Tab", "back to revisions"),
-            draw_shortcut("p", "hide preview"),
+            draw_shortcut(s.key(.Focus), "back to revisions"),
+            draw_shortcut(s.key(.TogglePreview), "hide preview"),
         ]
         out.push(jjevolved.ui.ShortcutLine { left: top })
         out.push(jjevolved.ui.ShortcutLine { left: bottom, right })
         return out
     }
     let top: Vec<jjevolved.ui.Shortcut> = [
-        draw_shortcut("j/k", "move"),
+        draw_shortcut(s.key_pair(.Down, .Up), "move"),
     ]
-    if s.revset_view.is_some() { top.push(draw_shortcut("^O", "return")) }
-    top.push(draw_shortcut("L", "revset"))
-    top.push(draw_shortcut("/", "search"))
+    if s.revset_view.is_some() || !s.file_returns.is_empty() { top.push(draw_shortcut(s.key(.Return), "return")) }
+    top.push(draw_shortcut(s.key(.Filter), "revset"))
+    top.push(draw_shortcut(s.key(.Search), "search"))
     if s.is_preview_shown {
-        top.push(draw_shortcut("Tab", "focus preview"))
+        top.push(draw_shortcut(s.key(.Focus), "focus preview"))
     } else {
-        top.push(draw_shortcut("p", "show preview"))
+        top.push(draw_shortcut(s.key(.TogglePreview), "show preview"))
     }
     if !s.search.query.is_empty() {
-        top.push(draw_shortcut("' \"", "match"))
-        top.push(draw_shortcut("Esc", "clear search"))
+        top.push(draw_shortcut(s.key_pair(.NextMatch, .PreviousMatch), "match"))
+        top.push(draw_shortcut(s.key(.ClearSearch), "clear search"))
     }
-    top.push(draw_shortcut("[ ]", "parent/child"))
-    top.push(draw_shortcut("@", "working copy"))
+    top.push(draw_shortcut(s.key_pair(.Parent, .Child), "parent/child"))
+    top.push(draw_shortcut(s.key(.WorkingCopy), "working copy"))
     let bottom: Vec<jjevolved.ui.Shortcut> = [
-        draw_shortcut("Enter", "describe"),
-        draw_shortcut("d", "diff"),
-        draw_shortcut("n", "new"),
-        draw_shortcut("e", "edit"),
-        draw_shortcut("r", "rebase"),
-        draw_shortcut("S", "squash"),
+        draw_shortcut(s.key(.Describe), "describe"),
+        draw_shortcut(s.key(.Diff), "diff"),
+        draw_shortcut(s.key(.New), "new"),
+        draw_shortcut(s.key(.Edit), "edit"),
+        draw_shortcut(s.key(.Rebase), "rebase"),
+        draw_shortcut(s.key(.Squash), "squash"),
     ]
     out.push(jjevolved.ui.ShortcutLine { left: top })
     out.push(jjevolved.ui.ShortcutLine { left: bottom, right })
@@ -295,7 +320,7 @@ priv fn draw_status(s: State, mut v: tui.View<Msg>) {
 
 priv fn revset_text(s: State) -> str {
     if s.operation.is_empty() { return "revset:" }
-    let more: str = if s.revset_view.is_some() { " · context view" } else if s.graph.snapshot.has_more { " · ^L load 200 more" } else { "" }
+    let more: str = if s.revset_view.is_some() { " · context view" } else if s.graph.snapshot.has_more { " · ${s.keys.label(.Revisions, .LoadMore)} load 200 more" } else { "" }
     "revset: ${jjevolved.ui.clean(s.revset)}  ·  ${s.graph.snapshot.revisions.len()} revisions$more"
 }
 
@@ -319,7 +344,7 @@ priv fn draw_revset(s: State, mut v: tui.View<Msg>, width: u16) {
             msg_cap = std.num.min(mw_full, std.num.min(max_msg, std.num.max(min_msg, after_left)))
         }
     }
-    let hint = "  ^E full error"
+    let hint = "  ${s.keys.label(.Revisions, .LastError)} full error"
     let error_room = room.saturating_sub(16 + hint.len())
     // While choosing or in the files too, where ^E works after leaving them, as in the original.
     let msg_text = if mw_full > 0 && s.is_error && s.help.is_none() && error_room >= 8 {

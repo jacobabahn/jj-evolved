@@ -112,7 +112,7 @@ test "menu: Escape goes back one list at a time, to the entry chosen" {
     let s = mt_ready("a b w")
     mt_pick(mut s, "b")
     mt_key(mut s, ' ')
-    s.picker.select(13)
+    s.picker.select(mt_row("Git"))
     s.effects.clear()
     mt_enter(mut s, 10 * SECOND)
     assert mt_asked(mut s) == "read git" && mt_mode(s) == "pick" && s.picker.title == "Actions"
@@ -131,7 +131,7 @@ test "menu: Escape goes back one list at a time, to the entry chosen" {
     mt_key(mut s, terminal.KEY_ESCAPE)
     assert s.picker.title == "Git" && screen_app(s).contains("Source ")
     mt_key(mut s, terminal.KEY_ESCAPE)
-    assert s.picker.title == "Actions" && s.picker.selection() == .Some(13)
+    assert s.picker.title == "Actions" && s.picker.selection() == .Some(mt_row("Git"))
     mt_key(mut s, terminal.KEY_ESCAPE)
     assert mt_mode(s) == "browse" && s.trail.is_empty() && mt_asked(mut s) == ""
 }

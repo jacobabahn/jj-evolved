@@ -7,6 +7,7 @@ struct Entry {
     name: str
     description: str = ""
     is_header: bool = false
+    about: About = .Nothing
     does: MenuAct
 }
 
@@ -14,19 +15,24 @@ struct Entry {
 fn open(title: str, entries: Vec<Entry>, has_source: bool = true) -> MenuAct {
     let rows: Vec<jjevolved.ui.PickRow> = []
     let acts: Vec<MenuAct> = []
+    let previews: Vec<About> = []
     for i in 0..entries.len() {
         let e = entries[i]
         rows.push(jjevolved.ui.PickRow { id: i, key: e.key.clone(), name: e.name.clone(), description: e.description.clone(), is_header: e.is_header, is_hotkey: !e.key.is_empty() })
         acts.push(e.does.clone())
+        previews.push(e.about.clone())
     }
-    .Open { title: title.clone(), rows, acts, has_source }
+    .Open { title: title.clone(), rows, acts, has_source, previews }
 }
 
 /// What choosing an entry does, or what reading something came to.
 pub enum MenuAct {
     Nothing
     /// Opens a list. `acts` has what each of the `rows` does, by its id.
-    Open { title: str, rows: Vec<jjevolved.ui.PickRow>, acts: Vec<MenuAct>, has_source: bool }
+    /// A `is_longer` one takes the place of the open list, with row `selected` selected.
+    Open { title: str, rows: Vec<jjevolved.ui.PickRow>, acts: Vec<MenuAct>, has_source: bool, previews: Vec<About> = [], is_longer: bool = false, selected: u64 = 0 }
+    /// Shows what there is to say about one thing in the whole box.
+    Details { title: str, about: About }
     Notice { title: str, text: str }
     /// Shows the preview of `action` first.
     Confirm { action: jjevolved.model.Mutation }
@@ -38,8 +44,20 @@ pub enum MenuAct {
     AskPublish { remote: str, revision: jjevolved.model.Revision, name: str }
     /// Takes a new name for the local bookmark `name`.
     AskRename { name: str }
-    /// Lists every revision to move the local bookmark `name` to.
-    AskTarget { name: str }
+    /// Lists every revision to choose one for `goal`.
+    AskTarget { goal: TargetGoal }
+    /// Lists the files of a change to choose those of the first part of a split.
+    ChooseFiles { choice: SplitChoice }
+    TickFile { at: u64 }
+    FilesChosen
+    /// Takes the second part's description, starting from `text`.
+    AskSecond { text: str }
+    /// Gives the terminal to an editor or viewer.
+    Tool { tool: jjevolved.model.Tool }
+    /// Keeps the theme `name`.
+    UseTheme { name: str, label: str }
+    /// Opens the squash form for `files` of the selected change.
+    SquashFiles { files: Vec<str> }
     Read { what: MenuRead }
     /// Says why there is nothing more to do.
     Say { text: str }
@@ -53,6 +71,12 @@ pub enum MenuRead {
     Remotes
     /// Every bookmark. `known` are the revisions in the graph, which needn't be read.
     Bookmarks { known: Vec<jjevolved.model.Revision> }
+    /// The files of a change to split, with `chosen` ticked.
+    SplitFiles { revision: jjevolved.model.Revision, chosen: Vec<str>, label: str }
+    /// The latest `limit` operations.
+    Operations { limit: u64 }
+    /// The latest `limit` versions of a change, as of an operation, or else as of now.
+    Evolution { revision: jjevolved.model.Revision, limit: u64, operation_id: Option<str> }
     PushTo { remote: str }
     PublishName { remote: str, revision: jjevolved.model.Revision }
     /// Whether the stack can be synced at all, before anything is fetched.
@@ -68,6 +92,9 @@ fn read_label(what: MenuRead) -> str {
     match what {
         .Git { .. } | .Publish { .. } | .Remotes => "Loading remotes…"
         .Bookmarks { .. } => "Loading bookmarks…"
+        .SplitFiles { .. } => "Loading changed files…"
+        .Operations { .. } => "Loading operation history…"
+        .Evolution { .. } => "Loading change evolution…"
         .PushTo { .. } => "Loading push bookmarks…"
         .PublishName { .. } => "Loading bookmark name…"
         .Stack { .. } | .Trunk { .. } => "Checking the stack…"
@@ -91,6 +118,13 @@ fn answer_menu(root: str, helper: jjevolved.repository.Helper, what: MenuRead) -
         }
         .Remotes => remotes_menu(helper.remotes()?)
         .Bookmarks { known } => read_bookmarks(root, helper, known)?
+        .SplitFiles { revision, chosen, label } => .ChooseFiles { choice: SplitChoice.new(revision, helper.files(revision.commit_id)?, chosen, label) }
+        .Operations { limit } => operations_menu(jjevolved.repository.operations(root, limit)?, limit)
+        .Evolution { revision, limit, operation_id } => {
+            let as_of = if operation_id is .Some(id) { id.clone() } else { helper.op_id()? }
+            let (versions, has_more) = jjevolved.repository.evolution(root, revision, as_of, limit)?
+            evolution_menu(revision, versions, has_more, limit, as_of)
+        }
         .PushTo { remote } => {
             let bookmarks = helper.bookmarks()?
             let entries: Vec<Entry> = []

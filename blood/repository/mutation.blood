@@ -94,20 +94,39 @@ pub fn prepare(helper: Helper, action: jjevolved.model.Mutation) -> jjevolved.mo
         }
         .Undo { operation } => {
             if operation.id != operation_id { fail jj_error("The latest operation changed. Open operation history again.") }
-            // What it did is asked for apart from its header, which has the command as it was typed: that can hold a password,
-            // or lines like a diff's.
-            let show: Vec<str> = ["--ignore-working-copy", "--at-op=@", "op", "show", operation.id.clone()]
-            let changes = show.clone()
-            show.push("--no-op-diff")
-            changes.append_move(["-T", "\"\"", "--no-graph", "--config", ONE_LINE_COMMITS])
-            let odd = odd_files_of_operation(helper.root, operation.id)?
-            // Which of its commits' files each part of the diff is about isn't known, so a name with lines of its own can't be told from the diff.
-            let has_lines = odd.any({ f => f.path.contains("\n") || f.source.contains("\n") })
-            if !has_lines { changes.append_move(["--git", "-p"]) }
-            let shown = run_all(helper.root, [show, changes])?
             disk = undo_changes(helper.root, operation_id, project_operation(helper.root, operation_id, mutation_args(action)?)?)?
-            summary = "Undo this exact operation by applying its inverse:\n\n${operation_header(readable_operation(helper.root, operation.id, shown[0])?)}\n${with_quoted_names(shown[1], odd).0}"
-            if has_lines { summary.push("\nThe changes inside files are not shown, because files with these names are among them:\n${odd_names(odd)}") }
+            summary = "Undo this exact operation by applying its inverse:\n\n${operation_text(helper.root, operation.id)?}"
+        }
+        .Absorb { revision, files } => {
+            assert_current(helper, [revision.clone()], operation_id)?
+            let review = review_absorb(helper, revision, files, operation_id, mutation_args(action)?)?
+            summary = review.summary.clone()
+            caution = review.caution.clone()
+            disk = disk_changes(helper.root, operation_id, review.result)?
+        }
+        .RestoreFiles { revision, from, files } => {
+            assert_current(helper, [revision.clone()], operation_id)?
+            if from is .Some(source) { assert_current(helper, [source.clone()], operation_id)? }
+            let all = with_sources(helper, revision, files)?
+            prepared = .RestoreFiles { revision: revision.clone(), from: from.clone(), files: all.clone() }
+            let review = review_restore(helper, revision, from, all, operation_id, mutation_args(prepared)?)?
+            summary = review.summary.clone()
+            caution = review.caution.clone()
+            disk = disk_changes(helper.root, operation_id, review.result)?
+        }
+        .Split { revision, files, description, second } => {
+            assert_current(helper, [revision.clone()], operation_id)?
+            let changed = helper.files(revision.commit_id)?
+            let all = with_sources(helper, revision, files)?
+            prepared = .Split { revision: revision.clone(), files: all, description: description.clone(), second: second.clone() }
+            // jj would open an editor for the second description.
+            let _ = project_operation(helper.root, operation_id, mutation_args(.Split { revision: revision.clone(), files: files.clone(), description: description.clone(), second: .None })?)?
+            summary = split_summary(helper.root, revision, files, changed, description, second)?
+        }
+        .RestoreOperation { operation } => {
+            if operation.id == operation_id { fail jj_error("This is the current operation already.") }
+            disk = disk_changes(helper.root, operation_id, project_operation(helper.root, operation_id, mutation_args(action)?)?)?
+            summary = "Restore repository state and local bookmarks to:\n${quoted(operation.description)}\n${operation.id[0..12]} · ${operation.time}\n\nLater changes leave the current view but remain in operation history. Remote-tracking state is preserved."
         }
     }
     if helper.op_id()? != operation_id { fail jj_error("Repository changed while preparing the preview. Try again.") }
@@ -154,7 +173,7 @@ priv fn apply_local(root: str, prepared: jjevolved.model.PreparedMutation, args:
     let marker = write_marker()
     let all: Vec<str> = [marker.clone()]
     for arg in args { all.push(arg.clone()) }
-    run_write(root, all, TIMEOUT_NS, WRITE_GRACE_NS) catch {
+    run_write(root, all, TIMEOUT_NS, WRITE_GRACE_NS, split_env(prepared.action)) catch {
         jjevolved.model.ApplyError.Failed { message } => return check_write(root, prepared, marker, message)?
         _ => ?
     }
@@ -195,6 +214,33 @@ pub fn mutation_args(action: jjevolved.model.Mutation) -> Vec<str> fails { jjevo
             args
         }
         .Undo { operation } => ["op", "revert", operation.id.clone(), "--what", "repo"]
+        .RestoreOperation { operation } => ["op", "restore", operation.id.clone(), "--what", "repo"]
+        .Absorb { revision, files } => {
+            let args: Vec<str> = ["absorb", "--from", visible(revision.commit_id), "--"]
+            for path in files { args.push(literal_path(path)) }
+            args
+        }
+        .RestoreFiles { revision, from, files } => {
+            // Without paths jj would restore every file.
+            if files.is_empty() { fail jj_error("Choose at least one file to restore.") }
+            let args: Vec<str> = ["restore"]
+            match from {
+                .Some(source) => args.append_move(["--from", visible(source.commit_id), "--into", visible(revision.commit_id)])
+                .None => args.append_move(["--changes-in", visible(revision.commit_id)])
+            }
+            args.push("--")
+            for path in files { args.push(literal_path(path)) }
+            args
+        }
+        .Split { revision, files, description, second } => {
+            if files.is_empty() { fail jj_error("Choose at least one file to split off.") }
+            if second is .Some(text) { check_split_descriptions(description, text)? }
+            let args: Vec<str> = ["split", "--revision", visible(revision.commit_id), message_arg(description)?]
+            if second.is_some() { args.push("--editor") }
+            args.push("--")
+            for path in files { args.push(literal_path(path)) }
+            args
+        }
         .BookmarkCreate { name, revision } => ["bookmark", "create", "--revision", revision.commit_id.clone(), "--", new_bookmark_name(name)?]
         .BookmarkMove { name, revision } => ["bookmark", "set", "--allow-backwards", "--revision", revision.commit_id.clone(), "--", new_bookmark_name(name)?]
         .BookmarkRename { name, new_name } => ["bookmark", "rename", "--", jj_string(name), new_bookmark_name(new_name)?]
@@ -216,7 +262,7 @@ priv fn message_arg(description: str) -> str fails { jjevolved.model.JjError } {
 }
 
 /// A fileset naming exactly one path, whatever characters it has.
-priv fn literal_path(path: str) -> str { "root-file:${jj_string(path)}" }
+pub fn literal_path(path: str) -> str { "root-file:${jj_string(path)}" }
 
 /// `text` as a string literal of jj's fileset and template languages. They don't know JSON's \\u escapes.
 priv fn jj_string(text: str) -> str {
@@ -279,18 +325,6 @@ priv fn squash_summary(h: Helper, asked: jjevolved.model.Squash) -> str needs { 
 /// `r` and every descendant, which is what a rebase with descendants moves.
 pub fn rebase_scope(helper: Helper, r: jjevolved.model.Revision) -> Vec<jjevolved.model.Revision> needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
     log_revisions(helper, helper.bulk, "${r.commit_id}::", "@", .None)?
-}
-
-@derive(std.Json)
-priv struct OperationRecord { id: str, description: str, time: str, current: bool }
-
-/// The operation an undo takes back.
-pub fn latest_operation(root: str) -> jjevolved.model.Operation needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
-    let template = "'{\"id\":' ++ json(id) ++ ',\"description\":' ++ json(description) ++ ',\"time\":' ++ json(time.end().ago()) ++ ',\"current\":' ++ json(current_operation) ++ '}\n'"
-    let output = run(root, ["--ignore-working-copy", "--at-op=@", "op", "log", "--no-graph", "--limit", "1", "-T", template])?.trim()
-    if output.is_empty() { fail jj_error("No operation to undo.") }
-    let o = std.json.decode<OperationRecord>(output) catch { std.json.Bad { .. } => fail jj_error("Unexpected jj template record.") }
-    jjevolved.model.Operation { id: o.id.clone(), description: short_operation_ids(terminal_text(o.description)), time: terminal_text(o.time), is_current: o.current }
 }
 
 /// jj's default summary of a commit, which has only the first line of its description. A user's own can have all of it.

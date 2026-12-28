@@ -38,7 +38,7 @@ fn State.on_describe_key(mut s: State, describe: Describe, code: u32, mods: u8, 
     if code == terminal.KEY_ESCAPE {
         if s.editor.is_changed() && !describe.is_discarding {
             s.mode = .Describe { describe: Describe { revision: describe.revision.clone(), is_discarding: true } }
-            s.report("Unsaved changes. Esc again discards, ^S saves.", true)
+            s.report("Unsaved changes. Esc again discards, ${s.keys.label(.Prompt, .SaveDescription)} saves.", true)
             return
         }
         if !s.go_back() { s.close_editor("", now) }
@@ -119,8 +119,8 @@ fn State.follow_described(mut s: State) {
     let stored = if found.len() == 1 { jjevolved.model.stored_description(found[0]) } else { "" }
     if found.len() == 1 && stored == jjevolved.model.stored_description(describe.revision) {
         s.mode = .Describe { describe: Describe { revision: found[0].clone() } }
-        if refused { return s.hold("Not saved: the change was rewritten since review. Check it and press ^S again to save.") }
-        s.hold("Not saved: the change was updated meanwhile, for example by edited files. Press ^S again to save.")
+        if refused { return s.hold("Not saved: the change was rewritten since review. Check it and press ${s.keys.label(.Prompt, .SaveDescription)} again to save.") }
+        s.hold("Not saved: the change was updated meanwhile, for example by edited files. Press ${s.keys.label(.Prompt, .SaveDescription)} again to save.")
         return
     }
     if refused { return s.hold("The change was rewritten since review. Your text is still here: copy it before closing the editor.") }

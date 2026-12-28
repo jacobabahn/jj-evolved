@@ -1,7 +1,7 @@
 /// Looking through the files a change touches, one diff at a time.
 namespace jjevolved.app
 
-priv const REWRITTEN: str = "The change was rewritten, so its files are being read again. Press S again once they are listed."
+priv const REWRITTEN: str = "The change was rewritten, so its files are being read again. Try again once they are listed."
 
 /// `l`: reads the files of the selected change, then lists them under it.
 fn State.start_files(mut s: State) {
@@ -28,7 +28,7 @@ fn State.on_files(mut s: State, revision: jjevolved.model.Revision, move files: 
         if open.revision.change_id != revision.change_id { return }
         s.mode = .Files { files: Files { revision: revision.clone(), typing: open.typing.clone() } }
         let gone = s.graph.follow(revision.commit_id, move files, height)
-        if gone > 0 { s.report("$gone selected ${if gone == 1 { "file" } else { "files" }} left the change.", false) } else if s.message == REWRITTEN { s.report("The files of the rewritten change are listed. Press S again to squash.", false) }
+        if gone > 0 { s.report("$gone selected ${if gone == 1 { "file" } else { "files" }} left the change.", false) } else if s.message == REWRITTEN { s.report("The files of the rewritten change are listed.", false) }
         s.load_diff(true)
         s.ask_waiting_diff()
         return
@@ -112,6 +112,11 @@ fn State.on_files_key(mut s: State, files: Files, code: u32, now: u64) {
         }
         ' ' => if s.graph.files.selected_path().is_some() { s.graph.files.toggle_mark() } else { s.report("No file to select.", false) }
         'S' => if !s.is_busy { s.squash_files() }
+        's' => s.split_files()
+        'A' => s.absorb_files()
+        'r' => s.restore_files()
+        'm' => s.open_file_menu()
+        'H' => s.show_file_history(now)
         'c' => {
             let count = s.graph.files.clear_marks()
             s.report(if count == 0 { "No files are selected." } else { "Unselected $count ${if count == 1 { "file" } else { "files" }}." }, false)

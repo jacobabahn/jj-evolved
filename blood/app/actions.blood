@@ -3,39 +3,49 @@ namespace jjevolved.app
 
 /// An entry of the action menu. Only what the port can do is listed.
 @derive(Copy, Eq)
-priv enum Action { Describe, DescribeInEditor, Edit, New, Rebase, RebaseDescendants, Squash, Abandon, SetBookmark, Publish, Git, Files, Status, Undo, LoadMore }
+priv enum Action { Describe, DescribeInEditor, Edit, New, Rebase, RebaseDescendants, Squash, SquashInEditor, Split, SplitInEditor, Absorb, Abandon, Resolve, SetBookmark, Publish, Git, Files, Hunk, Evolution, Status, Operations, Undo, LoadMore }
 
 /// The menu in order. An entry without an action is a header.
-priv const ACTIONS: [(Option<Action>, str, str, str); 20] = [
-    (.None, "", "Edit", "")
-    (.Some(.Describe), "Enter", "Describe", "Edit the selected change's description in the app")
-    (.Some(.DescribeInEditor), "D", "Describe in editor", "Edit the full multiline description in JJ's configured editor")
-    (.Some(.Edit), "e", "Edit (make working copy)", "Make the selected change the working copy")
-    (.Some(.New), "n", "New child", "Create an empty child of the selected change immediately")
-    (.None, "", "History", "")
-    (.Some(.Rebase), "r", "Rebase", "Choose a destination in the graph, then a preview")
-    (.Some(.RebaseDescendants), "—", "Rebase with descendants", "Move the selected change and its descendants")
-    (.Some(.Squash), "S", "Squash", "Choose destination, files and description in a form")
-    (.Some(.Abandon), "a", "Abandon", "Remove the selected change and rebase its descendants")
-    (.None, "", "Bookmarks & remotes", "")
-    (.Some(.SetBookmark), "B", "Set bookmark", "Create a bookmark on the selected change, or move an existing one here")
-    (.Some(.Publish), "—", "Publish change", "Push under this change's bookmark, advance the nearest one, or name a new one")
-    (.Some(.Git), "g", "Git", "Push the selected change, fetch, sync its stack with trunk, or browse remotes")
-    (.None, "", "Inspect", "")
-    (.Some(.Files), "l", "Browse changed files", "Preview one file at a time")
-    (.None, "", "Repository", "")
-    (.Some(.Status), "w", "Working-copy status", "Show jj status in the preview")
-    (.Some(.Undo), "u", "Undo", "Preview undo of the latest operation")
-    (.Some(.LoadMore), "^L", "Load more revisions", "Load 200 more revisions, keeping selection")
+priv const ACTIONS: [(Option<Action>, Option<jjevolved.ui.KeyAction>, str, str); 28] = [
+    (.None, .None, "Edit", "")
+    (.Some(.Describe), .Some(.Describe), "Describe", "Edit the selected change's description in the app")
+    (.Some(.DescribeInEditor), .Some(.DescribeExternal), "Describe in editor", "Edit the full multiline description in JJ's configured editor")
+    (.Some(.Edit), .Some(.Edit), "Edit (make working copy)", "Make the selected change the working copy")
+    (.Some(.New), .Some(.New), "New child", "Create an empty child of the selected change immediately")
+    (.None, .None, "History", "")
+    (.Some(.Rebase), .Some(.Rebase), "Rebase", "Choose source, destination, scope and preview in a form")
+    (.Some(.RebaseDescendants), .None, "Rebase with descendants", "Move the selected change and its descendants")
+    (.Some(.Squash), .Some(.Squash), "Squash", "Choose destination, files and description in a form")
+    (.Some(.SquashInEditor), .None, "Squash in diff editor", "Choose a destination, then files or hunks in JJ's configured diff editor")
+    (.Some(.Split), .Some(.Split), "Split (choose files)", "Put selected files in a first change")
+    (.Some(.SplitInEditor), .None, "Split in diff editor", "Choose files or hunks in JJ's configured diff editor")
+    (.Some(.Absorb), .Some(.Absorb), "Absorb into ancestors", "Preview automatic fixups into mutable ancestors")
+    (.Some(.Abandon), .Some(.Abandon), "Abandon", "Remove the selected change and rebase its descendants")
+    (.Some(.Resolve), .None, "Resolve conflicts", "Open JJ's configured merge tool for this change")
+    (.None, .None, "Bookmarks & remotes", "")
+    (.Some(.SetBookmark), .Some(.SetBookmark), "Set bookmark", "Create a bookmark on the selected change, or move an existing one here")
+    (.Some(.Publish), .Some(.Publish), "Publish change", "Push under this change's bookmark, advance the nearest one, or name a new one")
+    (.Some(.Git), .Some(.Git), "Git", "Push the selected change, fetch, sync its stack with trunk, or browse remotes")
+    (.None, .None, "Inspect", "")
+    (.Some(.Files), .Some(.Files), "Browse changed files", "Preview one file at a time")
+    (.Some(.Hunk), .None, "Open in Hunk", "Review the selected change in the external Hunk viewer")
+    (.Some(.Evolution), .Some(.Evolution), "Change evolution", "Browse previous versions and their rewrite diffs")
+    (.None, .None, "Repository", "")
+    (.Some(.Status), .Some(.Status), "Working-copy status", "Show jj status in the preview")
+    (.Some(.Operations), .Some(.Operations), "Operation history", "Inspect an operation or restore its state")
+    (.Some(.Undo), .Some(.Undo), "Undo", "Preview undo of the latest operation")
+    (.Some(.LoadMore), .Some(.LoadMore), "Load more revisions", "Load 200 more revisions, keeping selection")
 ]
 
 /// Space: what can be done with the selected change.
 fn State.open_actions(mut s: State) {
-    if s.graph.snapshot.revisions.get_cloned(s.graph.selected).is_none() { return }
+    let .Some(revision) = s.graph.snapshot.revisions.get_cloned(s.graph.selected) else { return }
     let rows: Vec<jjevolved.ui.PickRow> = []
     for i in 0..ACTIONS.len() {
         let (action, key, name, description) = ACTIONS[i]
-        rows.push(jjevolved.ui.PickRow { id: i, key: key.clone(), name: name.clone(), description: description.clone(), is_header: action.is_none() })
+        if action is .Some(.Resolve) && !revision.has_conflict { continue }
+        let shown: str = if action.is_none() { "" } else if key is .Some(bound) { s.keys.menu_label(.Revisions, bound) } else { "—" }
+        rows.push(jjevolved.ui.PickRow { id: i, key: shown, name: name.clone(), description: description.clone(), is_header: action.is_none() })
     }
     s.open_picker("Actions", move rows, .Actions)
 }
@@ -54,6 +64,11 @@ fn State.open_picker(mut s: State, title: str, move rows: Vec<jjevolved.ui.PickR
 fn State.on_pick_key(mut s: State, pick: Pick, code: u32, mods: u8, is_held: bool, is_repeat: bool, now: u64) {
     if s.is_busy { return }
     let is_ctrl = (mods & terminal.MOD_CTRL) != 0
+    if s.has_abouts() && s.menu.rows.is_empty() {
+        // Its text is all there is.
+        if code == terminal.KEY_DOWN || code == 'j' && mods == 0 { return s.pick_view.scroll_by(1) }
+        if code == terminal.KEY_UP || code == 'k' && mods == 0 { return s.pick_view.scroll_by(-1) }
+    }
     if code == terminal.KEY_DOWN || is_ctrl && code == 'n' { return s.step_pick(true) }
     if code == terminal.KEY_UP || is_ctrl && code == 'p' { return s.step_pick(false) }
     if code == terminal.KEY_PAGE_DOWN || code == terminal.KEY_PAGE_UP { return s.pick_view.page(if code == terminal.KEY_PAGE_DOWN { 1 } else { -1 }) }
@@ -86,6 +101,7 @@ fn State.on_pick_key(mut s: State, pick: Pick, code: u32, mods: u8, is_held: boo
         }
     }
     if mods != 0 { return }
+    if code == ' ' && s.split.is_some() && pick.kind is .Menu && s.picker.selection() is .Some(id) && id < s.menu.acts.len() && s.menu.acts[id] is .TickFile { at } { return s.tick_file(at) }
     match code {
         'j' => s.step_pick(true)
         'k' => s.step_pick(false)
@@ -107,6 +123,7 @@ fn State.step_pick(mut s: State, is_down: bool) {
 /// Reads the change selected in a list of revisions for the preview below it. The preview behind the box gives way: only
 /// the newest diff is read, and closing the list asks for that one again.
 fn State.preview_target(mut s: State) {
+    if s.has_abouts() { return s.preview_entry() }
     if !s.is_listing_revisions() { return }
     s.diff_request += 1
     s.waiting_diff = .None
@@ -134,18 +151,25 @@ fn State.show_target(mut s: State, title: str, diff: jjevolved.preview.Diff) -> 
     true
 }
 
-fn State.is_listing_revisions(s: State) -> bool { s.mode is .Destinations { .. } | .Pick { pick: Pick { kind: .Revisions { .. }, .. } } }
+/// Whether a list with a preview of the selected entry below it is open.
+fn State.is_listing_revisions(s: State) -> bool { s.has_abouts() || s.mode is .Destinations { .. } | .Pick { pick: Pick { kind: .Revisions { .. }, .. } } }
 
 /// The rows inside a list's box below its source lines, for the list and then for its preview with a border. The original's
 /// list has 45% of them.
 fn pick_rows(s: State) -> (u16, u16) {
     let (_, tall) = overlay_size(s)
     // The border, a blank row, the source (unless choosing a bookmark target), search and message.
-    let used = if s.mode is .Destinations { list } { destination_heading(s, list) + 1 } else { 5u16 }
+    let used = if s.mode is .Destinations { list } { destination_heading(s, list) + 1 } else {
+        3u16 + (if s.has_source_lines() { 2u16 } else { 0u16 }) + (if s.message.is_empty() || !s.has_abouts() { 0u16 } else { MESSAGE_ROWS.to_u16() })
+    }
     let room = if tall > used { tall - used } else { 1 }
+    if s.has_abouts() && s.menu.rows.is_empty() { return (0, room) }
     let list = std.num.max(2, (room.to_u64() * 45 + 50) / 100).to_u16()
     (list, if room > list + 2 { room - list } else { 2 })
 }
+
+/// Whether the selected change is named above the list.
+priv fn State.has_source_lines(s: State) -> bool { !(s.mode is .Pick { pick: Pick { kind: .Menu, .. } }) || s.menu.has_source }
 
 fn State.fit_pick(mut s: State) {
     let (outer, _) = overlay_size(s)
@@ -170,7 +194,7 @@ priv fn State.choose_row(mut s: State, pick: Pick, id: u64, now: u64) {
     if id >= ACTIONS.len() { return }
     let .Some(action) = ACTIONS[id].0 else { return }
     // The menu stays until there is a review, which then goes back to it, or a reason why there is none.
-    if !(action is .Describe | .Edit | .Abandon | .Undo | .Publish | .Git) {
+    if !(action is .Describe | .Edit | .SquashInEditor | .Split | .SplitInEditor | .Resolve | .Hunk | .Absorb | .Abandon | .Undo | .Publish | .Git | .Evolution | .Operations) {
         s.browse()
         s.report("", false)
     }
@@ -206,14 +230,22 @@ priv fn State.start_action(mut s: State, action: Action, now: u64) {
         // From here it is reviewed, unlike with its key.
         .Edit => s.prepare(.Edit { revision })
         .New => s.apply_now(.New { parent: revision }, "Creating child change…")
-        .Rebase => s.start_rebase()
-        .RebaseDescendants => s.start_rebase(true)
+        .Rebase => s.start_rebase_form(false)
+        .RebaseDescendants => s.start_rebase_form(true)
         .Squash => s.start_form([])
+        .SquashInEditor => s.start_target(.SquashTool { revision, files: [], label: "" })
+        .Split => s.start_split()
+        .SplitInEditor => s.start_tool(.Split { revision, files: [] })
+        .Resolve => s.start_tool(.Resolve { revision })
+        .Hunk => s.start_tool(.Hunk { revision })
+        .Absorb => s.prepare(.Absorb { revision, files: [] })
         .Abandon => s.start_abandon()
         .SetBookmark => s.start_set_bookmark()
         .Publish => s.read_menu(.Publish { revision })
         .Git => s.read_menu(.Git { revision: .Some(revision) })
         .Files => s.start_files()
+        .Evolution => s.read_menu(first_versions(revision))
+        .Operations => s.read_menu(first_operations())
         .Status => s.show_status()
         .Undo => s.start_undo()
         .LoadMore => s.load_more(now)
@@ -253,7 +285,7 @@ fn State.open_aside(mut s: State, aside: Aside, title: str, text: str) {
     s.waiting_diff = .None
     s.shown_change = ""
     s.aside = aside
-    s.show(title, jjevolved.preview.parse("${text.trim_end()}\n\nEsc or d returns to the diff."), false)
+    s.show(title, jjevolved.preview.parse("${text.trim_end()}\n\nEsc or ${s.keys.label(.Revisions, .Diff)} returns to the diff."), false)
 }
 
 /// `[`, `]` and `@`: finds the parents, the children or the working copy, also outside what is loaded.
@@ -323,9 +355,10 @@ fn draw_pick(s: State, mut v: tui.View<Msg>, pick: Pick) {
         let has_source = !(pick.kind is .Menu) || s.menu.has_source
         if has_source && s.graph.selection() is .Some(source) { draw_source_lines(mut v, source, false, theme, width) }
         if s.is_listing_revisions() {
+            if s.has_abouts() { draw_message(mut v, lines, color, width) }
             let (list, below) = pick_rows(s)
             s.picker.draw(mut v, theme, width, list)
-            if tall >= 4 + list + below { draw_target(s, mut v, width, below) }
+            if tall >= 3 + list + below { draw_target(s, mut v, width, below) }
             return
         }
         if pick.is_filtering {

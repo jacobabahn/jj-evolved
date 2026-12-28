@@ -25,6 +25,14 @@ pub struct Operation {
     pub is_current: bool
 }
 
+/// One version of a change, and the operation that made it.
+pub struct Version {
+    pub commit_id: str
+    pub description: str
+    pub operation: str
+    pub time: str
+}
+
 pub struct Squash {
     pub revision: Revision
     pub destination: Revision
@@ -46,6 +54,15 @@ pub enum Mutation {
     Abandon { revision: Revision }
     Rebase { rebase: Rebase }
     Undo { operation: Operation }
+    /// Moves a revision's edits into the ancestors that last changed the same lines. Empty `files` means every file.
+    Absorb { revision: Revision, files: Vec<str> }
+    /// Gives files of a revision the content they have in `from`, or in its parents. `prepare` adds the old paths of renamed files.
+    RestoreFiles { revision: Revision, from: Option<Revision>, files: Vec<str> }
+    /// Puts the edits to `files` in a first change with `description`, and leaves the rest in a second one above it. Without
+    /// `second` that keeps the description there was, byte for byte.
+    Split { revision: Revision, files: Vec<str>, description: str, second: Option<str> }
+    /// Goes back to the repository as it was after an operation.
+    RestoreOperation { operation: Operation }
     /// Makes a local bookmark.
     BookmarkCreate { name: str, revision: Revision }
     /// Moves a local bookmark, backwards too.
@@ -173,6 +190,16 @@ pub fn rebase_target_name(t: RebaseTarget) -> str {
         .After => "Insert after"
         .Between => "Between two revisions"
     }
+}
+
+/// The same in a word, for the footer.
+pub fn rebase_target_word(t: RebaseTarget) -> str {
+    match t { .Onto => "onto", .Before => "before", .After => "after", .Between => "between" }
+}
+
+/// The target a key goes to from this one.
+pub fn next_rebase_target(t: RebaseTarget) -> RebaseTarget {
+    match t { .Onto => .Before, .Before => .After, .After => .Between, .Between => .Onto }
 }
 
 /// A revision in a review: both IDs and the first line of the description. More lines are only counted, because they could

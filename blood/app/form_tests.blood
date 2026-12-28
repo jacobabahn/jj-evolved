@@ -34,7 +34,7 @@ priv fn sf_destinations(mut s: State, now: u64) {
 
 priv fn sf_prepared(mut s: State, now: u64) -> jjevolved.model.Squash {
     let (form, ask) = sf_asked(mut s)
-    let squash = if ask is .Prepare { squash, .. } { squash.clone() } else { jjevolved.model.Squash { revision: mt_revision("-"), destination: mt_revision("-") } }
+    let squash = if ask is .Prepare { action: .Squash { squash }, .. } { squash.clone() } else { jjevolved.model.Squash { revision: mt_revision("-"), destination: mt_revision("-") } }
     sf_answer(mut s, form, ask, .Prepared { prepared: mt_plan(.Squash { squash: squash.clone() }) }, now)
     squash
 }
@@ -109,7 +109,7 @@ test "form: once the files are listed again it says that S can be pressed" {
     let files: Vec<jjevolved.model.ChangedFile> = []
     for path in ["a.txt", "b.txt", "c.txt"] { files.push(jjevolved.model.ChangedFile { path: path.clone(), status: .Modified }) }
     s.on_reply(.Filed { request: s.files_request, revision: next.revisions[1].clone(), files }, 0)
-    assert s.message == "The files of the rewritten change are listed. Press S again to squash." && !s.is_error && s.graph.files.marked() == ["a.txt"]
+    assert s.message == "The files of the rewritten change are listed." && !s.is_error && s.graph.files.marked() == ["a.txt"]
 }
 
 test "form: Enter applies the review once and then shows the destination" {

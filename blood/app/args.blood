@@ -1,7 +1,8 @@
 namespace jjevolved.app
 
 pub enum Args {
-    Run { path: str }
+    /// `theme` and `keys` are empty when they weren't given.
+    Run { path: str, theme: str, keys: str }
     Help
     Version
     Bad { message: str }
@@ -10,13 +11,35 @@ pub enum Args {
 pub fn parse_args(args: Vec<str>) -> Args {
     let path: Option<str> = .None
     let options = true
+    let theme = ""
+    let keys = ""
+    // The option whose value comes next.
+    let waiting = ""
     for arg in args {
+        if !waiting.is_empty() {
+            if arg.starts_with("-") { break }
+            if waiting == "--theme" { theme = arg.clone() } else { keys = arg.clone() }
+            waiting = ""
+            continue
+        }
         if options && arg == "--" {
             options = false
             continue
         }
         if options && (arg == "-h" || arg == "--help") { return Args.Help }
         if options && arg == "--version" { return Args.Version }
+        if options && (arg == "--theme" || arg == "--keys") {
+            waiting = arg.clone()
+            continue
+        }
+        if options && arg.starts_with("--theme=") {
+            theme = arg["--theme=".len()..].clone()
+            continue
+        }
+        if options && arg.starts_with("--keys=") {
+            keys = arg["--keys=".len()..].clone()
+            continue
+        }
         if options && arg.len() > 1 && arg.byte(0) == '-' {
             return Args.Bad { message: "Unknown option: ${arg}" }
         }
@@ -25,27 +48,30 @@ pub fn parse_args(args: Vec<str>) -> Args {
             .None => path = .Some(arg.clone()),
         }
     }
+    if !waiting.is_empty() { return Args.Bad { message: "Option $waiting needs a value." } }
     match path {
-        .Some(p) => Args.Run { path: p },
-        .None => Args.Run { path: "." },
+        .Some(p) => Args.Run { path: p, theme, keys },
+        .None => Args.Run { path: ".", theme, keys },
     }
 }
 
 pub fn usage() -> str {
-    "Usage: jj-evolved-blood [PATH]\n\nA keyboard-driven Jujutsu workspace. Requires jj on PATH.\nPress ? in the app for its keys."
+    let names: Vec<str> = []
+    for (name, _) in jjevolved.ui.THEMES { names.push(name.clone()) }
+    "Usage: jj-evolved-blood [--theme NAME] [--keys PRESET] [PATH]\n\nA keyboard-driven Jujutsu workspace. Requires jj on PATH.\nThemes: ${std.text.join(names, ", ")}.\nTheme defaults to JJ_EVOLVED_THEME, saved preference, or terminal.\nKey presets: ${jjevolved.ui.preset_list()}. Preset defaults to JJ_EVOLVED_KEYS, the keybindings file, or jjui.\nDefault keys follow jjui; t changes themes and ? opens keyboard help showing the active preset.\nKeybindings: $$XDG_CONFIG_HOME/jj-evolved/keybindings.json (default ~/.config) with preset \"jjui\" or \"legacy\" and per-action overrides, scoped overrides and key sequences such as \"g f\"."
 }
 
 test "args runs where asked" {
     match parse_args([]) {
-        .Run { path } => assert path == ".",
+        .Run { path, .. } => assert path == ".",
         _ => assert false,
     }
     match parse_args(["/tmp/repo"]) {
-        .Run { path } => assert path == "/tmp/repo",
+        .Run { path, .. } => assert path == "/tmp/repo",
         _ => assert false,
     }
     match parse_args(["--", "--help"]) {
-        .Run { path } => assert path == "--help",
+        .Run { path, .. } => assert path == "--help",
         _ => assert false,
     }
 }
@@ -71,7 +97,18 @@ test "args handle help, version and bad input" {
         .Bad { message } => assert message == "Expected at most one repository path.",
         _ => assert false,
     }
-    assert usage().contains("Usage: jj-evolved-blood [PATH]")
+    assert usage().contains("Usage: jj-evolved-blood [--theme NAME] [--keys PRESET] [PATH]")
     assert usage().contains("A keyboard-driven Jujutsu workspace. Requires jj on PATH.")
-    assert usage().contains("Press ? in the app for its keys.")
+    assert usage().contains("--theme NAME")
+}
+
+test "args take a theme and keys in both forms" {
+    let forms: Vec<Vec<str>> = [["--theme", "dark", "--keys", "legacy", "/r"], ["--theme=dark", "/r", "--keys=legacy"]]
+    for args in forms {
+        let all: Vec<str> = []
+        for arg in args { all.push(arg.clone()) }
+        assert parse_args(all) is .Run { path, theme, keys } && path == "/r" && theme == "dark" && keys == "legacy"
+    }
+    assert parse_args(["--theme"]) is .Bad { message } && message == "Option --theme needs a value."
+    assert parse_args(["--keys", "--help"]) is .Bad { .. }
 }
