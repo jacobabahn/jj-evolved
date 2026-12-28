@@ -132,6 +132,10 @@ priv fn send(d: Desk, move order: Order) {
             d.want(request)
             let _ = d.diffs.send(.Job { tab, job })
         } else { let _ = d.history.send(.Job { tab, job }) }
+        .Find { tab, find } => {
+            d.sought.store(find.request, .Release)
+            let _ = d.history.send(.Find { tab, find })
+        }
         other => { let _ = d.history.send(move other) }
     }
 }

@@ -289,3 +289,127 @@ test "choosing a destination: scope, target, two revisions, and back" {
     assert a.tabs[0].choice.is_none() && a.tabs[0].selected == 2
     assert writes_asked(a) == 0
 }
+
+fn field_key(mut a: App, key: ui.KeyIn, now: u64) { a.on(.FieldKey { key, is_shift: false }, now) }
+
+/// Types `text` in the open field, as the toolkit would after someone did.
+fn fill(mut a: App, text: str, now: u64) {
+    a.tabs[0].list.field.set(text)
+    a.tabs[0].filter_list(false)
+    a.settle()
+    let _ = now
+}
+
+fn finds_asked(a: App) -> u64 {
+    let n: u64 = 0
+    for e in a.effects { if e is .Order { order: .Find { .. }, .. } { n += 1 } }
+    n
+}
+
+fn found(mut a: App, move revisions: Vec<jjevolved.model.Revision>, is_last: bool, now: u64) {
+    let request = a.tabs[0].find_request
+    a.on_letter(Letter { tab: 1, news: .Found { request, matches: revisions, is_last, error: "" } }, now)
+}
+
+test "a search goes to what it found, also outside the graph, and back" {
+    let a = sample_app(5)
+    press(mut a, "/", 0)
+    assert a.typing() is .Line && finds_asked(a) == 1
+    fill(mut a, "change", 0)
+    // An answer to an older search changes nothing.
+    a.on_letter(Letter { tab: 1, news: .Found { request: 1, matches: [sample_revision(4)], is_last: true, error: "" } }, 0)
+    assert a.tabs[0].found.is_empty()
+    found(mut a, [sample_revision(3), sample_revision(9)], true, 0)
+    assert a.tabs[0].list.items.len() == 2
+    field_key(mut a, .Enter, SECOND)
+    assert a.tabs[0].sheet is .Nothing && a.tabs[0].selected == 3
+    press(mut a, "'", 2 * SECOND)
+    assert a.tabs[0].work is .Reveal && a.tabs[0].is_busy
+    let around = jjevolved.app.Around { revision: sample_revision(9), snapshot: sample_snapshot(12), outside: [sample_revision(9).commit_id.clone()] }
+    answer(mut a, { request => .Revealed { request, around: around.clone() } }, 2 * SECOND)
+    assert a.tabs[0].selected == 9 && a.tabs[0].behind.is_some()
+    // Reading the history again keeps it, and the graph behind it is new.
+    a.on(.Key { key: .Left, mods: ui.Mods { opt: true }, is_repeat: false }, 3 * SECOND)
+    assert a.tabs[0].behind.is_none() && a.tabs[0].selected == 3 && a.tabs[0].snapshot.revisions.len() == 5
+}
+
+test "a revset jj refuses stays in its field, and the graph stays" {
+    let a = sample_app(5)
+    let before = a.tabs[0].revset.clone()
+    press(mut a, "L", 0)
+    fill(mut a, "main(", 0)
+    field_key(mut a, .Enter, SECOND)
+    assert a.tabs[0].work is .Revset
+    answer(mut a, { request => .Failed { request, message: "Syntax error" } }, SECOND)
+    assert a.tabs[0].list.field.value == "main(" && a.tabs[0].list.is_error && a.tabs[0].revset == before
+    assert a.tabs[0].snapshot.revisions.len() == 5
+    fill(mut a, "all()", 2 * SECOND)
+    field_key(mut a, .Enter, 3 * SECOND)
+    a.on_letter(sample_loaded(a.tabs[0].request, 7, "op1"), 3 * SECOND)
+    assert a.tabs[0].sheet is .Nothing && a.tabs[0].recent[0] == "all()"
+}
+
+/// A menu with one row, which does `act`.
+fn sample_menu(act: jjevolved.app.MenuAct, key: str) -> jjevolved.app.MenuAct {
+    .Open { title: "Menu", rows: [jjevolved.ui.PickRow { id: 0, key: key.clone(), name: "Row", is_hotkey: !key.is_empty() }], acts: [act.clone()], has_source: false }
+}
+
+test "a held Enter doesn't choose in the list it opened, and Escape goes back a list at a time" {
+    let a = sample_app(5)
+    press(mut a, "b", 0)
+    let fetch: jjevolved.app.MenuAct = .Apply { action: .Fetch { remote: "origin" } }
+    answer(mut a, { request => .MenuAnswered { request, act: sample_menu(sample_menu(fetch, ""), "") } }, 0)
+    assert a.tabs[0].has_field()
+    field_key(mut a, .Enter, SECOND)
+    assert a.tabs[0].trail.len() == 1
+    for i in 1..40 { field_key(mut a, .Enter, SECOND + i * 30_000_000) }
+    assert !a.tabs[0].is_busy
+    field_key(mut a, .Escape, 4 * SECOND)
+    assert a.tabs[0].trail.is_empty() && a.tabs[0].sheet is .List { .. }
+    field_key(mut a, .Enter, 5 * SECOND)
+    field_key(mut a, .Enter, 6 * SECOND)
+    assert a.tabs[0].work is .PrepareNow
+}
+
+test "a fetch can be stopped, and what a sync fetched is kept when its rebase isn't wanted" {
+    let a = sample_app(5)
+    press(mut a, "g", 0)
+    let sync: jjevolved.app.MenuAct = .Sync { remote: "origin", revision: sample_revision(2) }
+    answer(mut a, { request => .MenuAnswered { request, act: sample_menu(sync, "s") } }, 0)
+    assert a.typing() is .Nothing
+    press(mut a, "s", SECOND)
+    answer(mut a, { request => .Prepared { request, prepared: sample_prepared(.Fetch { remote: "origin" }) } }, SECOND)
+    assert writes_asked(a) == 1 && a.tabs[0].is_network_busy()
+    press_key(mut a, .Escape, SECOND)
+    press_key(mut a, .Escape, SECOND)
+    let stops: u64 = 0
+    for e in a.effects { if e is .Stop { .. } { stops += 1 } }
+    assert stops == 1 && a.tabs[0].is_busy
+    // It was over before it could be stopped.
+    a.on_letter(Letter { tab: 1, news: .Reply { reply: .Written { failure: .None } } }, 2 * SECOND)
+    a.on_letter(sample_loaded(a.tabs[0].request, 6, "op2"), 2 * SECOND)
+    assert a.tabs[0].work is .Menu && a.tabs[0].is_busy
+    let rebase: jjevolved.model.Mutation = .Rebase { rebase: jjevolved.model.Rebase { revision: sample_revision(2), destination: sample_revision(0), descendants: true } }
+    answer(mut a, { request => .MenuAnswered { request, act: .Confirm { action: rebase.clone() } } }, 3 * SECOND)
+    answer(mut a, { request => .Prepared { request, prepared: sample_prepared(rebase.clone()) } }, 3 * SECOND)
+    assert a.tabs[0].sheet is .Review { .. }
+    press_key(mut a, .Escape, 4 * SECOND)
+    assert a.tabs[0].message.contains("Fetched from origin") && writes_asked(a) == 1
+}
+
+test "a new bookmark is made at once, and moving one is reviewed" {
+    let a = sample_app(5)
+    a.tabs[0].bookmarks = [jjevolved.model.Bookmark { name: "main", remote: "", targets: [sample_revision(3).commit_id.clone()], is_tracked: false, has_conflict: false }]
+    press(mut a, "B", 0)
+    fill(mut a, "new-one", 0)
+    field_key(mut a, .Enter, SECOND)
+    assert a.tabs[0].work is .PrepareNow
+    // It fails, and the name is still there.
+    answer(mut a, { request => .Failed { request, message: "No" } }, SECOND)
+    assert a.tabs[0].list.field.value == "new-one"
+    fill(mut a, "ma", 2 * SECOND)
+    field_key(mut a, .Tab, 2 * SECOND)
+    assert a.tabs[0].list.field.value == "main"
+    field_key(mut a, .Enter, 3 * SECOND)
+    assert a.tabs[0].work is .Prepare
+}

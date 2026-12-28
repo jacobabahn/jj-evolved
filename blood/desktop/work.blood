@@ -16,13 +16,34 @@ pub enum Order {
     Follow { tab: u64, root: str }
     Job { tab: u64, job: jjevolved.app.Job }
     Write { tab: u64, root: str, prepared: jjevolved.model.PreparedMutation }
+    Find { tab: u64, find: Find }
     Close
 }
+
+/// A search through the revisions of `revset`.
+pub struct Find {
+    pub request: u64
+    pub query: str
+    pub revset: str
+    /// Reads the revisions again, and takes `bookmarks` to match with.
+    pub is_new: bool
+    pub bookmarks: Option<Vec<jjevolved.model.Bookmark>>
+    /// Whether an empty query finds everything, rather than nothing.
+    pub lists_all: bool
+    /// Whether jj is asked too what the query names.
+    pub resolves: bool
+}
+
+/// What the last new search read, for those after it.
+struct Pool { revisions: Vec<jjevolved.model.Revision> = [], bookmarks: Vec<jjevolved.model.Bookmark> = [], error: str = "" }
 
 pub enum News {
     Opened { root: str, recent: Vec<str> }
     NotOpened { message: str }
     Reply { reply: jjevolved.app.Reply }
+    /// `is_last` unless what jj makes of it follows.
+    Found { request: u64, matches: Vec<jjevolved.model.Revision>, is_last: bool, error: str }
+    Named { request: u64, resolution: jjevolved.model.Resolution }
 }
 
 pub struct Letter { pub tab: u64, pub news: News }
@@ -34,9 +55,13 @@ pub struct Desk {
     writes: std.sync.Channel<Order>
     /// The newest diff asked for.
     newest: std.sync.Atomic<u64>
+    /// The newest search. Older ones are skipped.
+    sought: std.sync.Atomic<u64>
     /// From asking for a write until its answer is in the inbox. The app doesn't end in between.
     is_writing: std.sync.Atomic<bool>
     is_cancelled: std.sync.Atomic<bool>
+    /// Nothing is ever sent here. Waiting for it with a time limit is a pause.
+    pause: std.sync.Channel<bool>
 }
 
 /// What the tasks share with the UI thread.
@@ -62,7 +87,7 @@ pub fn Office.new() -> Option<Office> needs { PipeSys } {
     for _ in 0..SLOTS {
         desks.push(Desk {
             history: std.sync.Channel.unbounded<Order>(), diffs: std.sync.Channel.unbounded<Order>(), writes: std.sync.Channel.unbounded<Order>()
-            newest: std.sync.Atomic.new(0u64), is_writing: std.sync.Atomic.new(false), is_cancelled: std.sync.Atomic.new(false)
+            newest: std.sync.Atomic.new(0u64), sought: std.sync.Atomic.new(0u64), is_writing: std.sync.Atomic.new(false), is_cancelled: std.sync.Atomic.new(false), pause: std.sync.Channel.unbounded<bool>()
         })
     }
     .Some(Office {
@@ -74,10 +99,11 @@ pub fn Office.new() -> Option<Office> needs { PipeSys } {
 pub fn Office.release(move o: Office) {
     let Office { desks, inbox, prefs, .. } = move o
     for d in move desks {
-        let Desk { history, diffs, writes, .. } = move d
+        let Desk { history, diffs, writes, pause, .. } = move d
         std.sync.Channel.release(move history)
         std.sync.Channel.release(move diffs)
         std.sync.Channel.release(move writes)
+        std.sync.Channel.release(move pause)
     }
     std.sync.Channel.release(move inbox)
     std.sync.Channel.release(move prefs)
@@ -162,9 +188,11 @@ fn history_task(o: Office, d: Desk) needs { std.sys.Process, std.sys.Env, std.sy
 
 /// Answers for the workspace at `root` until its tab closes.
 fn serve(o: Office, d: Desk, root: str, helper: jjevolved.repository.Helper) needs { std.sys.Process, std.sys.Env, std.os.Libc } {
+    let pool = Pool {}
     loop {
         match d.history.recv_timeout(IDLE_NS) {
             .Ok(order) => match order {
+                .Find { tab, find } => search(o, d, tab, find, mut pool, helper)
                 .Job { tab, job } => {
                     let request = jjevolved.app.request_of(job)
                     let reply = jjevolved.app.answer_or_failure(root, helper, job)
@@ -182,6 +210,34 @@ fn serve(o: Office, d: Desk, root: str, helper: jjevolved.repository.Helper) nee
             .Err(e) => if e is .Timeout { helper.stop_if_idle(std.perf.now_ns()) } else { return }
         }
     }
+}
+
+/// Answers one search, unless there is a newer one by now.
+fn search(o: Office, d: Desk, tab: u64, f: Find, mut pool: Pool, helper: jjevolved.repository.Helper) needs { std.sys.Process, std.sys.Env, std.os.Libc } {
+    if f.is_new {
+        pool = Pool { bookmarks: f.bookmarks.clone() ?? [] }
+        match try helper.revisions(f.revset, .None) {
+            .Ok(all) => pool.revisions = all
+            .Err(e) => pool.error = e.message.clone()
+        }
+    }
+    let request = f.request
+    if d.sought.load(.Acquire) != request { return }
+    let matches = if f.query.is_empty() && f.lists_all { pool.revisions.clone() } else { jjevolved.revisions.matching(pool.revisions, pool.bookmarks, f.query, []) }
+    let resolves = f.resolves && !f.query.is_empty()
+    o.tell(tab, .Found { request, matches, is_last: !resolves, error: pool.error.clone() })
+    // A process for every letter would be wasteful, so this waits for a pause.
+    if !resolves { return }
+    for _ in 0..6 {
+        let _ = d.pause.recv_timeout(20_000_000)
+        if d.sought.load(.Acquire) != request || o.is_quitting.load(.Acquire) { return }
+    }
+    let resolution: jjevolved.model.Resolution = match jjevolved.app.answer_or_failure(helper.root, helper, .Resolve { request, query: f.query.clone() }) {
+        .Resolved { resolution, .. } => resolution
+        .Failed { message, .. } => .Nothing { message }
+        _ => return
+    }
+    if d.sought.load(.Acquire) == request { o.tell(tab, .Named { request, resolution }) }
 }
 
 /// Reads the newest diff asked for, and skips the older ones still waiting.

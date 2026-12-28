@@ -1,8 +1,680 @@
-/// Menus and lists over the workspace.
+/// Menus, searches and prompts over the workspace. All of them are a list with a field above it, except menus with a key for each row.
 namespace jjdesktop
 
+/// How many rows a list offers of what was found.
+const OFFERED: u64 = 200
+/// No row is chosen.
+const NO_ROW: u64 = std.u64.MAX
+
+/// Everything the action search lists: what it does, its shortcut, its name and more words about it.
+pub const COMMANDS: [(Act, str, str, str); 38] = [
+    (.New, "n", "New child", "Create an empty child of the selected change"),
+    (.Edit, "e", "Edit", "Make the selected change the working copy"),
+    (.Describe, "Enter", "Describe", "Write the description of the selected change"),
+    (.Rebase, "r", "Rebase", "Choose a destination in the graph, then review"),
+    (.RebaseDescendants, "", "Rebase with descendants", "Move the selected change and its descendants"),
+    (.Squash, "Shift+S", "Squash into another change", "Choose a destination in the graph, then review"),
+    (.SquashIntoParent, "", "Squash into parent", "Review moving the selected change into its parent"),
+    (.Abandon, "a", "Abandon", "Remove the selected change after a review"),
+    (.Undo, "u", "Undo", "Review undoing the latest operation"),
+    (.Bookmarks, "b", "Bookmarks", "Move, rename, delete, track and push bookmarks"),
+    (.SetBookmark, "Shift+B", "Set bookmark", "Create a bookmark on the selected change, or move one here"),
+    (.Git, "g", "Git", "Push, fetch, sync with trunk or browse remotes"),
+    (.Publish, "", "Publish change", "Push the selected change under a bookmark"),
+    (.Search, "/", "Find revision", "Search the whole revset"),
+    (.NextMatch, "'", "Next match", "Go to the next revision found"),
+    (.PreviousMatch, "\"", "Previous match", "Go to the revision found before"),
+    (.Filter, "Shift+L", "Filter history by revset", "Show another set of revisions"),
+    (.GoToWorkingCopy, "@", "Go to the working copy", ""),
+    (.GoToParent, "[", "Go to a parent", ""),
+    (.GoToChild, "]", "Go to a child", ""),
+    (.GoBack, "Alt+←", "Go back", "Leave revisions shown from outside the revset"),
+    (.ShowFiles, "→", "Inspect files", "Step through the files of the selected change"),
+    (.AllFiles, "", "Show all files", "Leave the diff of a single file"),
+    (.ToggleInspector, "p", "Show or hide the inspector", ""),
+    (.ExpandInspector, "d", "Expand the inspector", ""),
+    (.ToggleWrap, "", "Wrap long lines", ""),
+    (.Status, "w", "Working-copy status", "What jj status says"),
+    (.LastError, "Mod+E", "Show the last error", ""),
+    (.Refresh, "Mod+R", "Refresh", "Read the history again"),
+    (.LoadMore, "Mod+L", "Load more revisions", ""),
+    (.OpenFolder, "Mod+O", "Open workspace", ""),
+    (.OpenFolder, "Mod+K", "Switch workspace", ""),
+    (.CloseTab, "Mod+W", "Close tab", ""),
+    (.NextTab, "Ctrl+Tab", "Next tab", ""),
+    (.PreviousTab, "Ctrl+Shift+Tab", "Previous tab", ""),
+    (.Themes, "t", "Choose theme", ""),
+    (.Commands, "Mod+P", "Search actions", ""),
+    (.Shortcuts, "?", "Shortcuts", ""),
+]
+
+/// A shortcut as this system names its keys.
+pub fn shown_key(key: str) -> str { key.replace("Mod+", if is_mac() { "⌘" } else { "Ctrl+" }) }
+
+/// The shortcut sheet.
+pub fn shortcut_text() -> str {
+    let out: str = ""
+    for (_, key, name, _) in COMMANDS { if !key.is_empty() { help_line(mut out, key, name) } }
+    out.push("\n")
+    help_line(mut out, "j / k, ↑ / ↓", "Move down or up")
+    help_line(mut out, "← / →", "The history, or the files of the change")
+    help_line(mut out, "Page Up / Page Down", "Scroll the diff")
+    help_line(mut out, "Ctrl+U / Ctrl+D", "Scroll the diff half a page")
+    help_line(mut out, "Home / End", "The start or end of the diff")
+    out.push("\nWhile a destination is chosen\n\n")
+    help_line(mut out, "Tab", "Take the descendants along, or not")
+    help_line(mut out, "m", "Onto, before, after or between")
+    help_line(mut out, "/", "Find a destination among all revisions")
+    help_line(mut out, "Enter", "Review it")
+    out.push("\nIn a review or the description\n\n")
+    help_line(mut out, "Mod+Enter", "Apply or save")
+    help_line(mut out, "p", "Refresh the preview")
+    help_line(mut out, "Escape", "Go back. Stops a fetch or push that runs")
+    out
+}
+
+priv fn help_line(mut out: str, key: str, what: str) { out.push("${jjevolved.ui.pad_to(shown_key(key), 24, .Unicode)}$what\n") }
+
+/// Whether a list with a field is open.
+pub fn Tab.has_field(t: Tab) -> bool {
+    match t.sheet {
+        .List { kind, .. } => match kind { .Menu { has_keys, .. } => !has_keys, _ => true }
+        _ => false
+    }
+}
+
+/// Opens a list of `items`, with `text` in its field. The graph stays as it is behind it.
+fn Tab.open_list(mut t: Tab, move kind: ListKind, title: str, move items: Vec<Item>, text: str) {
+    // A check under way is dropped.
+    t.request += 1
+    t.is_checking = false
+    t.close_sheet()
+    t.list.items = items.clone()
+    t.list.all = move items
+    t.list.field.set(text)
+    t.list.at = first_row(t.list.items)
+    t.sheet = .List { kind: move kind, title: title.clone() }
+    t.say("", false)
+}
+
+priv fn first_row(items: Vec<Item>) -> u64 { items.find_index({ i => !i.is_header }) ?? NO_ROW }
+
 /// Remembers the open list, so that Escape in what is about to cover it goes back to it.
-fn Tab.leave_list(mut t: Tab) { t.list.at = 0 }
+fn Tab.leave_list(mut t: Tab) {
+    let .List { kind, title } = t.sheet.clone() else { return }
+    let all = t.list.all.clone()
+    let text = t.list.field.value.clone()
+    let at = t.list.at
+    t.trail.push(Level { kind, title, all, text, at })
+}
 
 /// Opens the list below again. False when there is none.
-fn Tab.reopen_list(mut t: Tab) -> bool { !t.trail.is_empty() }
+fn Tab.reopen_list(mut t: Tab) -> bool {
+    let .Ok(level) = try t.trail.pop() else { return false }
+    let Level { kind, title, all, text, at } = move level
+    t.open_list(kind.clone(), title, move all, text)
+    t.filter_list(true)
+    if at < t.list.items.len() { t.list.at = at }
+    t.reveal_item()
+    true
+}
+
+fn Tab.reveal_item(mut t: Tab) {
+    if t.list.at == NO_ROW { return }
+    let height = std.num.min(t.list.items.len(), LIST_ROWS).to_f32() * ITEM_H
+    t.list.scroll = reveal(t.list.scroll, t.list.at.to_f32() * ITEM_H, ITEM_H, height)
+}
+
+/// The next row that can be chosen, going round.
+fn ListBox.step(mut b: ListBox, by: i64) {
+    let n = b.items.len()
+    if b.items.all({ i => i.is_header }) { return }
+    let at = if b.at == NO_ROW { if by > 0 { n - 1 } else { 0 } } else { b.at }
+    let is_down = by > 0
+    for _ in 0..std.i64.unsigned_abs(by) {
+        at = if is_down { (at + 1) % n } else { (at + n - 1) % n }
+        while b.items[at].is_header { at = if is_down { (at + 1) % n } else { (at + n - 1) % n } }
+    }
+    b.at = at
+}
+
+/// Up, down or Tab in a list. In a prompt it takes the next suggestion into the field.
+fn Tab.step_list(mut t: Tab, by: i64) {
+    if t.is_busy { return }
+    match t.sheet {
+        .List { kind: .Revset, .. } => {
+            if t.completions.next(by < 0) is .Some((text, caret)) { t.take_completion(text, caret) }
+        }
+        .List { kind: .SetBookmark { .. }, .. } => {
+            t.list.step(by)
+            t.take_name()
+        }
+        _ => t.list.step(by)
+    }
+    t.reveal_item()
+}
+
+priv fn Tab.take_completion(mut t: Tab, text: str, caret: u64) {
+    t.list.field.set(text)
+    t.list.field.select(caret, caret)
+    t.offer_completions()
+}
+
+priv fn Tab.offer_completions(mut t: Tab) {
+    t.list.items = []
+    t.list.at = NO_ROW
+    let offers = t.completions.offers(OFFERED)
+    for i in 0..offers.len() {
+        t.list.items.push(Item { id: i, name: jjevolved.preview.clean(offers[i].label), detail: jjevolved.preview.clean(offers[i].detail) })
+        if offers[i].is_taken { t.list.at = i }
+    }
+    t.reveal_item()
+}
+
+priv fn Tab.take_name(mut t: Tab) {
+    if t.list.at >= t.list.items.len() { return }
+    let id = t.list.items[t.list.at].id
+    if id < t.bookmarks.len() { t.list.field.set(t.bookmarks[id].name) }
+}
+
+/// The field has other text now.
+fn Tab.on_list_edited(mut t: Tab, change: ui.FieldChange, now: u64) {
+    let before = t.list.field.value.clone()
+    let _ = t.list.field.apply_change(change)
+    if t.list.field.value == before { return }
+    t.list.note = ""
+    t.list.is_error = false
+    t.filter_list(false)
+    let _ = now
+}
+
+/// Lists what goes with the text in the field.
+fn Tab.filter_list(mut t: Tab, is_new: bool) {
+    let .List { kind, .. } = t.sheet else { return }
+    let text = t.list.field.value.clone()
+    match kind {
+        .Search | .Targets { .. } => t.find(is_new)
+        .Revset => {
+            let caret = t.list.field.selection.caret
+            t.completions.update(text, caret)
+            t.offer_completions()
+        }
+        .SetBookmark { revision } => {
+            let commit_id = revision.commit_id.clone()
+            t.offer_names(text, commit_id)
+        }
+        .Naming { .. } => {}
+        _ => {
+            let needle = jjevolved.ui.lower(text.trim().clone())
+            t.list.items = []
+            for item in t.list.all {
+                let is_match = needle.is_empty() || !item.is_header && (jjevolved.ui.lower(item.name).contains(needle) || jjevolved.ui.lower(item.detail).contains(needle))
+                if is_match { t.list.items.push(item.clone()) }
+            }
+            // A name that matches is likelier meant than words about another one.
+            if !needle.is_empty() {
+                let first = t.list.items.find_index({ i => jjevolved.ui.lower(i.name).starts_with(needle) })
+                t.list.at = first ?? first_row(t.list.items)
+            } else { t.list.at = first_row(t.list.items) }
+            t.list.scroll = 0.0
+            t.reveal_item()
+        }
+    }
+}
+
+/// Enter or a click on row `at`. A click in a prompt only fills the field.
+fn Tab.choose_item(mut t: Tab, at: u64, is_click: bool, now: u64) {
+    if t.is_busy { return }
+    let .List { kind, .. } = t.sheet.clone() else { return }
+    if is_click {
+        if at >= t.list.items.len() || t.list.items[at].is_header { return }
+        t.list.at = at
+    }
+    match kind {
+        .Revset => {
+            if !is_click { return t.apply_revset(now) }
+            if t.completions.take(at) is .Some((text, caret)) { t.take_completion(text, caret) }
+        }
+        .SetBookmark { revision } => if is_click { t.take_name() } else { t.set_bookmark(revision) }
+        .Naming { naming } => t.name_it(naming)
+        .Menu { acts, .. } => {
+            if t.list.at >= t.list.items.len() { return }
+            let id = t.list.items[t.list.at].id
+            if id < acts.len() { t.do_menu(acts[id].clone()) }
+        }
+        .Search | .Targets { .. } | .Revisions { .. } => {
+            if t.is_finding {
+                // Else the first text match would be taken for what the search names.
+                t.accepts = true
+                return t.tell("Searching…", false)
+            }
+            let .Some(id) = t.chosen_id() else { return }
+            if id >= t.found.len() { return }
+            t.choose_revision(kind, t.found[id].clone(), now)
+        }
+        .Themes | .Commands => {}
+    }
+}
+
+/// The ID of the chosen row.
+pub fn Tab.chosen_id(t: Tab) -> Option<u64> { if t.list.at < t.list.items.len() { .Some(t.list.items[t.list.at].id) } else { .None } }
+
+priv fn Tab.choose_revision(mut t: Tab, kind: ListKind, r: jjevolved.model.Revision, now: u64) {
+    match kind {
+        .Targets { bookmark: .Some(name) } => t.prepare(.BookmarkMove { name: name.clone(), revision: r.clone() })
+        .Targets { bookmark: .None } => t.choose_destination(r)
+        _ => {
+            if kind is .Search { t.matches = t.found.clone() }
+            if kind is .Search { t.query = t.list.field.value.clone() }
+            t.close_all()
+            t.reveal_revision(r, now)
+        }
+    }
+}
+
+// Searching.
+
+/// Lists the revisions of `revset` that go with the text. The history task reads and keeps them.
+priv fn Tab.find(mut t: Tab, is_new: bool) {
+    let .List { kind, .. } = t.sheet else { return }
+    let is_search = kind is .Search
+    t.find_request += 1
+    t.is_finding = true
+    t.accepts = false
+    if is_new { t.tell("Reading the revisions…", false) }
+    t.effects.push(.Order { slot: t.slot, order: .Find { tab: t.id, find: Find {
+        request: t.find_request, query: t.list.field.value.trim().clone(), revset: if is_search { t.revset.clone() } else { "all()" }, is_new
+        lists_all: !is_search, resolves: !is_search, bookmarks: if is_new { .Some(t.bookmarks.clone()) } else { .None }
+    } } })
+}
+
+fn Tab.on_found(mut t: Tab, request: u64, move matches: Vec<jjevolved.model.Revision>, is_last: bool, error: str, now: u64) {
+    if request != t.find_request { return }
+    // Matches of a search that was kept, read again after the history changed.
+    let .List { kind, .. } = t.sheet else {
+        if error.is_empty() { t.matches = move matches }
+        return
+    }
+    if !(kind is .Search | .Targets { .. }) { return }
+    let query = t.list.field.value.trim().clone()
+    let count = matches.len()
+    t.found = move matches
+    t.list_found()
+    if !error.is_empty() { t.tell(error, true) }
+    else if kind is .Search { t.tell(if query.is_empty() { "Type a description, an ID, a bookmark or a tag." } else { jjevolved.revisions.search_position(query, t.found, "") }, false) }
+    else { t.tell(jjevolved.revisions.destination_count(count), count == 0 && is_last) }
+    if is_last { t.end_finding(now) }
+}
+
+/// What jj says the text names. That goes first.
+fn Tab.on_resolved(mut t: Tab, request: u64, resolution: jjevolved.model.Resolution, now: u64) {
+    if request != t.find_request || !(t.sheet is .List { kind: .Targets { .. }, .. }) { return }
+    let query = t.list.field.value.trim().clone()
+    let source = match t.choice { .Some(c) => c.source.commit_id.clone(), .None => "" }
+    let (named, text) = jjevolved.revisions.destination_text(query, resolution, t.found.len(), source)
+    if named is .Some(r) {
+        let rest: Vec<jjevolved.model.Revision> = [r.clone()]
+        for x in t.found { if x.commit_id != r.commit_id { rest.push(x.clone()) } }
+        t.found = rest
+        t.list_found()
+    }
+    t.tell(text, false)
+    t.end_finding(now)
+}
+
+priv fn Tab.end_finding(mut t: Tab, now: u64) {
+    t.is_finding = false
+    if std.mem.replace(mut t.accepts, false) && !t.list.items.is_empty() {
+        let at = t.list.at
+        t.choose_item(at, false, now)
+    }
+}
+
+priv fn Tab.list_found(mut t: Tab) {
+    t.list.items = []
+    for i in 0..std.num.min(OFFERED, t.found.len()) { t.list.items.push(revision_item(i, t.found[i])) }
+    t.list.at = first_row(t.list.items)
+    t.list.scroll = 0.0
+}
+
+fn revision_item(id: u64, r: jjevolved.model.Revision) -> Item {
+    let line = first_line(r.description)
+    let about = r.commit_id[0..std.num.min(12, r.commit_id.len())].clone()
+    if !r.bookmarks.is_empty() { about = "${r.bookmarks}  $about" }
+    if !r.tags.is_empty() { about = "${r.tags}  $about" }
+    Item { id, key: jjevolved.model.short_change_id(r), name: if line.is_empty() { "(no description)" } else { line }, detail: jjevolved.preview.clean(about) }
+}
+
+fn Tab.start_search(mut t: Tab) {
+    if t.operation.is_empty() { return }
+    let query = t.query.clone()
+    t.open_list(.Search, "Find revision", [], query)
+    t.list.field.select_all()
+    t.find(true)
+}
+
+/// `/` while a destination is chosen in the graph.
+fn Tab.start_targets(mut t: Tab, bookmark: Option<str>) {
+    let title = if bookmark is .Some(name) { "Move ${jjevolved.preview.clean(name)} to" } else { "Choose a destination" }
+    t.open_list(.Targets { bookmark: bookmark.clone() }, title, [], "")
+    t.find(true)
+}
+
+/// Goes to the next revision found, or the one before.
+fn Tab.go_to_match(mut t: Tab, is_forward: bool, now: u64) {
+    if t.is_busy { return }
+    let selected = if t.selection() is .Some(r) { r.commit_id.clone() } else { "" }
+    let .Some(at) = jjevolved.revisions.next_match(t.matches, selected, is_forward) else { return t.say("Nothing was searched for. Press / to find a revision.", false) }
+    t.reveal_revision(t.matches[at].clone(), now)
+    if !t.is_busy { t.say("“${jjevolved.preview.clean(t.query)}”: ${at + 1} of ${t.matches.len()}", false) }
+}
+
+/// The history changed, so what was found may have too.
+fn Tab.search_again(mut t: Tab) {
+    if t.query.is_empty() || t.has_field() { return }
+    t.find_request += 1
+    t.effects.push(.Order { slot: t.slot, order: .Find { tab: t.id, find: Find {
+        request: t.find_request, query: t.query.trim().clone(), revset: t.revset.clone(), is_new: true, lists_all: false, resolves: false, bookmarks: .Some(t.bookmarks.clone())
+    } } })
+}
+
+// Revisions outside the revset.
+
+/// Selects `r`. When the graph lacks it, it is read first and shown with those around it.
+fn Tab.reveal_revision(mut t: Tab, r: jjevolved.model.Revision, now: u64) {
+    if t.snapshot.revisions.find_index({ x => x.commit_id == r.commit_id }) is .Some(at) { return t.select(at, now) }
+    if t.is_busy { return }
+    t.begin(.Reveal, "Finding the revision…")
+    let request = t.request
+    let revset = t.revset.clone()
+    t.run(.Reveal { request, revision: r.clone(), revset })
+}
+
+fn Tab.on_revealed(mut t: Tab, move around: jjevolved.app.Around, now: u64) {
+    if !(t.work is .Reveal) { return }
+    t.is_busy = false
+    let id = around.revision.commit_id.clone()
+    if !around.snapshot.revisions.any({ r => r.commit_id == id }) { return t.say("The revision doesn't exist anymore. Refresh the history.", true) }
+    if t.behind.is_none() { t.behind = .Some(Behind { snapshot: t.snapshot.clone(), selected: t.selected, scroll: t.scroll }) }
+    t.show_around(move around, now)
+    t.say("Shown from outside the revset. Alt+← goes back.", false)
+}
+
+fn Tab.show_around(mut t: Tab, move around: jjevolved.app.Around, now: u64) {
+    let id = around.revision.commit_id.clone()
+    let was = if t.selection() is .Some(r) { r.commit_id.clone() } else { "" }
+    t.outside = around.outside.clone()
+    t.take_graph(around.snapshot.clone())
+    t.selected = t.snapshot.revisions.find_index({ r => r.commit_id == id }) ?? 0
+    t.scroll = 0.0
+    t.reveal_selection()
+    if was != id { t.arrive(now) }
+}
+
+/// Alt+←: back to the revset's graph, as it was.
+fn Tab.leave_around(mut t: Tab, now: u64) -> bool {
+    let .Some(behind) = std.mem.replace(mut t.behind, .None) else { return false }
+    // A check under way would bring it back.
+    t.request += 1
+    t.is_checking = false
+    t.outside = []
+    t.take_graph(behind.snapshot.clone())
+    t.selected = behind.selected
+    t.scroll = behind.scroll
+    t.say("", false)
+    t.arrive(now)
+    true
+}
+
+/// `[` and `]`: the parents or children, also those that aren't loaded.
+fn Tab.go_near(mut t: Tab, is_parent: bool, now: u64) {
+    if t.is_busy { return }
+    let .Some(from) = t.selection() else { return }
+    let found: Vec<u64> = []
+    for i in 0..t.snapshot.revisions.len() {
+        let r = t.snapshot.revisions[i]
+        if if is_parent { from.parents.contains(r.commit_id) } else { r.parents.contains(from.commit_id) } { found.push(i) }
+    }
+    if found.len() == 1 && (!is_parent || from.parents.len() == 1) { return t.select(found[0], now) }
+    t.begin(.Navigate, "Finding the ${if is_parent { "parent" } else { "child" }}…")
+    let request = t.request
+    let revset = t.revset.clone()
+    t.is_to_parent = is_parent
+    t.run(.Navigate { request, expression: "${if is_parent { "parents" } else { "children" }}(${from.commit_id})", revset })
+}
+
+fn Tab.on_navigated(mut t: Tab, move targets: Vec<jjevolved.model.Revision>, now: u64) {
+    if !(t.work is .Navigate) { return }
+    t.is_busy = false
+    t.say(if !targets.is_empty() { "" } else if t.is_to_parent { "This change has no parent." } else { "This change has no children." }, false)
+    if targets.is_empty() { return }
+    if targets.len() == 1 { return t.reveal_revision(targets[0].clone(), now) }
+    let items: Vec<Item> = []
+    for i in 0..targets.len() { items.push(revision_item(i, targets[i])) }
+    t.open_list(.Revisions, if t.is_to_parent { "Go to a parent" } else { "Go to a child" }, move items, "")
+    t.is_finding = false
+    t.found = move targets
+}
+
+// The revset.
+
+fn Tab.start_revset(mut t: Tab) {
+    if t.operation.is_empty() { return }
+    let revset = t.revset.clone()
+    t.open_list(.Revset, "Filter history by revset", [], revset)
+    t.list.field.select_all()
+    let symbols = t.completions.symbols.clone()
+    t.completions = jjevolved.revisions.Completions.new(revset, t.recent)
+    t.completions.bookmarks = t.bookmarks.clone()
+    t.completions.symbols = symbols
+    t.completions.refresh(revset, revset.len())
+    t.offer_completions()
+    t.run(.Symbols)
+}
+
+fn Tab.on_symbols(mut t: Tab, symbols: jjevolved.model.RevsetSymbols) {
+    t.completions.symbols = symbols.clone()
+    if !(t.sheet is .List { kind: .Revset, .. }) || t.completions.is_taken() { return }
+    let text = t.list.field.value.clone()
+    let caret = t.list.field.selection.caret
+    t.completions.refresh(text, caret)
+    t.offer_completions()
+}
+
+/// Loads what was typed. The prompt stays until jj has accepted it. An empty one stands for the configured revset.
+priv fn Tab.apply_revset(mut t: Tab, now: u64) {
+    let typed = t.list.field.value.trim().clone()
+    t.load_revset(.Revset, if typed.is_empty() { t.default_revset.clone() } else { .Some(typed) }, PAGE, now)
+    t.say("", false)
+    t.tell("Loading the revset…", false)
+}
+
+/// Forgets a view from outside the revset. What is loaded next takes its place.
+fn Tab.leave_view(mut t: Tab) {
+    t.behind = .None
+    t.outside = []
+}
+
+// Bookmarks and Git.
+
+fn Tab.start_set_bookmark(mut t: Tab) {
+    if t.operation.is_empty() { return }
+    let .Some(revision) = t.selection() else { return }
+    t.open_list(.SetBookmark { revision: revision.clone() }, "Set a bookmark on ${jjevolved.model.short_change_id(revision)}", [], "")
+    t.filter_list(true)
+}
+
+/// Offers the local bookmarks that contain what is typed, those that start with it first.
+priv fn Tab.offer_names(mut t: Tab, text: str, commit_id: str) {
+    let needle = jjevolved.ui.lower(text.trim().clone())
+    t.list.items = []
+    for is_start in [true, false] {
+        for i in 0..t.bookmarks.len() {
+            let b = t.bookmarks[i]
+            let name = jjevolved.ui.lower(b.name)
+            if !b.remote.is_empty() || b.targets.is_empty() || name.starts_with(needle) != is_start || !name.contains(needle) { continue }
+            t.list.items.push(Item { id: i, name: jjevolved.preview.clean(b.name), detail: if b.targets.contains(commit_id) { "Already here" } else { "Move it here" } })
+        }
+    }
+    t.list.at = NO_ROW
+    t.list.scroll = 0.0
+}
+
+/// A new bookmark is made at once, as undo takes it back. Moving one is reviewed, since it may go backwards.
+priv fn Tab.set_bookmark(mut t: Tab, revision: jjevolved.model.Revision) {
+    let name = t.list.field.value.trim().clone()
+    if name.is_empty() { return t.tell("Type a bookmark name.", true) }
+    let .Some(at) = t.bookmarks.find_index({ b => b.remote.is_empty() && b.name == name }) else { return t.apply_now(.BookmarkCreate { name, revision: revision.clone() }) }
+    if t.bookmarks[at].targets.len() == 1 && t.bookmarks[at].targets[0] == revision.commit_id { return t.tell("$name is already on this change.", true) }
+    t.prepare(.BookmarkMove { name, revision: revision.clone() })
+}
+
+priv fn Tab.name_it(mut t: Tab, naming: jjevolved.app.Naming) {
+    let name = t.list.field.value.trim().clone()
+    if name.is_empty() { return t.tell("Type a bookmark name.", true) }
+    match naming.goal {
+        .Publish { remote, revision } => {
+            t.sync = .None
+            t.apply_now(.Publish { remote: remote.clone(), name, revision: revision.clone() })
+        }
+        .Rename { name: old } => if name == old { t.tell("That is its name already.", true) } else { t.prepare(.BookmarkRename { name: old.clone(), new_name: name }) }
+    }
+}
+
+/// Reads what a menu needs, while the list that asked stays open.
+fn Tab.read_menu(mut t: Tab, what: jjevolved.app.MenuRead) {
+    if t.is_busy || t.operation.is_empty() { return }
+    t.begin(.Menu, jjevolved.app.read_label(what))
+    let request = t.request
+    t.run(.Menu { request, what: what.clone() })
+}
+
+fn Tab.on_menu(mut t: Tab, act: jjevolved.app.MenuAct) {
+    if !(t.work is .Menu) { return }
+    t.is_busy = false
+    t.tell("", false)
+    t.do_menu(act)
+}
+
+/// Does what was chosen in a menu, or what reading for one came to. Writing goes through `apply_now` or a review, like all else.
+priv fn Tab.do_menu(mut t: Tab, act: jjevolved.app.MenuAct) {
+    match act {
+        .Nothing => {}
+        .Open { title, rows, acts, .. } => {
+            let items: Vec<Item> = []
+            let has_keys = false
+            for r in rows {
+                if r.is_hotkey { has_keys = true }
+                items.push(Item { id: r.id, key: r.key.clone(), name: jjevolved.preview.clean(r.name), detail: jjevolved.preview.clean(r.description), is_header: r.is_header })
+            }
+            t.leave_list()
+            t.open_list(.Menu { acts: acts.clone(), has_keys }, jjevolved.preview.clean(title), move items, "")
+        }
+        .Notice { title, text } => {
+            t.leave_list()
+            t.show_text(title, text)
+        }
+        .Confirm { action } => t.prepare(action)
+        .Apply { action } => {
+            t.sync = .None
+            t.apply_now(action)
+        }
+        .Sync { remote, revision } => {
+            t.apply_now(.Fetch { remote: remote.clone() })
+            t.sync = .Some(jjevolved.app.Sync { remote: remote.clone(), revision: revision.clone() })
+        }
+        .AskPublish { remote, revision, name } => {
+            t.leave_list()
+            t.open_list(.Naming { naming: jjevolved.app.Naming { goal: .Publish { remote: remote.clone(), revision: revision.clone() } } }, "Bookmark to push to ${jjevolved.preview.clean(remote)}", [], name)
+            t.list.field.select_all()
+        }
+        .AskRename { name } => {
+            t.leave_list()
+            t.open_list(.Naming { naming: jjevolved.app.Naming { goal: .Rename { name: name.clone() } } }, "New name for ${jjevolved.preview.clean(name)}", [], name)
+            t.list.field.select_all()
+        }
+        .AskTarget { name } => {
+            t.leave_list()
+            t.start_targets(.Some(name.clone()))
+        }
+        .Read { what } => t.read_menu(what)
+        .Say { text } => {
+            let sync = std.mem.replace(mut t.sync, .None)
+            t.tell(if sync is .Some(done) { "Fetched from ${done.remote}. $text" } else { text.clone() }, false)
+        }
+    }
+}
+
+/// The fetch of a sync is over and the history was read again: works out the rebase. The fetch may have rewritten the change.
+fn Tab.review_sync(mut t: Tab) {
+    let .Some(sync) = t.sync.clone() else { return }
+    let same = t.snapshot.revisions.find_index({ r => r.commit_id == sync.revision.commit_id })
+    let at = if same.is_some() { same } else { t.snapshot.revisions.find_index({ r => r.change_id == sync.revision.change_id }) }
+    let revision = if at is .Some(i) { t.snapshot.revisions[i].clone() } else { sync.revision.clone() }
+    t.sync = .Some(jjevolved.app.Sync { remote: sync.remote.clone(), revision: revision.clone() })
+    t.begin(.Menu, "Fetched from ${sync.remote}. Checking the stack…")
+    let request = t.request
+    t.run(.Menu { request, what: .Trunk { revision } })
+}
+
+/// Setting a bookmark or publishing failed, and the history was read again: the list goes on with what the change is by now.
+fn Tab.follow_listed(mut t: Tab) {
+    let .List { kind, title } = t.sheet.clone() else { return }
+    let renewed: ListKind = match kind {
+        .SetBookmark { revision } => .SetBookmark { revision: t.renewed(revision) }
+        .Naming { naming } => match naming.goal {
+            .Publish { remote, revision } => .Naming { naming: jjevolved.app.Naming { goal: .Publish { remote: remote.clone(), revision: t.renewed(revision) } } }
+            _ => return
+        }
+        _ => return
+    }
+    t.sheet = .List { kind: renewed, title }
+}
+
+/// The change of `r` as the history has it now.
+priv fn Tab.renewed(t: Tab, r: jjevolved.model.Revision) -> jjevolved.model.Revision {
+    if t.snapshot.revisions.any({ x => x.commit_id == r.commit_id }) { return r.clone() }
+    let at = t.snapshot.revisions.find_index({ x => x.change_id == r.change_id })
+    if at is .Some(i) { t.snapshot.revisions[i].clone() } else { r.clone() }
+}
+
+// Themes and actions, which are the window's.
+
+fn App.start_themes(mut a: App) {
+    let items: Vec<Item> = []
+    for i in 0..THEMES.len() { items.push(Item { id: i, name: THEMES[i].1.clone() }) }
+    a.tabs[a.at].open_list(.Themes, "Theme", move items, "")
+    a.tabs[a.at].list.at = theme_at(a.prefs.theme)
+}
+
+fn App.start_commands(mut a: App) {
+    let items: Vec<Item> = []
+    for i in 0..COMMANDS.len() {
+        let (_, key, name, about) = COMMANDS[i]
+        items.push(Item { id: i, name: name.clone(), detail: about.clone(), hint: shown_key(key) })
+    }
+    a.tabs[a.at].open_list(.Commands, "Actions", move items, "")
+}
+
+/// The theme highlighted in the list is shown at once.
+fn App.follow_theme(mut a: App) {
+    let name = a.prefs.theme.clone()
+    if a.has_tab() && a.tabs[a.at].sheet is .List { kind: .Themes, .. } && a.tabs[a.at].chosen_id() is .Some(id) { name = THEMES[id].0.clone() }
+    if name != a.shown_theme {
+        a.palette = Palette.named(name)
+        a.shown_theme = name
+    }
+}
+
+/// Enter or a click in the open list of the tab.
+fn App.choose(mut a: App, at: u64, is_click: bool, now: u64) {
+    let is_themes = a.tabs[a.at].sheet is .List { kind: .Themes, .. }
+    if !is_themes && !(a.tabs[a.at].sheet is .List { kind: .Commands, .. }) { return a.tabs[a.at].choose_item(at, is_click, now) }
+    if is_click { a.tabs[a.at].list.at = at }
+    let .Some(id) = a.tabs[a.at].chosen_id() else { return }
+    a.tabs[a.at].close_all()
+    if is_themes {
+        a.prefs.theme = THEMES[id].0.clone()
+        a.save()
+    } else { a.act(COMMANDS[id].0, now) }
+}

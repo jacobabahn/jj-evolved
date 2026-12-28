@@ -72,11 +72,26 @@ pub enum Act {
     ToggleRemotes
     LastError
     Status
+    Bookmarks
+    SetBookmark
+    Git
+    Publish
+    /// Finds a revision, or a destination while one is chosen.
+    Search
+    NextMatch
+    PreviousMatch
+    Filter
+    GoBack
+    Themes
+    Commands
+    Shortcuts
 }
 
 pub enum Msg {
     Key { key: ui.KeyIn, mods: ui.Mods, is_repeat: bool }
     KeyUp { key: ui.KeyIn }
+    /// A key that leaves the field that has the focus. The toolkit doesn't say here whether it is held.
+    FieldKey { key: ui.KeyIn, is_shift: bool }
     Text { text: str }
     /// A click in the description, by row and column.
     Place { row: u64, col: u64 }
@@ -134,6 +149,13 @@ pub enum Work {
     PrepareNow
     Scope
     Read
+    /// Reading what a menu needs.
+    Menu
+    /// Reading a revision outside the graph, and looking for parents and children.
+    Reveal
+    Navigate
+    /// Loading a revset that was typed, which jj may refuse.
+    Revset
     Write
     /// Reading the history again after a write that worked, and after one that didn't.
     AfterWrite
@@ -167,15 +189,40 @@ pub enum Sheet {
     Text { title: str }
     Describe { revision: jjevolved.model.Revision, is_discarding: bool }
     Review { review: Review }
+    List { kind: ListKind, title: str }
 }
 
+/// What the list in `Tab.list` is for.
+pub enum ListKind {
+    /// What each row does, by its ID. With `has_keys` each has a key of its own in place of the field.
+    Menu { acts: Vec<jjevolved.app.MenuAct>, has_keys: bool }
+    Search
+    /// A destination among all revisions: for the bookmark, or for what is being chosen in the graph.
+    Targets { bookmark: Option<str> }
+    /// Several parents or children.
+    Revisions
+    Revset
+    SetBookmark { revision: jjevolved.model.Revision }
+    Naming { naming: jjevolved.app.Naming }
+    Themes
+    Commands
+}
+
+/// A list that Escape goes back to, as it was left.
+pub struct Level { pub kind: ListKind, pub title: str, pub all: Vec<Item>, pub text: str, pub at: u64 }
+
+/// The graph of the revset, while revisions from outside it are shown.
+pub struct Behind { pub snapshot: jjevolved.model.Snapshot, pub selected: u64, pub scroll: f32 }
+
 /// One row of a list.
-pub struct Item { pub id: u64, pub key: str = "", pub name: str, pub detail: str = "", pub is_header: bool = false }
+pub struct Item { pub id: u64, pub key: str = "", pub name: str, pub detail: str = "", pub hint: str = "", pub is_header: bool = false }
 
 /// A field and the list under it, as every sheet with either has.
 pub struct ListBox {
     pub field: ui.TextField = ui.TextField {}
     pub items: Vec<Item> = []
+    /// All rows, of which `items` are those that go with the text.
+    pub all: Vec<Item> = []
     pub at: u64 = 0
     pub scroll: f32 = 0.0
     pub note: str = ""
@@ -269,7 +316,21 @@ pub struct Tab {
     /// The sync under way, up to the end of its review.
     pub sync: Option<jjevolved.app.Sync> = .None
     /// The lists below the open sheet.
-    pub trail: Vec<str> = []
+    pub trail: Vec<Level> = []
+    /// What was searched for, and what that found in the revset.
+    pub query: str = ""
+    pub matches: Vec<jjevolved.model.Revision> = []
+    /// The revisions the open list is about.
+    pub found: Vec<jjevolved.model.Revision> = []
+    pub find_request: u64 = 0
+    pub is_finding: bool = false
+    /// Enter came while the search still ran.
+    pub accepts: bool = false
+    pub is_to_parent: bool = false
+    pub completions: jjevolved.revisions.Completions = jjevolved.revisions.Completions.new("", [])
+    pub behind: Option<Behind> = .None
+    /// The commit IDs shown that are outside the revset.
+    pub outside: Vec<str> = []
     pub is_cancelling: bool = false
     pub effects: Vec<Effect> = []
 }
@@ -306,6 +367,8 @@ pub struct App {
     priv next_tab: u64 = 1
     pub prefs: Prefs
     pub palette: Palette
+    /// The theme `palette` is of.
+    pub shown_theme: str = ""
     /// Why the preferences aren't saved, or empty.
     pub prefs_error: str = ""
     pub width: f32
@@ -337,5 +400,7 @@ pub struct App {
     /// The key that is down, to tell a held one from a new press. Text comes without saying which it is.
     pub held_text: str = ""
     pub held_ns: u64 = 0
+    /// When Enter last came in a field, until another key does.
+    pub enter_ns: Option<u64> = .None
     pub effects: Vec<Effect> = []
 }

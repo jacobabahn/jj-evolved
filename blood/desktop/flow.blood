@@ -243,6 +243,11 @@ fn Tab.on_not_prepared(mut t: Tab, message: str) {
     t.is_busy = false
     t.source = .None
     t.last_error = message.clone()
+    if t.sheet is .List { .. } { t.sync = .None }
+    if t.sheet is .Nothing && std.mem.replace(mut t.sync, .None) is .Some(sync) {
+        // The fetch worked, whatever became of the rest.
+        return t.hold("Fetched from ${sync.remote}. The rebase onto trunk could not be previewed: $message", true)
+    }
     if t.sheet.clone() is .Review { review } {
         review.prepared = .None
         t.sheet = .Review { review }
@@ -301,6 +306,7 @@ fn Tab.on_written(mut t: Tab, failure: Option<jjevolved.model.ApplyError>, appli
             .Review { review } => {
                 t.close_sheet()
                 t.choice = review.back.clone()
+                if t.reopen_list() { t.tell(jjevolved.app.sentences(text), true) }
             }
             _ => t.tell(jjevolved.app.sentences(text), true)
         }
@@ -349,6 +355,7 @@ fn Tab.finish_written(mut t: Tab) {
     let done = jjevolved.app.done_text(action)
     if action is .Undo { .. } && t.written_files { done = "Undid the last operation. Undo again brings the files back." }
     t.say(if t.report.is_empty() { done } else { t.report }, false)
+    if t.sync.is_some() { t.review_sync() }
 }
 
 /// Selects a change again after it was rewritten.
@@ -406,6 +413,11 @@ fn Tab.go_back(mut t: Tab, now: u64) -> bool {
     if t.is_writing() { return true }
     match t.sheet.clone() {
         .Nothing => {
+            if t.choice.is_none() && t.is_busy && t.work is .Menu | .Reveal | .Navigate | .Prepare | .PrepareNow | .Scope | .Read {
+                t.sync = .None
+                t.drop_request()
+                return true
+            }
             if t.choice.is_none() { return false }
             if t.is_busy { t.drop_request() }
             t.leave_choice(now)
@@ -430,6 +442,8 @@ fn Tab.go_back(mut t: Tab, now: u64) -> bool {
         }
         _ => {
             if t.is_busy { t.drop_request() }
+            t.find_request += 1
+            t.is_finding = false
             t.close_sheet()
             t.reopen_list()
         }

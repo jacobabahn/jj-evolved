@@ -180,7 +180,15 @@ fn draw_bar(a: App, mut v: ui.View<Msg>) {
         if a.has_tab() {
             if a.tabs[a.at].choice is .Some(c) { return draw_choice(a, c, mut v) }
             for (act, label) in ACTIONS { button(mut v, p, label, label, false, .Do { act }) }
+            button(mut v, p, "bookmarks", "Bookmarks", false, .Do { act: .Bookmarks })
+            button(mut v, p, "git", "Git", false, .Do { act: .Git })
             v.space()
+            if a.tabs[a.at].behind.is_some() { button(mut v, p, "goback", "← Back to history", true, .Do { act: .GoBack }) }
+            let is_filtered = a.tabs[a.at].default_revset is .Some(usual) && usual != a.tabs[a.at].revset
+            if a.width >= 940.0 {
+                button(mut v, p, "find", "Find", !a.tabs[a.at].query.is_empty(), .Do { act: .Search })
+                button(mut v, p, "filter", "Filter", is_filtered, .Do { act: .Filter })
+            }
             button(mut v, p, "wrap", "Wrap", a.prefs.is_wrapped, .Do { act: .ToggleWrap })
             button(mut v, p, "side", "Inspector", a.is_inspector_shown, .Do { act: .ToggleInspector })
         }
@@ -334,6 +342,7 @@ fn draw_revision(t: Tab, r: jjevolved.model.Revision, from: f32, w: f32, cw: f32
     let n = std.num.min(r.change_prefix.len(), id.len())
     let x = put(mut v, id[0..n].clone(), from, w - from, ROW_H, mono(), p.accent)
     x = put(mut v, id[n..].clone(), x, w - x, ROW_H, mono(), p.dim) + cw
+    if t.outside.contains(r.commit_id) { x = put(mut v, "outside the revset", x, w - x - 12.0, ROW_H, medium(11.5), p.dim) + cw }
     if t.moves(r) { x = put(mut v, "moves", x, w - x - 12.0, ROW_H, medium(11.5), p.warning) + cw }
     if r.is_working_copy { x = put(mut v, "working copy", x, w - x - 12.0, ROW_H, medium(11.5), p.accent) + cw }
     if r.has_conflict { x = put(mut v, "conflict", x, w - x - 12.0, ROW_H, medium(11.5), p.danger) + cw }
@@ -678,6 +687,8 @@ fn hint(mut v: ui.View<Msg>, key: str, text: str, color: ui.Color) {
 fn field(mut v: ui.View<Msg>, p: Palette, key: str, label: str, f: ui.TextField, font: ui.Font, send: |move ui.FieldChange| -> Msg) {
     let s = v.style(ui.Style { bg: .Some(p.bg), border_w: 1.0, border: .Some(p.line), pressed_border: .Some(p.accent), radius: 6.0, color: .Some(p.text), font, pad: ui.Insets.xy(9.0, 6.0) })
     v.text_field(key, label, f, ui.FieldSpec { h: .Fixed(32.0), style: s }, send)
+    for k in [ui.KeyIn.Enter, ui.KeyIn.Escape, ui.KeyIn.Up, ui.KeyIn.Down, ui.KeyIn.Tab] { v.on_key(k, ui.Mods {}, .FieldKey { key: k, is_shift: false }) }
+    v.on_key(.Tab, ui.Mods { shift: true }, .FieldKey { key: .Tab, is_shift: true })
 }
 
 fn draw_opening(a: App, mut v: ui.View<Msg>) {
@@ -714,6 +725,7 @@ fn draw_items(a: App, b: ListBox, w: f32, mut v: ui.View<Msg>) {
 
 fn draw_item(p: Palette, item: Item, i: u64, is_on: bool, w: f32, mut v: ui.View<Msg>) {
     let s = v.style(ui.Style { bg: .Some(if is_on && !item.is_header { p.selected } else { ui.Color.clear() }), hover_bg: .Some(if item.is_header { ui.Color.clear() } else if is_on { p.selected } else { p.raised }), radius: 5.0, clip_children: true })
+    let hint_w = if item.hint.is_empty() { 0.0 } else { v.measure_text(item.hint, sans(11.5)) + 14.0 }
     v.stack_ix(i, ui.Box { w: .Fixed(w), h: .Fixed(ITEM_H), style: s }) { mut v =>
         if item.is_header {
             let _ = put(mut v, item.name, 10.0, w - 20.0, ITEM_H, strong(11.0), p.dim)
@@ -721,7 +733,8 @@ fn draw_item(p: Palette, item: Item, i: u64, is_on: bool, w: f32, mut v: ui.View
             let x: f32 = 10.0
             if !item.key.is_empty() { x = std.num.max(put(mut v, item.key, x, 90.0, ITEM_H, mono(), p.accent) + 12.0, 44.0) }
             let end = put(mut v, item.name, x, (w - x) * (if item.detail.is_empty() { 1.0 } else { 0.62 }) - 10.0, ITEM_H, sans(12.5), p.text)
-            let _ = put(mut v, item.detail, end + 14.0, w - end - 28.0, ITEM_H, sans(11.5), p.dim)
+            let _ = put(mut v, item.detail, end + 14.0, w - end - 28.0 - hint_w, ITEM_H, sans(11.5), p.dim)
+            let _ = put(mut v, item.hint, w - hint_w, hint_w, ITEM_H, sans(11.5), p.muted)
             v.on_click(.Choose { at: i })
         }
     }
@@ -731,6 +744,13 @@ fn draw_item(p: Palette, item: Item, i: u64, is_on: bool, w: f32, mut v: ui.View
 /// What a sheet has to say. It wraps, since its end matters as much as its start.
 fn draw_note(mut v: ui.View<Msg>, p: Palette, b: ListBox, w: f32) {
     let s = v.style(ui.Style { font: sans(12.0), color: .Some(if b.is_error { p.danger } else { p.muted }) })
+    // jj points at a mistake in a revset with a caret below it.
+    if b.is_error && b.note.contains("\n") {
+        let lines = b.note.split("\n")
+        let ms = v.style(ui.Style { font: mono(), color: .Some(p.danger) })
+        for i in 0..std.num.min(lines.len(), 12) { v.text_box("note$i", jjevolved.preview.clean(lines[i]), .Fixed(w), .Hug, ms) }
+        return
+    }
     v.text_box("note", jjevolved.repository.terminal_text(b.note), .Fixed(w), .Hug, s)
 }
 
@@ -750,7 +770,31 @@ fn draw_sheet(a: App, t: Tab, mut v: ui.View<Msg>) {
         }
         .Review { review } => draw_review(a, t, review, mut v)
         .Describe { revision, .. } => draw_describe(a, t, revision, mut v)
+        .List { kind, title } => draw_list(a, t, kind, title, mut v)
     }
+}
+
+fn draw_list(a: App, t: Tab, kind: ListKind, title: str, mut v: ui.View<Msg>) {
+    let p = a.palette
+    let (wide, label, about): (f32, str, str) = match kind {
+        .Menu { has_keys: true, .. } => (640.0, "", "Press a key, or choose with the arrows and Enter.")
+        .Menu { .. } => (720.0, "Filter", "")
+        .Search => (760.0, "Description, ID, bookmark or tag", "Enter goes to the revision. ' and \" step through the others.")
+        .Targets { .. } => (760.0, "Description, ID, bookmark or revset", "")
+        .Revisions => (760.0, "", "")
+        .Revset => (760.0, "Revset", "Tab completes and Enter applies. Clear the field for the configured revset.")
+        .SetBookmark { .. } => (560.0, "Bookmark name", "A new name creates a bookmark. Tab takes one that exists.")
+        .Naming { .. } => (560.0, "Bookmark name", "")
+        .Themes => (360.0, "Filter", "")
+        .Commands => (720.0, "Search actions", "")
+    }
+    let w = std.num.min(wide, a.width - 74.0)
+    let s = open_sheet(a, w + 34.0, mut v)
+    heading(mut v, p, title)
+    if t.has_field() { field(mut v, p, "field", label, t.list.field, if kind is .Revset { mono() } else { sans(13.0) }, { move change => .Edited { change: move change } }) }
+    draw_items(a, t.list, w, mut v)
+    if !about.is_empty() { hint(mut v, "hint", about, p.dim) }
+    close_sheet(a, mut v, move s)
 }
 
 /// What a review does, in the app's own words.

@@ -139,6 +139,14 @@ fn Tab.refresh(mut t: Tab, now: u64) {
 }
 
 fn Tab.load(mut t: Tab, work: Work, limit: u64, now: u64) {
+    let revset: Option<str> = if t.revset.is_empty() { .None } else { .Some(t.revset.clone()) }
+    t.load_revset(work, revset, limit, now)
+}
+
+/// What a load has to read for the revisions shown from outside the revset.
+priv fn Tab.kept(t: Tab) -> jjevolved.app.Kept { jjevolved.app.Kept { around: if t.behind.is_some() { t.selection() } else { .None } } }
+
+fn Tab.load_revset(mut t: Tab, work: Work, move revset: Option<str>, limit: u64, now: u64) {
     t.request += 1
     t.is_busy = true
     t.is_checking = false
@@ -148,12 +156,12 @@ fn Tab.load(mut t: Tab, work: Work, limit: u64, now: u64) {
     // What a sheet says about a failed write stays.
     t.say(match work { .More => "Loading more history…", .AfterWrite | .AfterFailedWrite => "Refreshing…", _ => "Loading history…" }, false)
     let request = t.request
-    let revset: Option<str> = if t.revset.is_empty() { .None } else { .Some(t.revset.clone()) }
-    t.run(.Load { request, revset, limit, keep: jjevolved.app.Kept {} })
+    let keep = t.kept()
+    t.run(.Load { request, revset, limit, keep })
 }
 
 fn Tab.load_more(mut t: Tab, now: u64) {
-    if t.is_busy || !t.snapshot.has_more { return }
+    if t.is_busy || t.behind.is_some() || !t.snapshot.has_more { return }
     let limit = t.limit + std.num.max(PAGE, t.limit / 2)
     t.load(.More, limit, now)
 }
@@ -171,7 +179,8 @@ fn Tab.check(mut t: Tab, now: u64) {
     let revset = t.revset.clone()
     let limit = t.limit
     let seen = t.operation.clone()
-    t.run(.Check { request, revset, limit, seen, snapshot, keep: jjevolved.app.Kept {} })
+    let keep = t.kept()
+    t.run(.Check { request, revset, limit, seen, snapshot, keep })
 }
 
 /// Reads on before the end of what is loaded comes into view.
@@ -182,15 +191,17 @@ fn Tab.load_more_near_end(mut t: Tab, now: u64) {
 
 fn Tab.on_reply(mut t: Tab, move reply: jjevolved.app.Reply, now: u64) {
     match move reply {
-        .Loaded { request, revset, limit, operation, snapshot, bookmarks, .. } => {
+        .Loaded { request, revset, limit, operation, snapshot, bookmarks, found } => {
             if request != t.request { return }
             t.on_loaded(revset, limit, operation, move snapshot, bookmarks, now)
+            t.keep_around(found, now)
         }
         .Bookmarked { request, bookmarks } => {
             // Good for as long as no newer load has answered.
             if request > t.request || t.is_busy { return }
             t.labels = .Some(jjevolved.revisions.bookmark_labels(bookmarks))
             t.bookmarks = move bookmarks
+            t.completions.bookmarks = t.bookmarks.clone()
         }
         .Unchanged { request } => if request == t.request {
             t.is_checking = false
@@ -209,7 +220,7 @@ fn Tab.on_reply(mut t: Tab, move reply: jjevolved.app.Reply, now: u64) {
                 return
             }
             match t.work {
-                .Prepare | .PrepareNow | .Scope | .Read => return t.on_not_prepared(message)
+                .Prepare | .PrepareNow | .Scope | .Read | .Menu | .Reveal | .Navigate | .Revset => return t.on_not_prepared(message)
                 .AfterWrite => {
                     t.written = .None
                     t.hold("The operation succeeded, but reading the history again failed. Refresh, and don't repeat the action. $message", true)
@@ -227,6 +238,10 @@ fn Tab.on_reply(mut t: Tab, move reply: jjevolved.app.Reply, now: u64) {
             t.say("", false)
             t.show_text(if is_error { "The status couldn't be read" } else { "Working copy" }, text)
         }
+        .MenuAnswered { request, act } => if request == t.request { t.on_menu(act) }
+        .Revealed { request, around } => if request == t.request { t.on_revealed(move around, now) }
+        .Navigated { request, targets, .. } => if request == t.request { t.on_navigated(move targets, now) }
+        .SymbolsRead { symbols } => if symbols is .Some(read) { t.on_symbols(read) }
         .Written { failure, applied } => t.on_written(failure, applied, now)
         .Filed { request, revision, files } => {
             if request != t.files_request { return }
@@ -272,6 +287,7 @@ fn Tab.on_loaded(
     let was_checking = t.is_checking
     let before = t.selection()
     let offset = t.headings.get_cloned(t.selected) ?? 0
+    let is_changed = t.operation != operation
     if t.default_revset.is_none() { t.default_revset = .Some(revset.clone()) }
     t.revset = revset.clone()
     t.limit = limit
@@ -279,28 +295,41 @@ fn Tab.on_loaded(
     t.check_error = ""
     t.is_busy = false
     t.is_checking = false
-    let headings = Vec.filled(snapshot.revisions.len(), 0u64)
-    let i = snapshot.graph.len()
-    while i > 0 {
-        i -= 1
-        if snapshot.graph[i] is .Revision { rev, .. } && rev < headings.len() { headings[rev] = i }
+    // The view from outside the revset, if there is one, is put back by `keep_around`.
+    if t.behind is .Some(behind) {
+        before = behind.snapshot.revisions.get_cloned(behind.selected)
+        t.selected = behind.selected
+        t.scroll = behind.scroll
+        t.take_graph(behind.snapshot.clone())
+        offset = t.headings.get_cloned(t.selected) ?? 0
     }
     let selected: u64 = if before is .Some(old) { jjevolved.revisions.graph_recover(snapshot, old, t.selected) } else {
         snapshot.revisions.find_index({ r => r.is_working_copy }) ?? 0
     }
     t.selected = selected
     // The selection stays at its height on screen when rows came or went above it.
-    if !is_first && selected < headings.len() { t.scroll = std.num.max(0.0, t.scroll + (headings[selected].to_f32() - offset.to_f32()) * ROW_H) }
-    t.headings = headings
-    t.snapshot = move snapshot
+    t.take_graph(move snapshot)
+    if !is_first && selected < t.headings.len() { t.scroll = std.num.max(0.0, t.scroll + (t.headings[selected].to_f32() - offset.to_f32()) * ROW_H) }
     if bookmarks is .Some(all) {
         t.labels = .Some(jjevolved.revisions.bookmark_labels(all))
         t.bookmarks = all.clone()
     } else { t.labels = .None }
     if !was_checking || t.is_error { t.say("", false) }
     if is_first { t.reveal_selection() }
+    if work is .Revset && !was_checking {
+        t.recent = jjevolved.revisions.record_revset(t.recent, t.list.field.value)
+        t.query = ""
+        t.matches = []
+        t.close_all()
+        t.reveal_selection()
+    }
+    if is_changed { t.search_again() }
+    if t.behind.is_some() { return }
     if work is .AfterWrite && !was_checking { t.finish_written() }
-    if work is .AfterFailedWrite && !was_checking { t.follow_described() }
+    if work is .AfterFailedWrite && !was_checking {
+        t.follow_described()
+        t.follow_listed()
+    }
     // A diff's header names the bookmarks and the parents, which can change without the commit.
     let now_selected = t.selection()
     let is_same = before is .Some(x) && now_selected is .Some(y) && x.commit_id == y.commit_id && x.bookmarks == y.bookmarks
@@ -340,15 +369,41 @@ fn Tab.cancel(mut t: Tab) {
     if !t.notices.is_empty() { let _ = try t.notices.remove(0) } else if !(t.pane is .History) { t.pane = .History } else if t.is_error { t.say("", false) }
 }
 
-/// Selects the first parent, or the nearest child, that is loaded.
-fn Tab.go_near(mut t: Tab, is_parent: bool, now: u64) {
-    let .Some(from) = t.selection() else { return }
-    let found: Option<u64> = if is_parent {
-        t.snapshot.revisions.find_index({ r => !from.parents.is_empty() && r.commit_id == from.parents[0] })
-    } else {
-        t.snapshot.revisions.find_index({ r => r.parents.contains(from.commit_id) })
+
+fn Tab.take_graph(mut t: Tab, move snapshot: jjevolved.model.Snapshot) {
+    let headings = Vec.filled(snapshot.revisions.len(), 0u64)
+    let i = snapshot.graph.len()
+    while i > 0 {
+        i -= 1
+        if snapshot.graph[i] is .Revision { rev, .. } && rev < headings.len() { headings[rev] = i }
     }
-    if found is .Some(at) { return t.select(at, now) }
-    t.say(if is_parent { "The parent isn't in this revset." } else { "No child in this revset." }, false)
+    t.headings = headings
+    t.snapshot = move snapshot
 }
 
+/// After a load: revisions shown from outside the revset stay while the selected one exists. The graph behind them is new too.
+fn Tab.keep_around(mut t: Tab, move found: jjevolved.app.Found, now: u64) {
+    if t.behind.is_none() { return }
+    let snapshot = t.snapshot.clone()
+    let selected = t.selected
+    let scroll = t.scroll
+    if found.around is .Some(around) && t.written.is_none() && !(t.work is .Revset) {
+        t.behind = .Some(Behind { snapshot, selected, scroll })
+        t.show_around(around.clone(), now)
+        t.diff_of = ""
+        t.load_details()
+        if t.work is .AfterFailedWrite {
+            t.follow_described()
+            t.follow_listed()
+        }
+        return
+    }
+    t.leave_view()
+    if t.work is .AfterFailedWrite {
+        t.follow_described()
+        t.follow_listed()
+    }
+    if t.written.is_some() { t.finish_written() }
+    t.diff_of = ""
+    t.load_details()
+}
