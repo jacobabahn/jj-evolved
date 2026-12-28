@@ -30,6 +30,19 @@ priv fn State.drop_target(s: State, drag: Drag, col: u32, row: u32) -> Option<jj
     if r.commit_id == drag.revision.commit_id { .None } else { .Some(r) }
 }
 
+/// What dropping it on `target` would do, while it is dragged.
+pub fn drag_text(drag: Drag, target: Option<jjevolved.model.Revision>) -> str {
+    let what = if drag.bookmark is .Some(b) { "Move ${jjevolved.repository.terminal_text(b.name)}" } else { "Rebase ${change_start(drag.revision)} (only this change)" }
+    let where: str = if target is .Some(r) { change_start(r) } else { "choose another change" }
+    "$what → $where  release to preview  Esc cancel"
+}
+
+/// What is reviewed once it is dropped on `destination`.
+pub fn drop_action(drag: Drag, destination: jjevolved.model.Revision) -> jjevolved.model.Mutation {
+    if drag.bookmark is .Some(b) { return .BookmarkMove { name: b.name.clone(), revision: destination.clone() } }
+    .Rebase { rebase: jjevolved.model.Rebase { revision: drag.revision.clone(), destination: destination.clone(), descendants: false } }
+}
+
 /// Follows the mouse. The press also selects what is under it, elsewhere.
 pub fn State.on_drag(mut s: State, kind: u8, button: u8, col: u32, row: u32) {
     if kind == terminal.MOUSE_PRESS {
@@ -53,9 +66,7 @@ pub fn State.on_drag(mut s: State, kind: u8, button: u8, col: u32, row: u32) {
             drag.is_error = s.is_error
         }
         let target = s.drop_target(drag, col, row)
-        let what = if drag.bookmark is .Some(b) { "Move ${jjevolved.repository.terminal_text(b.name)}" } else { "Rebase ${change_start(drag.revision)} (only this change)" }
-        let where: str = if target is .Some(r) { change_start(r) } else { "choose another change" }
-        s.message = "$what → $where  release to preview  Esc cancel"
+        s.message = drag_text(drag, target)
         s.is_error = false
         s.graph.drag = .Some(jjevolved.revisions.Dragged {
             commit_id: drag.revision.commit_id.clone(), bookmark: drag.bookmark.clone(), drop: if target is .Some(r) { r.commit_id.clone() } else { "" }
@@ -68,8 +79,7 @@ pub fn State.on_drag(mut s: State, kind: u8, button: u8, col: u32, row: u32) {
     let _ = s.cancel_drag()
     if !drag.is_moving { return }
     let .Some(destination) = target else { return }
-    if drag.bookmark is .Some(b) { return s.prepare(.BookmarkMove { name: b.name.clone(), revision: destination }) }
-    s.prepare(.Rebase { rebase: jjevolved.model.Rebase { revision: drag.revision.clone(), destination, descendants: false } })
+    s.prepare(drop_action(drag, destination))
 }
 
 /// Lets go of what is dragged where it was. False when nothing had been moved.

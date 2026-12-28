@@ -22,6 +22,19 @@ fn SplitChoice.new(revision: jjevolved.model.Revision, files: Vec<jjevolved.mode
     SplitChoice { revision: revision.clone(), files: files.clone(), chosen: ticked, label: label.clone() }
 }
 
+/// Ticks file `at` or takes its tick away.
+pub fn SplitChoice.toggle(mut c: SplitChoice, at: u64) {
+    if at >= c.files.len() { return }
+    let path = c.files[at].path.clone()
+    if c.chosen.contains(path) { c.chosen.retain { p => p != path } } else { c.chosen.push(path) }
+}
+
+/// Why it can't go on with the files that are ticked.
+pub fn SplitChoice.refusal(c: SplitChoice) -> Option<str> {
+    if c.chosen.is_empty() { return .Some("Select at least one file.") }
+    if c.chosen.len() == c.files.len() { .Some("Leave at least one file for the second change.") } else { .None }
+}
+
 priv fn split_file_name(c: SplitChoice, at: u64) -> str {
     let f = c.files[at]
     "${if c.chosen.contains(f.path) { "[x]" } else { "[ ]" }} ${jjevolved.model.status_letter(f.status)} ${jjevolved.repository.shown_path(f.path)}"
@@ -34,7 +47,7 @@ priv fn split_continue(c: SplitChoice) -> (str, str) {
     ("$CONTINUE with $n ${if n == 1 { "file" } else { "files" }}", "Describe the first change, which gets these files")
 }
 
-fn split_menu(c: SplitChoice) -> MenuAct {
+pub fn split_menu(c: SplitChoice) -> MenuAct {
     let title = if c.label.is_empty() { "Split files" } else { "Split files · ${c.label}" }
     if c.files.len() < 2 { return .Notice { title, text: "This change has fewer than two changed files, so there is nothing to split off by file. Split in diff editor, in the action menu, can split inside a file." } }
     let entries: Vec<Entry> = []
@@ -65,8 +78,7 @@ fn State.choose_split_files(mut s: State, choice: SplitChoice) {
 fn State.tick_file(mut s: State, at: u64) {
     let .Some(c) = s.split.clone() else { return }
     if at >= c.files.len() { return }
-    let path = c.files[at].path.clone()
-    if c.chosen.contains(path) { c.chosen.retain { p => p != path } } else { c.chosen.push(path) }
+    c.toggle(at)
     s.menu.rows[at].name = split_file_name(c, at)
     let last = s.menu.rows.len() - 1
     let (name, description) = split_continue(c)
@@ -80,8 +92,7 @@ fn State.tick_file(mut s: State, at: u64) {
 
 fn State.accept_split_files(mut s: State) {
     let .Some(c) = s.split.clone() else { return }
-    if c.chosen.is_empty() { return s.report("Select at least one file.", true) }
-    if c.chosen.len() == c.files.len() { return s.report("Leave at least one file for the second change.", true) }
+    if c.refusal() is .Some(why) { return s.report(why, true) }
     s.leave_level()
     s.open_naming(Naming { goal: .SplitFirst }, c.description)
 }
@@ -90,20 +101,26 @@ fn State.accept_split_files(mut s: State) {
 fn State.accept_split_first(mut s: State, description: str) {
     let .Some(c) = s.split.clone() else { return }
     c.description = description.clone()
+    s.split = .Some(c.clone())
+    s.act(second_menu(c))
+}
+
+/// Asks what becomes of the description there was, which the second change can keep.
+pub fn second_menu(c: SplitChoice) -> MenuAct {
     let text = c.revision.description.trim().clone()
     let entries: Vec<Entry> = [
         Entry { name: "Keep original description", description: if text.is_empty() { "(no description)" } else { draw_first_line(text) }, does: .Confirm { action: split_action(c, .None) } }
         Entry { name: "Edit second description", description: "Enter a replacement description", does: .AskSecond { text: if text.contains("\n") { "" } else { text } } }
     ]
-    s.split = .Some(c)
-    s.act(open("Second change description", entries))
+    open("Second change description", entries)
 }
 
 fn State.accept_split_second(mut s: State, description: str) {
     if s.split.clone() is .Some(c) { s.prepare(split_action(c, .Some(description.clone()))) }
 }
 
-priv fn split_action(c: SplitChoice, move second: Option<str>) -> jjevolved.model.Mutation {
+/// The split that was put together. Without `second` the second change keeps the description there was.
+pub fn split_action(c: SplitChoice, move second: Option<str>) -> jjevolved.model.Mutation {
     .Split { revision: c.revision.clone(), files: c.chosen.clone(), description: c.description.clone(), second }
 }
 
