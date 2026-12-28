@@ -384,6 +384,29 @@ priv fn Editor.move_rows(mut e: Editor, by: i64) {
     e.go(at)
 }
 
+/// The rows in view as they are drawn, and the caret's row among them and its column.
+pub fn Editor.shown(e: Editor) -> (Vec<str>, u64, u64) {
+    let out: Vec<str> = []
+    for i in e.top..std.num.min(e.rows.len(), e.top + e.text_rows()) { out.push(jjevolved.preview.drawn(e.text, e.rows[i].start, e.rows[i].end, e.width_method)) }
+    let (row, col) = e.caret_cell()
+    (out, row - e.top, col)
+}
+
+/// Puts the caret on row `row` of those in view, at column `col` or the row's end.
+pub fn Editor.place(mut e: Editor, row: u64, col: u64) {
+    e.goal = .Some(col)
+    let (at, _) = e.caret_cell()
+    e.move_rows(std.num.min(e.top + row, e.rows.len() - 1).to_i64() - at.to_i64())
+    e.goal = .None
+}
+
+/// Moves the caret by rows, as the wheel does.
+pub fn Editor.scroll_by(mut e: Editor, rows: i64) {
+    let (at, _) = e.caret_cell()
+    let last = e.rows.len().to_i64() - 1
+    e.move_rows(std.num.clamp(at.to_i64() + rows, 0, last) - at.to_i64())
+}
+
 /// Draws the rows in view, with the terminal's own cursor as the caret. It fills `width` x `height`.
 pub fn Editor.draw<Msg>(e: Editor, mut v: tui.View<Msg>, theme: jjevolved.ui.Theme) {
     if e.width == 0 || e.height == 0 { return }
