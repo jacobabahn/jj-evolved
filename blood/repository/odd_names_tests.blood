@@ -129,3 +129,10 @@ test "a diff that lacks a file with such a name isn't shown" {
     let said = try { quote_names("diff --git a/a b/a\nnew file mode 100644\n", [odd])? } catch { jjevolved.model.JjError { message } => message }
     assert said.starts_with("This diff can't be shown safely")
 }
+
+test "a renamed file that another commit deletes has its name quoted on every line" {
+    let odd = [OddFile { path: "a\nb", source: "plain", status: "renamed" }]
+    let (text, found) = with_quoted_names("diff --git a/a\nb b/a\nb\ndeleted file mode 100644\nindex 408120b75a..0000000000\n--- a/a\nb\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-x\n", odd)
+    assert found == 1
+    assert text == "diff --git \"a/a\\nb\" \"b/a\\nb\"\ndeleted file mode 100644\nindex 408120b75a..0000000000\n--- \"a/a\\nb\"\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-x\n"
+}

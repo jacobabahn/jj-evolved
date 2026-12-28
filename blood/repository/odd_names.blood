@@ -75,12 +75,14 @@ priv fn with_quoted_names(diff: str, files: [OddFile]) -> (str, u64) {
     // A line is copied up to its end each time, so what a name adds is only ever looked at as a part of that name.
     while at < n {
         let file: Option<u64> = .None
+        let has_own_name = false
         let header: (str, str) = ("", "")
         if starts_at(bytes, at, "diff --git ") {
             for i in 0..headers.len() {
                 // One name can be the start of another.
                 if headers[i].0.len() > header.0.len() && is_line_at(bytes, at, headers[i].0) {
                     file = .Some(i / 2)
+                    has_own_name = i % 2 == 1
                     header = headers[i].clone()
                 }
             }
@@ -90,7 +92,9 @@ priv fn with_quoted_names(diff: str, files: [OddFile]) -> (str, u64) {
             is_found[i] = true
             out.push_str(header.1)
             at = push_line_end(mut out, bytes, at + header.0.len())
-            at = push_header(mut out, bytes, at, name_lines(files[i]))
+            // One commit can rename a file that another one deletes, so its other lines go by the names in this one.
+            let f = if has_own_name { OddFile { path: files[i].path.clone(), source: files[i].path.clone(), status: files[i].status.clone() } } else { files[i].clone() }
+            at = push_header(mut out, bytes, at, name_lines(f))
         } else {
             at = push_line(mut out, bytes, at)
         }
