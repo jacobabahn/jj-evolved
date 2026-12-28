@@ -12,8 +12,8 @@ priv fn disk_changes(root: str, operation_id: str, result: str) -> jjevolved.mod
 priv fn undo_changes(root: str, operation_id: str, result: str) -> jjevolved.model.DiskChanges needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
     let commands = disk_commands(operation_id, result)
     // jj records both itself. The description says "snapshot" too, but it's text.
-    commands.push(["--ignore-working-copy", "--at-op", operation_id.clone(), "op", "log", "--no-graph", "--limit", "1"
-        "-T", "\"[\" ++ json(self.id()) ++ \",\" ++ json(stringify(self.snapshot())) ++ \",\" ++ json(self.workspace_name()) ++ \"]\""])
+    commands.push(unwrapped(["--ignore-working-copy", "--at-op", operation_id.clone(), "op", "log", "--no-graph", "--limit", "1"
+        "-T", "\"[\" ++ json(self.id()) ++ \",\" ++ json(stringify(self.snapshot())) ++ \",\" ++ json(self.workspace_name()) ++ \"]\""]))
     commands.push(["--ignore-working-copy", "--at-op", operation_id.clone(), "workspace", "list"
         "-T", "if(self.current_workspace(), json(stringify(self.name() ++ \"@\")))"])
     let out = run_all(root, commands)?

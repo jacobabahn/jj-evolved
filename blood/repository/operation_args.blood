@@ -4,7 +4,7 @@ namespace jjevolved.repository
 /// description for a command to clean up: both can contain an exact copy.
 priv fn readable_operation(root: str, id: str, shown: str) -> str needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
     if !shown.contains("'--config=jje.write=") { return shown.clone() }
-    let args = run(root, ["--ignore-working-copy", "--at-op", id.clone(), "op", "log", "--no-graph", "-n1", "-T", "self.attributes()"])?
+    let args = run_log(root, ["--ignore-working-copy", "--at-op", id.clone(), "op", "log", "--no-graph", "-n1", "-T", "self.attributes()"])?
     let readable = readable_args(args)
     if readable == args { return shown.clone() }
     let pos = shown.find("\nargs: ") ?? return shown.clone()

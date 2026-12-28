@@ -37,7 +37,7 @@ priv fn jj_diff(root: str, commit_id: str, paths: [str], is_stale: () -> bool) -
 
 /// The description exactly as it is stored. The one in a `Revision` is cleaned for showing.
 priv fn full_description(root: str, commit_id: str) -> str needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
-    let output = run(root, ["--ignore-working-copy", "--at-op=@", "log", "--no-graph", "-r", commit_id.clone(), "-T", "json(description)"])?
+    let output = run_log(root, ["--ignore-working-copy", "--at-op=@", "log", "--no-graph", "-r", commit_id.clone(), "-T", "json(description)"])?
     std.json.decode<str>(output) catch { std.json.Bad { .. } => fail jj_error("Unexpected jj template field.") }
 }
 

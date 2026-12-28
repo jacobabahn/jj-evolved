@@ -176,7 +176,7 @@ priv fn alias_name(path: str) -> str {
 pub fn status(root: str) -> str needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
     let text = run(root, ["status"])?
     let odd = parse_odd_files(run(root, odd_files_args("@"))?)?
-    let listed = run(root, ["--ignore-working-copy", "log", "--no-graph", "-r", "@", "-T", "json(self.conflicted_files().map(|f| f.path()))"])?
+    let listed = run_log(root, ["--ignore-working-copy", "log", "--no-graph", "-r", "@", "-T", "json(self.conflicted_files().map(|f| f.path()))"])?
     let conflicts = std.json.decode<Vec<str>>(listed) catch {
         std.json.Bad { .. } => fail jj_error("Unexpected jj file record.")
     }

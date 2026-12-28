@@ -8,7 +8,7 @@ priv struct OperationRecord { id: str, description: str, time: str, current: boo
 pub fn operations(root: str, limit: u64) -> Vec<jjevolved.model.Operation> needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
     let template = "'{\"id\":' ++ json(id) ++ ',\"description\":' ++ json(description) ++ ',\"time\":' ++ json(time.end().ago()) ++ ',\"current\":' ++ json(current_operation) ++ '}\n'"
     let found: Vec<jjevolved.model.Operation> = []
-    for line in run(root, ["--ignore-working-copy", "--at-op=@", "op", "log", "--no-graph", "--limit", "$limit", "-T", template])?.split("\n") {
+    for line in run_log(root, ["--ignore-working-copy", "--at-op=@", "op", "log", "--no-graph", "--limit", "$limit", "-T", template])?.split("\n") {
         if line.is_empty() { continue }
         let o = std.json.decode<OperationRecord>(line) catch { std.json.Bad { .. } => fail jj_error("Unexpected jj template record.") }
         if o.id.len() != 128 || !is_hex(o.id) { fail jj_error("Unexpected jj template record.") }
@@ -80,7 +80,7 @@ pub fn version_text(root: str, version: jjevolved.model.Version, operation_id: s
     let names = entry.clone()
     let files = ODD_FILES_OF_COMMIT
     names.append_move(["-T", "${files.replace("self.diff()", "self.commit().diff()")} ++ self.predecessors().map(|p| ${files.replace("self.diff()", "p.diff()")}).join('')"])
-    let odd = parse_odd_files(run(root, names)?)?
+    let odd = parse_odd_files(run_log(root, names)?)?
     let head = "${whole_description(version.description)}\n\nCommit ${version.commit_id}\n${quoted(version.operation)}\n${version.time}\n\nChanges introduced in this version:\n"
     if has_line_breaks(odd) { return terminal_text("$head${hidden_changes(odd)}") }
     entry.append_move(["--git", "--patch", "-T", "\"\""])

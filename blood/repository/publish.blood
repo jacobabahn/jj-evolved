@@ -161,7 +161,7 @@ priv fn pushable_on(commit_id: str, bookmarks: [jjevolved.model.Bookmark]) -> Ve
 pub fn generated_bookmark_name(root: str, revision: jjevolved.model.Revision) -> str needs { std.sys.Process, std.sys.Env } {
     let template = run(root, ["--ignore-working-copy", "config", "get", "templates.git_push_bookmark"]) ?? ""
     if template.trim().is_empty() { return "" }
-    (run(root, ["--ignore-working-copy", "log", "--no-graph", "-r", revision.commit_id.clone(), "-T", template.trim()]) ?? "").trim()
+    (run_log(root, ["--ignore-working-copy", "log", "--no-graph", "-r", revision.commit_id.clone(), "-T", template.trim()]) ?? "").trim()
 }
 
 /// What `jj rebase -b REVISION -d 'trunk()'` would do, as a rebase with descendants, or why it can't or needn't.
