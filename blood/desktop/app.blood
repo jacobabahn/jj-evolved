@@ -13,6 +13,9 @@ pub fn App.new(prefs: PrefsFile, paths: Vec<str>, now: u64) -> App {
 /// An Enter in a field this soon after another one may be the same key, still down.
 const ENTER_NS: u64 = 700_000_000
 
+/// How many rows of a list are shown at a time.
+pub fn App.list_rows(a: App) -> u64 { std.num.clamp(((a.height - 236.0) / ITEM_H).to_u64(), 3, LIST_ROWS) }
+
 /// Whether there is a tab to show.
 pub fn App.has_tab(a: App) -> bool { a.at < a.tabs.len() }
 
@@ -285,7 +288,7 @@ fn App.show_tab(mut a: App, at: u64) {
 }
 
 fn App.on_wheel(mut a: App, pane: Pane, dx: f32, dy: f32, now: u64) {
-    if a.is_opening { a.list.scroll = clamp_scroll(a.list.scroll + dy, a.list.items.len().to_f32() * ITEM_H, LIST_ROWS.to_f32() * ITEM_H) }
+    if a.is_opening { a.list.scroll = clamp_scroll(a.list.scroll + dy, a.list.items.len().to_f32() * ITEM_H, a.list_rows().to_f32() * ITEM_H) }
     if a.is_opening || !a.has_tab() { return }
     match pane {
         .History => {
@@ -298,7 +301,7 @@ fn App.on_wheel(mut a: App, pane: Pane, dx: f32, dy: f32, now: u64) {
             a.tabs[a.at].diff_scroll += dy
             if !a.prefs.is_wrapped { a.tabs[a.at].diff_x = std.num.max(0.0, a.tabs[a.at].diff_x + dx) }
         }
-        .Sheet => if a.tabs[a.at].sheet is .List { .. } { a.tabs[a.at].list.scroll = clamp_scroll(a.tabs[a.at].list.scroll + dy, a.tabs[a.at].list.items.len().to_f32() * ITEM_H, LIST_ROWS.to_f32() * ITEM_H) } else if a.tabs[a.at].sheet is .Describe { .. } { a.tabs[a.at].draft.scroll_by((dy / LINE_H).to_i64()) } else { a.tabs[a.at].page_scroll += dy }
+        .Sheet => if a.tabs[a.at].sheet is .List { .. } { a.tabs[a.at].list.scroll = clamp_scroll(a.tabs[a.at].list.scroll + dy, a.tabs[a.at].list.items.len().to_f32() * ITEM_H, a.list_rows().to_f32() * ITEM_H) } else if a.tabs[a.at].sheet is .Describe { .. } { a.tabs[a.at].draft.scroll_by((dy / LINE_H).to_i64()) } else { a.tabs[a.at].page_scroll += dy }
     }
 }
 
@@ -341,6 +344,7 @@ fn App.on_key(mut a: App, key: ui.KeyIn, mods: ui.Mods, is_repeat: bool, now: u6
     match key {
         .Enter => if !is_repeat { a.act(if is_choosing { .ChooseHere } else { .Describe }, now) }
         .Tab => if !is_repeat { a.act(.ToggleScope, now) }
+        .Space => if !is_repeat { a.act(.Commands, now) }
         .Down => if is_files { a.tabs[a.at].step_file(true) } else { a.tabs[a.at].move_by(1, now) }
         .Up => if is_files { a.tabs[a.at].step_file(false) } else { a.tabs[a.at].move_by(-1, now) }
         .Right => a.act(.ShowFiles, now)
@@ -397,7 +401,6 @@ fn App.on_text(mut a: App, text: str, is_held: bool, now: u64) {
         "L" => if !is_held { a.act(.Filter, now) }
         "t" => if !is_held { a.act(.Themes, now) }
         "?" => if !is_held { a.act(.Shortcuts, now) }
-        " " => if !is_held { a.act(.Commands, now) }
         _ => {}
     }
 }
@@ -472,7 +475,7 @@ fn App.settle(mut a: App) {
         let page_h = std.num.max(LINE_H * 4.0, a.height - 230.0)
         let page_code = page_w - gutter_width(gutter_digits(a.tabs[a.at].page), a.char_w) - 14.0
         a.tabs[a.at].view = View {
-            body_h: l.body_h, files_h: l.files_h, diff_h: l.diff_h, cols: l.cols, is_wrapped, page_w, page_h
+            body_h: l.body_h, files_h: l.files_h, diff_h: l.diff_h, cols: l.cols, is_wrapped, page_w, page_h, list_rows: a.list_rows()
             page_cols: std.num.max(20, (page_code / a.char_w).to_u64())
         }
         if a.tabs[a.at].sheet is .Describe { .. } { a.tabs[a.at].draft.resize((page_w / a.char_w).to_u64().to_u16() - 3, (page_h * 0.7 / LINE_H).to_u64().to_u16()) }
@@ -488,6 +491,7 @@ priv fn App.change(mut a: App, act: Act) {
         .New => a.tabs[a.at].start_new()
         .Edit => a.tabs[a.at].start_edit()
         .Describe => {
+            a.is_leaving = false
             a.tabs[a.at].start_describe()
             a.wants_focus = true
         }
@@ -617,6 +621,7 @@ priv fn App.on_editor_key(mut a: App, key: ui.KeyIn, mods: ui.Mods, now: u64) {
 /// Text from the clipboard, for the description.
 pub fn App.on_paste(mut a: App, text: str) {
     if !a.has_tab() || !(a.tabs[a.at].sheet is .Describe { .. }) || a.tabs[a.at].is_busy { return }
+    a.is_leaving = false
     a.tabs[a.at].keep_writing()
     if a.tabs[a.at].draft.paste(text) { a.tabs[a.at].tell(jjevolved.history.PASTE_DROPS_NOTE, false) }
 }

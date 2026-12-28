@@ -309,7 +309,9 @@ fn Tab.on_loaded(
     t.selected = selected
     // The selection stays at its height on screen when rows came or went above it.
     t.take_graph(move snapshot)
-    if !is_first && selected < t.headings.len() { t.scroll = std.num.max(0.0, t.scroll + (t.headings[selected].to_f32() - offset.to_f32()) * ROW_H) }
+    // At the very top, new rows are to be seen instead.
+    if t.scroll < 1.0 { t.reveal_selection() }
+    else if !is_first && selected < t.headings.len() { t.scroll = std.num.max(0.0, t.scroll + (t.headings[selected].to_f32() - offset.to_f32()) * ROW_H) }
     if bookmarks is .Some(all) {
         t.labels = .Some(jjevolved.revisions.bookmark_labels(all))
         t.bookmarks = all.clone()

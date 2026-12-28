@@ -121,7 +121,7 @@ fn Tab.reopen_list(mut t: Tab) -> bool {
 
 fn Tab.reveal_item(mut t: Tab) {
     if t.list.at == NO_ROW { return }
-    let height = std.num.min(t.list.items.len(), LIST_ROWS).to_f32() * ITEM_H
+    let height = std.num.min(t.list.items.len(), t.view.list_rows).to_f32() * ITEM_H
     t.list.scroll = reveal(t.list.scroll, t.list.at.to_f32() * ITEM_H, ITEM_H, height)
 }
 
@@ -143,6 +143,8 @@ fn Tab.step_list(mut t: Tab, by: i64) {
     if t.is_busy { return }
     match t.sheet {
         .List { kind: .Revset, .. } => {
+            t.list.note = ""
+            t.list.is_error = false
             if t.completions.next(by < 0) is .Some((text, caret)) { t.take_completion(text, caret) }
         }
         .List { kind: .SetBookmark { .. }, .. } => {
@@ -300,7 +302,9 @@ fn Tab.on_found(mut t: Tab, request: u64, move matches: Vec<jjevolved.model.Revi
     let count = matches.len()
     t.found = move matches
     t.list_found()
-    if !error.is_empty() { t.tell(error, true) }
+    // Why the last try failed stays until something else is typed.
+    if t.list.is_error {}
+    else if !error.is_empty() { t.tell(error, true) }
     else if kind is .Search { t.tell(if query.is_empty() { "Type a description, an ID, a bookmark or a tag." } else { jjevolved.revisions.search_position(query, t.found, "") }, false) }
     else { t.tell(jjevolved.revisions.destination_count(count), count == 0 && is_last) }
     if is_last { t.end_finding(now) }
@@ -318,7 +322,7 @@ fn Tab.on_resolved(mut t: Tab, request: u64, resolution: jjevolved.model.Resolut
         t.found = rest
         t.list_found()
     }
-    t.tell(text, false)
+    if !t.list.is_error { t.tell(text, false) }
     t.end_finding(now)
 }
 

@@ -347,6 +347,7 @@ pub struct View {
     pub page_h: f32 = 400.0
     pub page_w: f32 = 800.0
     pub page_cols: u64 = 100
+    pub list_rows: u64 = LIST_ROWS
 }
 
 /// The sizes everything is drawn with, which scrolling needs too.

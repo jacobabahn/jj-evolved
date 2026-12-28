@@ -397,6 +397,20 @@ test "a fetch can be stopped, and what a sync fetched is kept when its rebase is
     assert a.tabs[0].message.contains("Fetched from origin") && writes_asked(a) == 1
 }
 
+test "new revisions show at the top, and a view further down stays where it is" {
+    let a = sample_app(60)
+    a.on_letter(Letter { tab: 1, news: .Reply { reply: .Failed { request: 0, message: "" } } }, 0)
+    a.on(.Tick, 3 * SECOND)
+    a.on_letter(sample_loaded(a.tabs[0].request, 61, "op2"), 3 * SECOND)
+    assert a.tabs[0].scroll == 0.0
+    a.on(.SelectRevision { at: 40 }, 4 * SECOND)
+    let scroll = a.tabs[0].scroll
+    assert scroll > 0.0
+    a.on(.Tick, 6 * SECOND)
+    a.on_letter(sample_loaded(a.tabs[0].request, 62, "op3"), 6 * SECOND)
+    assert a.tabs[0].scroll == scroll
+}
+
 test "a new bookmark is made at once, and moving one is reviewed" {
     let a = sample_app(5)
     a.tabs[0].bookmarks = [jjevolved.model.Bookmark { name: "main", remote: "", targets: [sample_revision(3).commit_id.clone()], is_tracked: false, has_conflict: false }]
@@ -412,4 +426,40 @@ test "a new bookmark is made at once, and moving one is reviewed" {
     assert a.tabs[0].list.field.value == "main"
     field_key(mut a, .Enter, 3 * SECOND)
     assert a.tabs[0].work is .Prepare
+}
+
+test "a theme is shown while it is chosen, kept with Enter and dropped with Escape" {
+    let a = sample_app(5)
+    press(mut a, "t", 0)
+    field_key(mut a, .Down, 0)
+    assert !a.palette.is_dark && a.prefs.theme == "dark"
+    field_key(mut a, .Escape, SECOND)
+    assert a.palette.is_dark
+    press(mut a, "t", 2 * SECOND)
+    field_key(mut a, .Down, 2 * SECOND)
+    field_key(mut a, .Enter, 3 * SECOND)
+    assert a.prefs.theme == "light" && !a.palette.is_dark && a.tabs[0].sheet is .Nothing
+}
+
+test "the action search runs what it finds, and lists every shortcut" {
+    let a = sample_app(5)
+    press_key(mut a, .Space, 0)
+    fill(mut a, "abandon", 0)
+    field_key(mut a, .Enter, SECOND)
+    assert a.tabs[0].work is .Prepare
+    let help = shortcut_text()
+    for (_, key, name, _) in COMMANDS { if !key.is_empty() { assert help.contains(shown_key(key)) && help.contains(name) } }
+}
+
+test "every sheet fits in the smallest window" {
+    for key in ["/", "L", "B", "t", "?"] {
+        let a = sample_app(5)
+        a.on(.Resized { info: ui.WindowInfo { w: 720.0, h: 420.0, focused: true } }, 0)
+        press(mut a, key, 0)
+        assert !(a.tabs[0].sheet is .Nothing)
+        let w = drawn(a)
+        let .Some(r) = w.rect_of(ui.key("root").child("sheet").child("panel")) else { assert false; return }
+        assert r.x >= 0.0 && r.x + r.w <= 720.0 && r.y >= 0.0
+        assert r.y + r.h <= 420.0
+    }
 }

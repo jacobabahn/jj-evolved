@@ -702,7 +702,7 @@ fn draw_opening(a: App, mut v: ui.View<Msg>) {
 }
 
 const ITEM_H: f32 = 28.0
-/// How many rows of a list are shown at a time.
+/// The most rows of a list shown at a time.
 pub const LIST_ROWS: u64 = 13
 
 /// The note and the rows of a list.
@@ -711,7 +711,7 @@ fn draw_items(a: App, b: ListBox, w: f32, mut v: ui.View<Msg>) {
     if !b.note.is_empty() { draw_note(mut v, p, b, w) }
     let n = b.items.len()
     if n == 0 { return }
-    let height = std.num.min(n, LIST_ROWS).to_f32() * ITEM_H
+    let height = std.num.min(n, if b.is_error && b.note.contains("\n") { std.num.max(1, a.list_rows().saturating_sub(7)) } else { a.list_rows() }).to_f32() * ITEM_H
     let at = shown(n, ITEM_H, b.scroll, height)
     let s = v.style(ui.Style { clip_children: true })
     v.stack("items", ui.Box { w: .Fixed(w), h: .Fixed(height), style: s }) { mut v =>
