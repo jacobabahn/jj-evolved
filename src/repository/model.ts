@@ -165,7 +165,7 @@ export interface EvolutionEntry { commitId: string; description: string; operati
 export interface EvolutionPage { operationId: string; entries: EvolutionEntry[]; hasMore: boolean }
 
 export function label(revision: Revision): string {
-  return `${shortChangeId(revision)} / ${revision.commitId.slice(0, 12)} ${revision.description.trim() || "(no description)"}`;
+  return `${shortChangeId(revision)} / ${revision.commitId.slice(0, 12)} ${revision.description.trim().split(/[\r\n]/)[0] || "(no description)"}`;
 }
 
 /** The review's line for where a rebase puts its changes, naming every boundary in full. */
@@ -180,4 +180,9 @@ export function rebaseTargetSummary(action: RebaseMutation): string {
 
 export function rebaseScopeSummary(revisions: Revision[]): string {
   return `● Will rebase ${revisions.length} changes, including the source:\n${revisions.map(revision => "● " + label(revision)).join("\n")}`;
+}
+
+/** Thrown for a write that happened, so callers must refresh and must not offer it again. */
+export class CompletedWithWarning extends Error {
+  constructor(message: string) { super(message); this.name = "CompletedWithWarning"; }
 }

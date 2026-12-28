@@ -45,7 +45,7 @@ export function mutationArgs(action: Mutation): string[] {
     case "git-push": args = ["git", "push", "--remote", exactName(action.remote), "--bookmark", exactName(action.name)]; break;
     case "bookmark-track":
     case "bookmark-untrack": args = ["bookmark", action.kind === "bookmark-track" ? "track" : "untrack", "--remote", exactName(action.remote), "--", exactName(action.name)]; break;
-    case "describe": args = ["describe", action.revision.commitId, "--message", action.description]; break;
+    case "describe": args = ["describe", action.revision.commitId, `--message=${action.description}`]; break;
     case "new": args = ["new", action.parent.commitId]; break;
     case "edit": args = ["edit", action.revision.commitId]; break;
     case "absorb": args = ["absorb", "--from", action.revision.commitId, ...(action.files?.length ? ["--", ...action.files.map(literalPath)] : [])]; break;
@@ -53,8 +53,10 @@ export function mutationArgs(action: Mutation): string[] {
     case "rebase":
     case "squash": args = action.kind === "rebase"
       ? ["rebase", action.descendants ? "--source" : "--revisions", action.revision.commitId, ...rebaseTargetArgs(action)]
-      : ["squash", "--from", action.revision.commitId, "--into", action.destination.commitId, "--message", action.description, "--", ...action.files.map(literalPath)]; break;
-    case "split": args = ["split", "--revision", action.revision.commitId, "--message", action.description, "--", ...action.files.map(literalPath)]; break;
+      : ["squash", "--from", action.revision.commitId, "--into", action.destination.commitId,
+        // The message jj already has, byte for byte, unless it was edited.
+        action.description === action.destination.description ? "--use-destination-message" : `--message=${action.description}`, "--", ...action.files.map(literalPath)]; break;
+    case "split": args = ["split", "--revision", action.revision.commitId, `--message=${action.description}`, "--", ...action.files.map(literalPath)]; break;
     case "restore-files":
       // Without paths jj would restore every file, so an empty list is refused rather than passed on.
       if (!action.files.length) throw new Error("Choose at least one file to restore.");

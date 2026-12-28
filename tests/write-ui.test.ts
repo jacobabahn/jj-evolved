@@ -1,4 +1,6 @@
 import { expect, test } from "bun:test";
+import { chmod } from "node:fs/promises";
+import { join } from "node:path";
 import { withUiFixture } from "../tooling/ui";
 
 test("holding Enter opens a review but doesn't apply it; a press of its own does", () => withUiFixture("held-enter", async ui => {
@@ -18,3 +20,16 @@ test("holding Enter opens a review but doesn't apply it; a press of its own does
   expect(ui.screen.captureCharFrame()).not.toContain("Review before applying");
   expect(await ui.repo.operationId()).not.toBe(before);
 }, { reviewPauseMs: 500 }), 15_000);
+
+test("a description changed elsewhere while the external editor is open is reported in the app", () => withUiFixture("editor-gap", async ui => {
+  const editor = join(ui.f.path, "..", `gap-editor-${process.pid}.sh`);
+  await Bun.write(editor, `#!/bin/sh\njj --repository '${ui.f.path}' describe -m Theirs >/dev/null 2>&1\necho Mine > "$1"\n`);
+  await chmod(editor, 0o755);
+  try {
+    await ui.f.jj("config", "set", "--repo", "ui.editor", JSON.stringify([editor]));
+    ui.key("D");
+    await ui.until("The action was applied, but");
+    await ui.settled();
+    expect(ui.screen.captureCharFrame()).toContain("The action was applied, but");
+  } finally { await Bun.file(editor).delete(); }
+}), 15_000);

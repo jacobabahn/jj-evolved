@@ -1158,6 +1158,8 @@ export function createApp(renderer: CliRenderer, repository: Repository, theme: 
     }
     if (outcome.kind !== "applied" || stopped) return;
     closePrompt();
+    // Also skips the next step, such as the rebase after a fetch, which was planned for the reviewed state.
+    if (outcome.warning) throw new Error(outcome.refreshError ? `${outcome.warning}\nRefreshing failed too: ${outcome.refreshError}` : outcome.warning);
     if (outcome.refreshError) {
       const retry = bindings.refresh.length ? `Press ${keyLabel(bindings, "refresh", true)}; do not repeat the action.` : "Do not repeat the action.";
       throw new Error(`Operation succeeded, but refresh failed. ${retry} ${outcome.refreshError}`);

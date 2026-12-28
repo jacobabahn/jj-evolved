@@ -329,7 +329,8 @@ export class HistoryForm extends ActionOverlay {
     if (this.mode.kind === "description") {
       if (this.draft.kind === "squash" && (key.name === "return" || key.ctrl && key.name === "d")) {
         key.preventDefault();
-        this.draft.keepDescription = key.ctrl;
+        // The field opens empty on the destination's own text, so an empty one left as it was keeps that text.
+        this.draft.keepDescription = key.ctrl || this.draft.keepDescription && !this.input.value;
         this.draft.description = this.input.value;
         this.returnToFields();
         void this.updatePreview();
