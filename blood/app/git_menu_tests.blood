@@ -1,0 +1,99 @@
+namespace jjevolved.app
+
+priv fn gt_remotes(names: str) -> Vec<jjevolved.model.Remote> {
+    let out: Vec<jjevolved.model.Remote> = []
+    for name in names.split(" ") { out.push(jjevolved.model.Remote { name: name.clone(), url: "https://me:secret@host/$name" }) }
+    out
+}
+
+priv fn gt_bookmark(name: str, remote: str, target: str, is_tracked: bool) -> jjevolved.model.Bookmark {
+    let targets: Vec<str> = if target.is_empty() { [] } else { [target.clone()] }
+    jjevolved.model.Bookmark { name: name.clone(), remote: remote.clone(), targets, has_conflict: false, is_tracked }
+}
+
+/// An act in short, with what is in the lists it opens.
+priv fn gt_text(act: MenuAct) -> str {
+    match act {
+        .Nothing => "-"
+        .Open { title, rows, acts } => {
+            let out: Vec<str> = []
+            for r in rows { out.push("${r.key}:${r.name}=${gt_text(acts[r.id])}") }
+            "$title[${std.text.join(out, "; ")}]"
+        }
+        .Notice { title, .. } => "notice $title"
+        .Confirm { .. } => "review"
+        .Apply { action } => match action {
+            .Fetch { remote } => "fetch $remote"
+            .FetchAll { remotes } => "fetch all ${remotes.len()}"
+            .Push { remote, name } => "push $name $remote"
+            .Publish { remote, name, revision } => "publish $name $remote ${revision.commit_id}"
+            _ => "other"
+        }
+        .Sync { remote, .. } => "sync $remote"
+        .AskPublish { name, .. } => "ask $name"
+        .AskRename { name } => "rename $name"
+        .AskTarget { name } => "move $name"
+        .Say { text } => "say $text"
+        .Read { what } => match what { .PublishName { remote, .. } => "name $remote", .Stack { .. } => "stack", .Remotes => "remotes", .PushTo { remote } => "push to $remote", _ => "read" }
+    }
+}
+
+priv fn gt_found(names: str, is_advance: bool) -> jjevolved.model.PublishBookmarks {
+    let all: Vec<str> = []
+    for n in names.split(" ") { if !n.is_empty() { all.push(n.clone()) } }
+    jjevolved.model.PublishBookmarks { names: all, is_advance }
+}
+
+test "git menu: with a default remote its entries act at once" {
+    let remotes = gt_remotes("origin")
+    let text = gt_text(git_menu(remotes, .Some(remotes[0].clone()), .Some(mt_revision("b")), gt_found("x", false)))
+    assert text == "Git[p:Push x=publish x origin cb; n:Push under another name=name origin; f:Fetch origin=fetch origin; s:Sync with trunk=stack; r:Remotes=remotes]"
+    assert gt_text(git_menu(remotes, .Some(remotes[0].clone()), .None, gt_found("", false))) == "Git[f:Fetch origin=fetch origin; r:Remotes=remotes]"
+}
+
+test "git menu: without a default remote each entry asks which one" {
+    let text = gt_text(git_menu(gt_remotes("one two"), .None, .Some(mt_revision("b")), gt_found("", false)))
+    assert text.contains("p:Push this change=Push to remote[:one=name one; :two=name two]")
+    assert text.contains("f:Fetch=Fetch from remote[:one=fetch one; :two=fetch two]; F:Fetch all remotes=fetch all 2")
+}
+
+test "git menu: several bookmarks are chosen from, and one to advance is named" {
+    let remotes = gt_remotes("origin")
+    let several = gt_text(git_menu(remotes, .Some(remotes[0].clone()), .Some(mt_revision("b")), gt_found("x y", true)))
+    assert several.contains("p:Push this change=Bookmark to push to origin[:x=publish x origin cb; :y=publish y origin cb; :Other name…=name origin]") && !several.contains("n:")
+    assert gt_text(git_menu(remotes, .Some(remotes[0].clone()), .Some(mt_revision("b")), gt_found("x", true))).contains("p:Advance x here and push=publish x origin cb")
+}
+
+test "git menu: pushing chooses the way jj accepts" {
+    let bookmarks: Vec<jjevolved.model.Bookmark> = [
+        gt_bookmark("plain", "", "c1", false), gt_bookmark("gone", "origin", "c2", true), gt_bookmark("elsewhere", "", "cb", false), gt_bookmark("elsewhere", "other", "cb", true)
+        gt_bookmark("theirs", "", "c3", false), gt_bookmark("theirs", "origin", "c4", false), gt_bookmark("unknown", "origin", "c5", false)
+    ]
+    assert push_names("origin", bookmarks) == ["plain", "gone", "elsewhere", "theirs"]
+    assert gt_text(push_entry("plain", "origin", bookmarks, .None).does) == "push plain origin"
+    let gone = push_entry("gone", "origin", bookmarks, .None)
+    assert gt_text(gone.does) == "push gone origin" && gone.description == "Delete the remote bookmark after a review"
+    assert gt_text(push_entry("elsewhere", "origin", bookmarks, .Some(mt_revision("b"))).does) == "publish elsewhere origin cb"
+    assert gt_text(push_entry("theirs", "origin", bookmarks, .None).does) == "notice Push bookmark"
+}
+
+test "git menu: a remote's password is never shown" {
+    let remotes = gt_remotes("one two")
+    for act in [git_menu(remotes, .None, .None, gt_found("", false)), remotes_menu(remotes)] {
+        let pending: Vec<MenuAct> = [act.clone()]
+        let seen: u64 = 0
+        while !pending.is_empty() {
+            let next = pending[0].clone()
+            pending.try_remove(0)
+            if next is .Open { rows, acts, .. } {
+                for r in rows {
+                    assert !r.description.contains("secret")
+                    if r.description.contains("host") { seen += 1 }
+                }
+                for a in acts { pending.push(a.clone()) }
+            }
+        }
+        assert seen >= 2
+    }
+    assert gt_text(remotes_menu([])) == "notice Git remotes"
+}

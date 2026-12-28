@@ -402,7 +402,11 @@ pub fn Helper.diff_files(h: Helper, commit_id: str, paths: [str], is_stale: () -
     for path in paths { filesets.push(literal_path(path)) }
     let request = "\"kind\":\"diff\",\"commitId\":${std.json.encode<str>(commit_id)},\"paths\":${std.json.encode<Vec<str>>(filesets)}"
     match ask(h, h.fast, request, TIMEOUT_NS, is_stale)? {
-        .Some(text) => terminal_text(text)
+        .Some(text) => {
+            let names = "\"kind\":\"files\",\"commitId\":${std.json.encode<str>(commit_id)},\"template\":${std.json.encode<str>(ODD_FILES)}"
+            let odd = parse_odd_files(read(h, h.fast, names, odd_files_args(commit_id))?)?
+            terminal_text(quote_names(text, odd_files_in(odd, paths))?)
+        }
         .None => jj_diff(h.root, commit_id, paths, is_stale)?
     }
 }

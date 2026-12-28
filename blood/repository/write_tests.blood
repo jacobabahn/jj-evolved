@@ -10,6 +10,7 @@ priv fn outcome(dir: str, script: str, timeout_ns: u64, grace_ns: u64) -> str ne
             .Refused { message } => "refused: $message"
             .Failed { message } => "failed: $message"
             .Unknown { message } => "unknown: $message"
+            .KeptEdit { message, .. } => "kept: $message"
         }
     }
 }

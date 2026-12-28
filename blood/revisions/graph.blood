@@ -9,9 +9,13 @@ pub struct GraphView {
     pub scroll: u64 = 0
     /// The changed files under the expanded revision. After moving or filtering in it, call `reveal`.
     pub files: FileList
+    /// The name being typed in a revision's row. After changing it, call `reveal_names`.
+    pub names: NameList
     /// The commit ID of the revision whose files are open.
     priv expanded: Option<str> = .None
-    /// The graph row the files come before. None when no revision is expanded, or the expanded one isn't in the graph.
+    /// The commit ID of the revision that a name is typed for.
+    priv named: Option<str> = .None
+    /// The graph row that the files, or the names offered, come before. None without either, or when their revision isn't in the graph.
     priv files_at: Option<u64> = .None
     /// The graph row each revision starts on.
     priv headings: Vec<u64> = []
@@ -30,7 +34,7 @@ pub struct Place { priv commit_id: str, priv selected: u64, priv scroll: u64 }
 priv const NO_HEADING: u64 = std.u64.MAX
 
 pub fn GraphView.new() -> GraphView {
-    GraphView { snapshot: jjevolved.model.Snapshot { root: "", revisions: [], graph: [], has_more: false }, files: FileList.new() }
+    GraphView { snapshot: jjevolved.model.Snapshot { root: "", revisions: [], graph: [], has_more: false }, files: FileList.new(), names: NameList.new("") }
 }
 
 /// The selected revision, or none while the graph is empty.
@@ -146,6 +150,32 @@ pub fn GraphView.follow(mut g: GraphView, commit_id: str, move files: Vec<jjevol
     gone
 }
 
+/// Takes a name in the row of the revision `commit_id`, starting from `text`. Closes the files.
+pub fn GraphView.open_names(mut g: GraphView, commit_id: str, text: str) {
+    g.expanded = .None
+    g.files = FileList.new()
+    g.names = NameList.new(text)
+    g.named = .Some(commit_id.clone())
+    g.files_at = graph_files_at(g.snapshot, commit_id)
+}
+
+pub fn GraphView.close_names(mut g: GraphView, height: u64) {
+    if g.named.is_none() { return }
+    g.named = .None
+    g.files_at = .None
+    g.names = NameList.new("")
+    g.reveal(height)
+}
+
+/// Scrolls to the names offered, and then to the field, which matters more where both don't fit.
+pub fn GraphView.reveal_names(mut g: GraphView, height: u64) {
+    if g.files_at is .Some(at) {
+        let end = at + g.names.rows()
+        if end > g.scroll + height { g.scroll = end - height }
+    }
+    g.reveal(height)
+}
+
 /// Closes the changed files.
 pub fn GraphView.collapse(mut g: GraphView, height: u64) {
     g.expanded = .None
@@ -155,7 +185,12 @@ pub fn GraphView.collapse(mut g: GraphView, height: u64) {
 }
 
 /// Whether changed files are open under a revision in the graph.
-pub fn GraphView.is_expanded(g: GraphView) -> bool { g.files_at is .Some(_) }
+pub fn GraphView.is_expanded(g: GraphView) -> bool { g.expanded.is_some() && g.files_at is .Some(_) }
+
+/// The rows between the graph's own: the files, or the names offered.
+priv fn graph_inner_rows(g: GraphView, height: u64) -> u64 {
+    if g.files_at.is_none() { 0 } else if g.named.is_some() { g.names.rows() } else { g.files.rows(height) }
+}
 
 /// The row after the last one of revision `commit_id`.
 priv fn graph_files_at(snapshot: jjevolved.model.Snapshot, commit_id: str) -> Option<u64> {
@@ -186,7 +221,7 @@ priv fn graph_lane(snapshot: jjevolved.model.Snapshot, at: u64) -> str {
 
 /// How many rows there are to scroll through.
 priv fn graph_rows(g: GraphView, height: u64) -> u64 {
-    g.snapshot.graph.len() + (if g.is_expanded() { g.files.rows(height) } else { 0 })
+    g.snapshot.graph.len() + graph_inner_rows(g, height)
 }
 
 pub fn GraphView.place(g: GraphView) -> Place {
@@ -213,7 +248,8 @@ pub fn GraphView.set_content(mut g: GraphView, move snapshot: jjevolved.model.Sn
     for at in 0..snapshot.graph.len() {
         if snapshot.graph[at] is .Revision { rev, .. } && rev < headings.len() && headings[rev] == NO_HEADING { headings[rev] = at }
     }
-    g.files_at = if g.expanded is .Some(id) { graph_files_at(snapshot, id) } else { .None }
+    let opened = if g.named.is_some() { g.named.clone() } else { g.expanded.clone() }
+    g.files_at = if opened is .Some(id) { graph_files_at(snapshot, id) } else { .None }
     g.labels = .None
     g.snapshot = snapshot
     g.headings = headings
@@ -319,13 +355,15 @@ pub fn GraphView.draw<Msg>(
     let scroll = graph_clamp_scroll(g.scroll, rows, h)
     let has_bar = rows > h
     let text_width = if has_bar && width > 0 { width - 1 } else { width }
-    let list_rows = if g.is_expanded() { g.files.rows(h) } else { 0 }
+    let list_rows = graph_inner_rows(g, h)
     let files_at = g.files_at ?? rows
-    let lane = if g.is_expanded() { graph_lane(g.snapshot, files_at - 1) } else { "" }
+    let lane = if g.files_at.is_some() { graph_lane(g.snapshot, files_at - 1) } else { "" }
     v.row(tui.Box.fixed(width, height)) { mut v =>
         v.col(tui.Box.fixed(text_width, height)) { mut v =>
             for row in scroll..std.num.min(rows, scroll + h) {
-                if row >= files_at && row < files_at + list_rows {
+                if row >= files_at && row < files_at + list_rows && g.named.is_some() {
+                    g.names.draw_row(mut v, theme, lane, row - files_at, text_width)
+                } else if row >= files_at && row < files_at + list_rows {
                     g.files.draw_row(mut v, theme, lane, row - files_at, list_rows, text_width, pick_file)
                 } else {
                     graph_draw_row(g, mut v, theme, if row < files_at { row } else { row - list_rows }, text_width, pick)
@@ -336,8 +374,27 @@ pub fn GraphView.draw<Msg>(
     }
 }
 
-/// Draws graph row `at`.
+/// Leave enough of the inline field visible for editing even when the badges run past the pane.
+priv const FIELD_COLS: u16 = 8
+
+/// Draws graph row `at`, with the field for a name at the end of its revision's.
 priv fn graph_draw_row<Msg>(g: GraphView, mut v: tui.View<Msg>, theme: jjevolved.ui.Theme, at: u64, width: u16, pick: u64 -> Msg) {
+    let is_named = g.snapshot.graph[at] is .Revision { rev, .. } && rev < g.snapshot.revisions.len() && g.named == .Some(g.snapshot.revisions[rev].commit_id.clone())
+    if !is_named || width < 4 {
+        let _ = graph_draw_text(g, mut v, theme, at, width, pick)
+        return
+    }
+    let most = if width >= 2 * FIELD_COLS { width - FIELD_COLS - 1 } else { width / 2 }
+    let back = if g.snapshot.graph[at] is .Revision { rev, .. } && rev == g.selected { theme.selected } else { theme.panel }
+    v.row(width: .fixed(width), height: .fixed(1), gap: 0, background: back) { mut v =>
+        let used = graph_draw_text(g, mut v, theme, at, most, pick, true)
+        v.spacer(.fixed(1), .fixed(1))
+        g.names.draw_field(mut v, theme, width - used - 1)
+    }
+}
+
+/// Draws the text of graph row `at` in `width` columns, or no more than it needs when it `is_tight`. The columns it took.
+priv fn graph_draw_text<Msg>(g: GraphView, mut v: tui.View<Msg>, theme: jjevolved.ui.Theme, at: u64, width: u16, pick: u64 -> Msg, is_tight: bool = false) -> u16 {
     let row = g.snapshot.graph[at]
     // An edge belongs to no revision.
     let (rev, prefix, is_heading) = match row {
@@ -351,14 +408,14 @@ priv fn graph_draw_row<Msg>(g: GraphView, mut v: tui.View<Msg>, theme: jjevolved
         v.span("   ")
         jjevolved.ui.graph_spans(mut v, prefix, theme)
         end_graph_row(mut v, move line, first, width)
-        return
+        return width
     }
     // An expanded revision leaves the highlight to its files.
     let is_open = g.is_expanded() && g.expanded == .Some(r.commit_id.clone())
     let is_selected = rev == g.selected && !is_open
     let is_match = g.matches.contains(r.commit_id)
     let back = if is_selected { theme.selected } else if is_match { theme.matched } else { theme.panel }
-    let line = v.open_rich(width: .fixed(width), height: .fixed(1), background: back)
+    let line = if is_tight { v.open_rich(height: .fixed(1), background: back) } else { v.open_rich(width: .fixed(width), height: .fixed(1), background: back) }
     if is_heading && g.marks.contains(r.commit_id) {
         v.span("●", foreground: theme.accent, bold: true)
     } else if is_heading && is_open {
@@ -382,8 +439,17 @@ priv fn graph_draw_row<Msg>(g: GraphView, mut v: tui.View<Msg>, theme: jjevolved
     } else {
         v.span(first_line(r.description), foreground: theme.text, bold: is_selected && !theme.has_band())
     }
-    end_graph_row(mut v, move line, first, width)
+    // The original draws the conflict label after the badges, so its ellipsis wins even over a clipped badge.
+    let dots: Option<tui.Color> = if is_heading && r.has_conflict { .Some(theme.conflict) } else { .None }
+    jjevolved.ui.cut_spans(mut v, first, width, dots)
+    let cols: u64 = 0
+    for i in first..v.decl.spans.len() {
+        let from = v.decl.spans[i].off.to_u64()
+        cols += ui.tokens.str_width_range_with(v.decl.text, from, from + v.decl.spans[i].len.to_u64(), v.width_method, 0)
+    }
+    v.end_rich(move line)
     v.on_click(pick(rev))
+    if is_tight { cols.to_u16() } else { width }
 }
 
 priv fn end_graph_row<Msg>(mut v: tui.View<Msg>, move row: tui.RichGroup, first: u64, width: u16) {
@@ -411,7 +477,7 @@ priv fn graph_heading(g: GraphView, rev: u64, height: u64) -> Option<u64> {
         let h = g.headings[rev]
         if h == NO_HEADING { return .None }
         // Files open above it push it down.
-        let pushed = if g.files_at is .Some(at) && at <= h { g.files.rows(height) } else { 0 }
+        let pushed = if g.files_at is .Some(at) && at <= h { graph_inner_rows(g, height) } else { 0 }
         .Some(h + pushed)
     } else {
         .None

@@ -15,7 +15,7 @@ pub fn State.is_browsing(s: State) -> bool { s.mode is .Browse }
 pub fn State.is_live(s: State) -> bool { s.mode is .Browse | .Files { .. } }
 
 /// Whether a box over the panes has the keys and the mouse.
-fn State.is_covered(s: State) -> bool { s.mode is .Review { .. } | .Describe { .. } | .Pick { .. } | .Form { .. } | .Destinations { .. } | .Revset }
+fn State.is_covered(s: State) -> bool { s.mode is .Review { .. } | .Describe { .. } | .Pick { .. } | .Form { .. } | .Destinations { .. } | .Revset | .Naming { .. } }
 
 /// `r`: reads what would move along, then lets the user choose where to.
 fn State.start_rebase(mut s: State, descendants: bool = false) {
@@ -84,7 +84,11 @@ fn State.mark(mut s: State, choice: Choice) {
 /// Leaves choosing or reviewing without doing anything.
 fn State.browse(mut s: State) {
     s.mode = .Browse
+    s.trail = []
+    s.sync = .None
     s.graph.unmark()
+    let height = s.rows_inside()
+    s.graph.close_names(height)
     s.fit_panes()
 }
 
@@ -133,16 +137,17 @@ fn State.on_prepared(mut s: State, move prepared: jjevolved.model.PreparedMutati
     s.is_busy = false
     s.help = .None
     let back: Option<Choice> = match s.mode {
-        .Browse | .Describe { .. } | .Files { .. } | .Pick { .. } | .Form { .. } | .Search | .Revset => .None
+        .Browse | .Describe { .. } | .Files { .. } | .Pick { .. } | .Form { .. } | .Search | .Revset | .Naming { .. } | .SetBookmark { .. } => .None
         .Choose { choice } => .Some(choice.clone())
-        .Destinations { list } => .Some(list.choice.clone())
+        .Destinations { list } => list.choice.clone()
         .Review { review } => review.back.clone()
     }
-    let menu = if s.mode is .Review { review } { review.menu } else { s.menu_entry() }
+    if s.mode is .Destinations { .. } { s.diff_request += 1 }
+    s.leave_level()
     s.review_view.set_prefixes(s.graph.snapshot.revisions)
     s.review_view.set_content(prepared)
     s.report("", false)
-    s.mode = .Review { review: Review { action: prepared.action.clone(), prepared: .Some(move prepared), shown_ns: now, back, menu } }
+    s.mode = .Review { review: Review { action: prepared.action.clone(), prepared: .Some(move prepared), shown_ns: now, back } }
     s.report("", false)
     s.fit_panes()
 }
@@ -158,6 +163,7 @@ fn State.on_not_prepared(mut s: State, message: str) {
         }
     }
     s.report(message, true)
+    if s.mode is .Destinations { .. } { s.fit_pick() }
 }
 
 fn State.on_choose_key(mut s: State, choice: Choice, code: u32, now: u64) {
@@ -270,16 +276,22 @@ fn State.arrive(mut s: State, before: u64, now: u64) {
 }
 
 /// `is_repeat` is true when Enter was already down, or was a moment ago.
-fn State.on_review_key(mut s: State, review: Review, code: u32, is_repeat: bool, now: u64) {
+fn State.on_review_key(mut s: State, review: Review, code: u32, is_held: bool, is_repeat: bool, now: u64) {
     if s.is_busy { return }
     match code {
         'p' => s.prepare(review.action)
+        'r' => if !is_held && other_deletion(review.action) is .Some(other) { s.prepare(other) }
         _ if code == terminal.KEY_PAGE_DOWN => s.review_view.page(1)
         _ if code == terminal.KEY_PAGE_UP => s.review_view.page(-1)
         _ if code == terminal.KEY_ESCAPE => {
             if review.back is .Some(choice) { s.choose(choice.clone()) }
-            else if review.menu is .Some(entry) { return s.reopen_menu(entry) }
-            else {
+            else if s.go_back() { return }
+            else if s.sync.is_some() {
+                let remote = match std.mem.replace(mut s.sync, .None) { .Some(sync) => sync.remote.clone(), .None => "" }
+                s.browse()
+                s.report("Fetched from $remote. Skipped the rebase onto trunk().", false)
+                s.refresh_if_wanted(now)
+            } else {
                 s.browse()
                 s.report("", false)
                 s.refresh_if_wanted(now)
@@ -352,6 +364,9 @@ pub fn State.on_drawn(mut s: State, now: u64) {
     s.mode = .Review { review: drawn }
 }
 
+/// Someone who asked a fetch or push to stop may press Esc again just as it ends. That one mustn't close the box with its message.
+priv const ESCAPE_REST_NS: u64 = 1_000_000_000
+
 /// Says how a write failed, until the next key.
 fn State.hold(mut s: State, message: str) {
     s.is_message_held = false
@@ -361,11 +376,21 @@ fn State.hold(mut s: State, message: str) {
 
 fn State.on_written(mut s: State, failure: Option<jjevolved.model.ApplyError>, applied: jjevolved.model.Applied, now: u64) {
     if !s.is_busy || s.work != Work.Write { return }
+    if s.is_cancelling { s.escape_off_until = now + ESCAPE_REST_NS }
     s.is_cancelling = false
     let written = std.mem.replace(mut s.writing, .None)
+    // Only its fetch goes on to the rebase.
+    let sync: Option<Sync> = if failure.is_none() && written is .Some(.Fetch { .. }) { s.sync.clone() } else { .None }
     let limit = s.limit
     s.end_form(failure)
+    s.applied = jjevolved.model.Applied {}
     if failure is .Some(error) {
+        if error is .KeptEdit { message, kept_edit } {
+            // What a menu shows of it wouldn't say where the edit is.
+            s.browse()
+            s.applied = jjevolved.model.Applied { report: message.clone(), kept_edit: .Some(kept_edit.clone()) }
+        }
+        if written is .Some(.Fetch { .. }) { s.sync = .None }
         if s.mode.clone() is .Review { review } {
             if review.back is .Some(choice) { s.choose(choice.clone()) }
         }
@@ -378,10 +403,12 @@ fn State.on_written(mut s: State, failure: Option<jjevolved.model.ApplyError>, a
     s.written = move written
     s.applied = applied.clone()
     s.browse()
+    s.sync = sync
     // The write finished, so close the editor. Its warning must survive even a failed reload.
-    if !applied.report.is_empty() && s.written is .Some(action) && !jjevolved.model.is_network(action) {
+    if !applied.report.is_empty() && (applied.warning || s.written is .Some(action) && !jjevolved.model.is_network(action)) {
         s.unseen_failure = applied.report.clone()
-        s.hold(applied.report)
+        s.hold(sentences(applied.report))
+        s.last_error = applied.report.clone()
     }
     // These are about the working copy, which another revset may lack.
     let revset = s.default_revset.clone()
@@ -393,12 +420,30 @@ fn State.on_written(mut s: State, failure: Option<jjevolved.model.ApplyError>, a
 }
 
 /// What to tell the user about a write that didn't end well.
-pub fn write_failure(error: jjevolved.model.ApplyError) -> str {
-    match error {
-        .Refused { message } => message.clone()
-        .Failed { message } => message.clone()
-        .Unknown { message } => "The result is unknown: $message"
+pub fn write_failure(error: jjevolved.model.ApplyError) -> str { jjevolved.model.failure_text(error) }
+
+/// The history couldn't be read again after a write that worked. What a fetch or push did is said all the same.
+fn State.fail_refresh(mut s: State, message: str) {
+    let applied = std.mem.replace(mut s.applied, jjevolved.model.Applied {})
+    if applied.report.is_empty() {
+        s.sync = .None
+        return s.report("Operation succeeded, but refresh failed. Press ^R; do not repeat the action. $message", true)
     }
+    applied.report.push("\nReading the history again failed. Press ^R; do not repeat the action. $message")
+    if applied.kept_edit.is_some() { return s.show_applied(applied) }
+    if std.mem.replace(mut s.sync, .None).is_some() { applied.report.push("\nThe stack was not rebased onto trunk().") }
+    s.remote_report = sentences(applied.report)
+    s.hold(s.remote_report)
+    s.last_error = applied.report.clone()
+}
+
+/// The history was read again after a write that didn't end well. True when an edit is somewhere else now, which was said.
+fn State.show_kept(mut s: State, more: str) -> bool {
+    let applied = std.mem.replace(mut s.applied, jjevolved.model.Applied {})
+    if applied.kept_edit.is_none() { return false }
+    applied.report.push(more)
+    s.show_applied(applied)
+    true
 }
 
 /// After a write: selects what it was about and says what was done.
@@ -429,12 +474,19 @@ fn State.finish_written(mut s: State) {
 /// until the user does something.
 priv fn State.show_applied(mut s: State, applied: jjevolved.model.Applied) {
     s.remote_report = sentences(applied.report)
-    let .Some(kept) = applied.kept_edit else { return s.report(s.remote_report, false) }
+    if applied.kept_edit.is_none() && !applied.warning { return s.report(s.remote_report, false) }
+    let report = applied.report.clone()
+    if std.mem.replace(mut s.sync, .None).is_some() {
+        // That edit comes first.
+        report.push("\nThe stack was not rebased onto trunk().")
+        s.remote_report = sentences(report)
+    }
+    s.hold(s.remote_report)
+    s.last_error = report.clone()
+    let .Some(kept) = applied.kept_edit else { return }
     let height = s.rows_inside()
     if s.graph.snapshot.revisions.find_index({ x => x.commit_id == kept }) is .Some(at) { s.graph.select(at, height) }
-    s.hold(s.remote_report)
-    s.last_error = applied.report.clone()
-    s.open_aside(.Report, "An edit was kept in another commit", applied.report)
+    s.open_aside(.Report, "An edit was kept in another commit", report)
 }
 
 /// The lines of a report as one.
@@ -490,7 +542,10 @@ fn State.doubt_review(mut s: State) {
         // Its reply is dropped.
         s.request += 1
         s.is_busy = false
-        if s.is_live() { s.report("Ready.", false) }
+        if s.mode is .Browse && s.sync.is_some() {
+            let remote = match std.mem.replace(mut s.sync, .None) { .Some(sync) => sync.remote.clone(), .None => "" }
+            s.report("Fetched from $remote. The rebase onto trunk() wasn't previewed, because the terminal was left meanwhile. Sync again to review it.", false)
+        } else if s.is_live() { s.report("Ready.", false) }
     }
     if s.mode is .Form { .. } { return s.form.doubt() }
     if s.mode is .Review { review } {
@@ -519,9 +574,9 @@ fn State.message_shown(s: State) -> str {
 /// What is being chosen, or was until the review over it opened.
 pub fn State.choice(s: State) -> Option<Choice> {
     match s.mode {
-        .Browse | .Describe { .. } | .Files { .. } | .Pick { .. } | .Form { .. } | .Search | .Revset => .None
+        .Browse | .Describe { .. } | .Files { .. } | .Pick { .. } | .Form { .. } | .Search | .Revset | .Naming { .. } | .SetBookmark { .. } => .None
         .Choose { choice } => .Some(choice.clone())
-        .Destinations { list } => .Some(list.choice.clone())
+        .Destinations { list } => list.choice.clone()
         .Review { review } => review.back.clone()
     }
 }
@@ -530,6 +585,7 @@ pub fn State.choice(s: State) -> Option<Choice> {
 pub fn State.graph_title(s: State) -> str {
     if s.mode is .Files { files } { return "Revisions · files of ${change_start(files.revision)}" }
     if s.mode is .Form { form } && form.back is .Some(files) { return "Revisions · files of ${change_start(files.revision)}" }
+    if s.mode is .SetBookmark { .. } { return "Set bookmark" }
     let .Some(choice) = s.choice() else { return "Revisions" }
     if choice.is_squash { return "Squash: choose destination" }
     match choice.target {

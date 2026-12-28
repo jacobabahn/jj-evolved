@@ -54,6 +54,53 @@ test "files: listing them puts back what the status row said before" {
     }
 }
 
+test "files: opening from the menu and reopening with l never adds Ready" {
+    let s = mt_ready("a b w")
+    mt_key(mut s, ' ')
+    mt_key(mut s, '/')
+    for c: u32 in "browse".chars() { mt_key(mut s, c) }
+    mt_key(mut s, terminal.KEY_ENTER)
+    for i in 0..2 {
+        if i == 1 { mt_key(mut s, 'l') }
+        s.on_reply(.Filed { request: s.files_request, revision: mt_revision("a"), files: ft_files("a.txt") }, 0)
+        assert mt_mode(s) == "files" && s.message.is_empty()
+        assert !screen_app(s).row(29).contains("S squash")
+        mt_key(mut s, 'h')
+        assert mt_mode(s) == "browse" && s.message.is_empty()
+    }
+}
+
+test "files: title and status leave the original room for the typed and kept filters" {
+    let s = ft_open("README.md")
+    s.on_event(.Resize { cols: 80, rows: 24, width: 0, height: 0, inband: false }, 0)
+    s.revset = "all()"
+    s.graph.snapshot.has_more = true
+    for i in 3..200 { s.graph.snapshot.revisions.push(mt_revision("$i")) }
+    s.report("", false)
+    assert screen_app(s).row(2).contains("Revisions · files of chang…")
+    mt_key(mut s, '/')
+    assert screen_app(s).row(1).ends_with("^L load 2…  /Filter changed files  1 of 1 file")
+    for c: u32 in "readme".chars() { mt_key(mut s, c) }
+    mt_key(mut s, terminal.KEY_ENTER)
+    s.revset = "builtin_log()"
+    s.on_event(.Resize { cols: 40, rows: 10, width: 0, height: 0, inband: false }, 0)
+    assert screen_app(s).row(1) == "revset: builti…     /readme  1 of 1 file"
+}
+
+test "files: Ctrl+L leaves the marks and status alone and never loads history" {
+    let s = ft_open("a.txt dir/b.txt")
+    mt_key(mut s, ' ')
+    s.effects.clear()
+    let before = s.message.clone()
+    for more in [false, true] {
+        s.graph.snapshot.has_more = more
+        mt_ctrl(mut s, 'l')
+        assert s.message == before
+        assert mt_mode(s) == "files" && s.graph.files.marked().len() == 1
+        assert !s.is_busy && s.effects.is_empty()
+    }
+}
+
 test "files: l lists the files of the change and shows them one at a time" {
     let s = ft_open("a.txt dir/b.txt")
     assert mt_mode(s) == "files" && !s.is_busy && s.graph_title() == "Revisions · files of change-b"

@@ -1,0 +1,131 @@
+namespace jjevolved.repository
+
+/// What comes after a line break in these names: lines like those of a diff, of a status and of a rename.
+priv const FORGED: str = "\nM FORGED\ndiff --git a/FORGED b/FORGED\nindex 1111111111..2222222222 100644\n--- a/FORGED\n+++ b/FORGED\n@@ -1,1 +1,1 @@\n-FORGED\n+FORGED"
+
+/// Part of a diff that is complete up to its last line, so that its lines only make sense when the whole name is known.
+priv const COMPLETE: str = "x b/x\nnew file mode 100644\ndiff --git a/x b/x"
+
+/// Lines that a name put there. In one line with its line breaks escaped it is only a name.
+priv fn forged_lines(text: str) -> Vec<str> {
+    let found: Vec<str> = []
+    for line in text.split("\n") { if line.contains("FORGED") && !line.contains("\\nM FORGED\\ndiff") { found.push(line.clone()) } }
+    found
+}
+
+/// How many files a diff has on screen.
+priv fn file_lines(text: str) -> u64 {
+    let count: u64 = 0
+    for line in text.split("\n") { if line.starts_with("diff --git ") { count += 1 } }
+    count
+}
+
+/// Runs a shell script in the repository, with $1 and $2.
+priv fn in_shell(root: str, script: str, first: str, second: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("sh")
+    for a in ["-ec", script.clone(), "sh", first.clone(), second.clone()] { std.sys.arg(mut cmd, a) }
+    std.sys.in_dir(mut cmd, root)
+    let out = std.sys.Process.run_status(cmd)?
+    assert out.status is .Code { code } && code == 0
+}
+
+priv fn put(root: str, name: str, text: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    in_shell(root, "case \"$1\" in */*) mkdir -p \"@{1%/*}\";; esac; printf \"$2\" > \"$1\"".replace("@", "$"), "./$name", text)?
+}
+
+/// The files the working copy of `make_odd_files` changes.
+priv const CHANGED_FILES: u64 = 10
+
+/// A repository whose working copy adds, changes, removes, renames and only makes executable files with such names.
+priv fn make_odd_files(dir: str) -> str needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError, std.sys.IoError } {
+    jj(dir, ["git", "init", "repo"])?
+    let root = "$dir/repo"
+    put(root, "changed$FORGED", "one\\n")?
+    put(root, "removed$FORGED", "nothing like the others\\n")?
+    put(root, "old$FORGED", "a longer text\\nthat jj can\\nrecognise elsewhere\\n")?
+    put(root, "mode\u{1b}[31m", "one\\n")?
+    put(root, "plain", "one\\n")?
+    put(root, "tamed$FORGED", "another longer text\\nthat jj also\\nrecognises elsewhere\\n")?
+    jj(root, ["describe", "-m", "base"])?
+    jj(root, ["new", "-m", "work"])?
+    // Inside a hunk such lines are just text.
+    put(root, "changed$FORGED", "two\\n iff\\n@@ -1 +1 @@\\n")?
+    put(root, "empty$FORGED", "")?
+    put(root, "binary$FORGED", "\\000\\001")?
+    put(root, "Icon\r", "one\\n")?
+    put(root, COMPLETE, "one\\n")?
+    put(root, "plain", "two\\n")?
+    in_shell(root, "rm \"$1\"; chmod +x mode*", "removed$FORGED", "")?
+    in_shell(root, "mkdir -p \"@{2%/*}\"; mv \"$1\" \"$2\"".replace("@", "$"), "old$FORGED", "new$FORGED")?
+    in_shell(root, "mv \"$1\" \"$2\"", "tamed$FORGED", "clean")?
+    root
+}
+
+test "a file name with line breaks shows no file or line that isn't there" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = make_odd_files(dir.path())?
+        jj(root, ["status"])?
+        let raw = jj(root, ["diff", "--git"])?
+        assert file_lines(raw) > CHANGED_FILES && !forged_lines(raw).is_empty()
+        for binary in ["", real_helper()] {
+            let h = helper_with(root, binary, IDLE_NS)
+            defer Helper.release(move h)
+            let work = h.revisions("@", .Some(1))?[0].clone()
+            let files = h.files(work.commit_id)?
+            assert files.len() == CHANGED_FILES
+            let diff = h.diff(work.commit_id, { => false })?
+            assert forged_lines(diff) == []
+            assert file_lines(diff) == CHANGED_FILES
+            assert diff.contains("\ncopy from \"mode\\u001b[31m\"\ncopy to \"Icon\\u000d\"\n") && diff.contains("\ndiff --git a/plain b/plain\n")
+            assert diff.contains("\nrename from \"old\\n") && diff.contains("\nrename to \"new\\n")
+            assert diff.contains("\nrename from \"tamed\\n") && diff.contains("\nrename to clean\n")
+            // What was copied is one of the files too, so it is found when it is chosen alone.
+            assert h.diff_files(work.commit_id, ["mode\u{1b}[31m"], { => false })?.starts_with("diff --git \"a/mode\\u001b[31m\" \"b/mode\\u001b[31m\"\nold mode")
+            // Each alone is one file, whether its old or its new name was chosen.
+            for f in files.clone() {
+                assert file_lines(h.diff_files(work.commit_id, [f.path.clone()], { => false })?) == 1
+                let source = f.source ?? continue
+                assert file_lines(h.diff_files(work.commit_id, [source.clone()], { => false })?) == 1
+                assert file_lines(h.diff_files(work.commit_id, [source.clone(), f.path.clone()], { => false })?) == 1
+            }
+        }
+        let status = status(root)?
+        assert forged_lines(status) == []
+        assert status.contains("\nM plain\n") && status.contains("\nC \"mode\\u001b[31m\" => \"Icon\\u000d\"\n") && status.contains("\nR \"old\\n") && status.contains("\nD \"removed\\n")
+        // The snapshot is what an undo would take back.
+        let undo = review_undo(root)?.summary
+        assert forged_lines(undo) == []
+        assert undo.contains("The changes inside files are not shown") && !undo.contains("diff --git a/plain")
+    }
+}
+
+test "an undo's review still shows changes when a name only has other control characters, and conflicts are named on one line" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        jj(dir.path(), ["git", "init", "repo"])?
+        let root = "${dir.path()}/repo"
+        put(root, "Icon\r", "one\\n")?
+        put(root, "plain", "one\\n")?
+        jj(root, ["status"])?
+        let undo = review_undo(root)?.summary
+        assert undo.contains("\ndiff --git \"a/Icon\\u000d\" \"b/Icon\\u000d\"\n") && undo.contains("\ndiff --git a/plain b/plain\n")
+        put(root, "both$FORGED", "base\\n")?
+        jj(root, ["commit", "-m", "base"])?
+        put(root, "both$FORGED", "left\\n")?
+        jj(root, ["commit", "-m", "left"])?
+        jj(root, ["new", "subject(base)", "-m", "right"])?
+        put(root, "both$FORGED", "right\\n")?
+        jj(root, ["new", "subject(left)", "subject(right)"])?
+        let status = status(root)?
+        assert forged_lines(status) == [] && status.contains("\n\"both\\nM FORGED\\ndiff") && status.contains("\"    conflict\n")
+    }
+}
+
+test "a diff that lacks a file with such a name isn't shown" {
+    let odd = OddFile { path: "a\nb", source: "a\nb", status: "added" }
+    let said = try { quote_names("diff --git a/a b/a\nnew file mode 100644\n", [odd])? } catch { jjevolved.model.JjError { message } => message }
+    assert said.starts_with("This diff can't be shown safely")
+}

@@ -149,7 +149,7 @@ fn FileList.draw_row<Msg>(
     v.row(tui.Box.fixed(width, 1)) { mut v =>
         let first = v.decl.spans.len()
         let line = v.open_rich(
-            width: .fixed(text_width), height: .fixed(1), background: if is_selected { theme.selected } else { theme.panel },
+            width: .fixed(text_width), height: .fixed(1), background: theme.panel,
         )
         v.span("   ")
         jjevolved.ui.graph_spans(mut v, lane, theme)
@@ -166,6 +166,9 @@ fn FileList.draw_row<Msg>(
             v.span(text, foreground: theme.muted)
         }
         jjevolved.ui.cut_spans(mut v, first, text_width)
+        if is_selected {
+            for i in first..v.decl.spans.len() { v.decl.spans[i].bg = theme.selected.raw() }
+        }
         v.end_rich(move line)
         if is_file { v.on_click(pick(at)) }
         if has_bar {

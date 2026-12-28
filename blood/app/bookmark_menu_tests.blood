@@ -1,0 +1,347 @@
+namespace jjevolved.app
+
+priv fn bk(name: str, remote: str, targets: str, is_tracked: bool = false, ahead: u64 = 0, behind: u64 = 0) -> jjevolved.model.Bookmark {
+    let on: Vec<str> = []
+    for t in targets.split(" ") { if !t.is_empty() { on.push(t.clone()) } }
+    let has_conflict = on.len() > 1
+    jjevolved.model.Bookmark { name: name.clone(), remote: remote.clone(), targets: on, has_conflict, is_tracked, ahead, behind }
+}
+
+priv fn bk_remotes(names: str) -> Vec<jjevolved.model.Remote> {
+    let out: Vec<jjevolved.model.Remote> = []
+    for name in names.split(" ") { out.push(jjevolved.model.Remote { name: name.clone(), url: "https://me:secret@host/$name" }) }
+    out
+}
+
+priv fn bk_menu(bookmarks: Vec<jjevolved.model.Bookmark>, remotes: str = "origin") -> MenuAct {
+    let on: Map<str, jjevolved.model.Revision> = Map.new()
+    for name in ["a", "b", "w"] { on.insert("c$name", mt_revision(name)) }
+    let all = bk_remotes(remotes)
+    let first: Option<jjevolved.model.Remote> = if all.len() == 1 { .Some(all[0].clone()) } else { .None }
+    bookmarks_menu(bookmarks, all, first, on)
+}
+
+/// The rows of a menu, "name: description" each.
+priv fn bk_rows(act: MenuAct) -> str {
+    let .Open { rows, .. } = act else { return "not a menu" }
+    let out: Vec<str> = []
+    for r in rows { out.push(if r.is_header { "## ${r.name}" } else { "${r.name}: ${r.description}" }) }
+    std.text.join(out, "\n")
+}
+
+/// What is under the row called `name`.
+priv fn bk_under(act: MenuAct, name: str) -> MenuAct {
+    if act is .Open { rows, acts, .. } { for r in rows { if r.name == name { return acts[r.id].clone() } } }
+    .Say { text: "no $name" }
+}
+
+/// The browser over b, with these bookmarks.
+priv fn bk_open(bookmarks: Vec<jjevolved.model.Bookmark>, remotes: str = "origin") -> State {
+    let s = mt_ready("a b w")
+    mt_pick(mut s, "b")
+    s.bookmarks = bookmarks.clone()
+    s.effects.clear()
+    mt_key(mut s, 'b')
+    assert mt_asked(mut s) == "read bookmarks" && s.message == "Loading bookmarks…"
+    let request = s.request
+    s.on_reply(.MenuAnswered { request, act: bk_menu(bookmarks, remotes) }, 0)
+    s
+}
+
+/// Chooses the row called `name`.
+priv fn bk_choose(mut s: State, name: str, now: u64) {
+    let found: Option<u64> = .None
+    for r in s.menu.rows { if r.name == name { found = .Some(r.id) } }
+    let .Some(id) = found else { assert name == "a row"; return }
+    s.picker.select(id)
+    mt_enter(mut s, now)
+}
+
+/// The field in the row of b.
+priv fn bk_naming(bookmarks: Vec<jjevolved.model.Bookmark>) -> State {
+    let s = mt_ready("a b w")
+    mt_pick(mut s, "b")
+    s.bookmarks = bookmarks.clone()
+    s.effects.clear()
+    mt_key(mut s, 'B')
+    assert mt_mode(s) == "set bookmark"
+    s
+}
+
+priv fn bk_type(mut s: State, text: str) { for c: u32 in text.chars() { mt_key(mut s, c) } }
+
+test "bookmarks: each name has one row that says how it stands" {
+    let rows = bk_rows(bk_menu([
+        bk("same", "", "ca"), bk("same", "origin", "ca", true), bk("same", "git", "ca", true)
+        bk("ahead", "", "cb"), bk("ahead", "origin", "ca", true, 2)
+        bk("both", "", "cb"), bk("both", "origin", "ca", true, 1, 3)
+        bk("loose", "", "cb"), bk("loose", "origin", "ca")
+        bk("gone", "", ""), bk("gone", "origin", "ca", true)
+        bk("theirs", "origin", "c0123456789abcdef")
+        bk("exported", "git", "ca", true)
+        bk("split", "", "ca cb"), bk("split", "origin", "cb", true)
+        bk("plain", "", "cw")
+    ]))
+    assert rows == """
+        ## Remotes
+        Git remotes: Fetch and push
+        ## Bookmarks
+        same: in sync with origin · change-a About a
+        ahead: ahead of origin by 2 · change-b About b
+        both: diverged from origin (ahead 1, behind 3) · change-b About b
+        loose: untracked on origin · change-b About b
+        gone: remote only on origin (tracked, deleted locally) change-a About a
+        theirs: remote only on origin (untracked) commit c0123456789a
+        exported: Local Git bookmark
+        split !: conflicted with origin · change-a, change-b
+        plain: local · change-w About w
+        """.trim_end()
+    assert bk_rows(bk_menu([])) == "## Remotes\nGit remotes: Fetch and push"
+}
+
+test "bookmarks: a bookmark's own menu has what can be done with it" {
+    let menu = bk_menu([bk("x", "", "cb"), bk("x", "origin", "ca", true, 1), bk("x", "other", "ca")], "origin other")
+    assert bk_rows(bk_under(menu, "x")) == """
+        Move bookmark: Choose a new target revision
+        Rename bookmark: Give it a new name; it stays where it is
+        Delete bookmark: Delete the local bookmark, and optionally x@origin
+        Push to origin: Push the 1 commit origin lacks
+        Untrack x@origin: Keep the local bookmark; stop following remote updates
+        Track x@other: Create or merge a local bookmark and follow future updates
+        """.trim_end()
+    let gone = bk_menu([bk("x", "origin", "ca", true)])
+    assert bk_rows(bk_under(gone, "x")) == "Push deletion to origin: Delete this bookmark on the remote after a review\nUntrack x@origin: Keep x@origin on the remote; a later push will no longer delete it"
+    assert bk_under(bk_menu([bk("x", "git", "ca", true)]), "x") is .Notice { .. }
+}
+
+test "bookmarks: one on no remote is pushed to the default remote, or to one that is chosen" {
+    let mine = bk("x", "", "cb")
+    mine.is_local_only = true
+    assert bk_under(bk_under(bk_menu([mine.clone()]), "x"), "Push to origin") is .Apply { action: .Push { .. } }
+    let asked = bk_under(bk_under(bk_menu([mine.clone()], "one two"), "x"), "Push to a remote")
+    assert bk_rows(asked).starts_with("one: ") && !bk_rows(asked).contains("secret")
+}
+
+test "bookmarks: a conflict is resolved by moving to one of its sides, and isn't pushed" {
+    let text = bk_rows(bk_under(bk_menu([bk("x", "", "ca cb"), bk("x", "origin", "cb", true, 1)]), "x !"))
+    assert text.starts_with("Keep local: Resolve the conflict: move x to change-a About a\nSet to x@origin: Resolve the conflict: move x to change-b About b\nMove bookmark: ") && !text.contains("Push to")
+}
+
+test "bookmarks: a move is chosen from every revision, reviewed, and Escape goes back step by step" {
+    let s = bk_open([bk("x", "", "ca")])
+    assert s.picker.title == "Bookmarks" && !screen_app(s).contains("Source ")
+    bk_choose(mut s, "x", 2 * SECOND)
+    bk_choose(mut s, "Move bookmark", 4 * SECOND)
+    assert mt_asked(mut s) == "candidates all()" && s.message == "Loading destinations…" && mt_mode(s) == "pick"
+    let request = s.request
+    s.on_reply(.CandidatesRead { request, revisions: [mt_revision("a"), mt_revision("b"), mt_revision("w")] }, 4 * SECOND)
+    assert mt_mode(s) == "destinations" && s.picker.title == "Bookmark target" && s.hint_rows() == 0 && s.graph.marks.len() == 0
+    let app = screen_app(s)
+    assert app.contains("Selection preview") && s.pick_view.diff.text.contains("About a")
+    assert app.contains("Esc back") && app.contains("/ search all destinations") && !app.contains("Source ")
+    mt_key(mut s, 'j', 4 * SECOND)
+    mt_key(mut s, 'j', 4 * SECOND)
+    let pending = s.diff_request
+    assert s.pick_view.diff.text.contains("About w")
+    mt_enter(mut s, 6 * SECOND)
+    // Nothing else is chosen while it is worked out.
+    mt_key(mut s, 'k', 6 * SECOND)
+    assert mt_asked(mut s) == "prepare Moved bookmark x to change-w."
+    let action: jjevolved.model.Mutation = .BookmarkMove { name: "x", revision: mt_revision("w") }
+    s.on_reply(.Prepared { request: s.request, prepared: mt_plan(action) }, 6 * SECOND)
+    assert s.diff_request > pending
+    s.on_reply(.DiffFailed { request: pending, message: "late" }, 0)
+    assert s.preview.diff.text != "late"
+    assert mt_mode(s) == "review" && screen_app(s).contains("Bookmark move preview")
+    mt_key(mut s, terminal.KEY_ESCAPE, 7 * SECOND)
+    assert mt_mode(s) == "destinations" && s.picker.selection() == .Some(2) && s.listed.len() == 3
+    assert s.pick_view.diff.text.contains("About w") && s.diff_request > pending
+    // One found by a search is reviewed too.
+    mt_key(mut s, '/', 7 * SECOND)
+    for c: u32 in "about b".chars() { mt_key(mut s, c, 7 * SECOND) }
+    let _ = s.on_search_due(8 * SECOND)
+    s.effects.clear()
+    s.on_reply(.Resolved { request: s.request, resolution: .Nothing { message: "no" } }, 8 * SECOND)
+    mt_enter(mut s, 9 * SECOND)
+    assert mt_asked(mut s) == "prepare Moved bookmark x to change-b."
+    mt_failed(mut s, "The selected revision has changed.", 9 * SECOND)
+    assert mt_mode(s) == "destinations" && s.is_error && screen_app(s).contains("The selected revision has changed.")
+    mt_key(mut s, terminal.KEY_ESCAPE, 9 * SECOND)
+    mt_key(mut s, terminal.KEY_ESCAPE, 9 * SECOND)
+    assert mt_mode(s) == "pick" && s.picker.title == "x" && s.picker.selection() == .Some(0)
+    mt_key(mut s, terminal.KEY_ESCAPE, 9 * SECOND)
+    assert s.picker.title == "Bookmarks" && s.picker.selection() == .Some(3)
+    mt_key(mut s, terminal.KEY_ESCAPE, 9 * SECOND)
+    assert mt_mode(s) == "browse" && s.trail.is_empty() && mt_asked(mut s) == ""
+}
+
+test "bookmarks: r in the review of a deletion includes the remotes, and only prepares" {
+    let s = bk_open([bk("x", "", "ca"), bk("x", "origin", "ca", true), bk("x", "other", "ca", true)], "origin other")
+    bk_choose(mut s, "x", 2 * SECOND)
+    bk_choose(mut s, "Delete bookmark", 4 * SECOND)
+    assert nu_prepared(mut s) == "Deleted bookmark x."
+    assert mt_mode(s) == "review" && screen_app(s).contains("r also delete on origin, other")
+    s.on_event(.Key { code: 'r', mods: 0, kind: terminal.KEY_REPEAT }, 5 * SECOND)
+    assert mt_asked(mut s) == "" && !s.is_busy
+    mt_key(mut s, 'r', 5 * SECOND)
+    assert s.is_busy
+    // Not while it is worked out.
+    mt_enter(mut s, 6 * SECOND)
+    assert nu_prepared(mut s) == "Deleted bookmark x here and on origin, other." && mt_asked(mut s) == ""
+    assert screen_app(s).contains("r keep it on origin, other")
+    mt_key(mut s, 'r', 7 * SECOND)
+    assert nu_prepared(mut s) == "Deleted bookmark x."
+    // A preview that fails leaves nothing to apply.
+    mt_key(mut s, 'r', 8 * SECOND)
+    s.effects.clear()
+    mt_failed(mut s, "x@origin is no longer a tracked remote bookmark. Reload bookmarks.", 8 * SECOND)
+    mt_enter(mut s, 10 * SECOND)
+    assert mt_mode(s) == "review" && !mt_is_ready(s) && mt_asked(mut s) == ""
+    mt_key(mut s, terminal.KEY_ESCAPE, 11 * SECOND)
+    assert mt_mode(s) == "pick" && s.picker.title == "x"
+}
+
+test "bookmarks: a deletion no remote tracks has nothing to switch, and neither have other reviews" {
+    let s = bk_open([bk("x", "", "ca")])
+    bk_choose(mut s, "x", 2 * SECOND)
+    bk_choose(mut s, "Delete bookmark", 4 * SECOND)
+    let _ = nu_prepared(mut s)
+    assert !screen_app(s).contains("delete on")
+    mt_key(mut s, 'r', 5 * SECOND)
+    assert mt_asked(mut s) == "" && !s.is_busy
+    let other = mt_undoing()
+    mt_key(mut other, 'r')
+    assert mt_asked(mut other) == ""
+}
+
+test "bookmarks: a new name is typed, reviewed, and kept on the way back" {
+    let s = bk_open([bk("x", "", "ca")])
+    bk_choose(mut s, "x", 2 * SECOND)
+    bk_choose(mut s, "Rename bookmark", 4 * SECOND)
+    assert mt_mode(s) == "naming" && s.field.text() == "x" && screen_app(s).contains("New bookmark name") && !screen_app(s).contains("Source ")
+    mt_enter(mut s, 6 * SECOND)
+    assert s.is_error && mt_asked(mut s) == ""
+    s.on_paste("yz", 6 * SECOND)
+    mt_enter(mut s, 8 * SECOND)
+    assert nu_prepared(mut s) == "Renamed bookmark x to xyz." && mt_mode(s) == "review" && mt_asked(mut s) == ""
+    mt_key(mut s, terminal.KEY_ESCAPE, 9 * SECOND)
+    assert mt_mode(s) == "naming" && s.field.text() == "xyz"
+}
+
+test "set bookmark: a new name is created at once, by a new Enter only" {
+    let s = bk_naming([bk("main", "", "ca")])
+    assert s.graph_title() == "Set bookmark" && s.panes().is_choosing && s.footer_rows() == 1
+    let app = screen_app(s)
+    assert app.contains("bookmark name") && app.contains("main  move from ca") && app.contains("Tab/Shift-Tab complete") && app.contains("Esc cancel")
+    mt_enter(mut s, 0)
+    assert s.message == "Type a bookmark name." && s.is_error
+    // Letters are text here.
+    bk_type(mut s, "qn")
+    s.on_paste("ew", 0)
+    assert s.graph.names.text() == "qnew" && s.message == "" && mt_asked(mut s) == ""
+    s.on_event(.Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_REPEAT }, 2 * SECOND)
+    assert mt_asked(mut s) == ""
+    mt_enter(mut s, 4 * SECOND)
+    assert s.message == "Creating bookmark…" && nu_prepared(mut s) == "Created bookmark qnew."
+    assert mt_asked(mut s) == "write Created bookmark qnew." && mt_mode(s) == "set bookmark"
+    s.on_reply(.Written { failure: .None }, 4 * SECOND)
+    s.effects.clear()
+    mt_loaded(mut s, "a b w", "op2", 4 * SECOND)
+    assert mt_mode(s) == "browse" && s.message == "Created bookmark qnew." && mt_selected(s) == "cb" && !screen_app(s).contains("bookmark name")
+}
+
+test "set bookmark: Tab takes an existing one, whose move is reviewed" {
+    let s = bk_naming([bk("main", "", "ca"), bk("dev", "", "cb"), bk("dev", "origin", "ca", true), bk("old", "", "")])
+    mt_key(mut s, terminal.KEY_TAB)
+    assert s.graph.names.text() == "dev"
+    mt_enter(mut s, 0)
+    assert s.message == "dev is already on this change." && mt_asked(mut s) == ""
+    mt_key(mut s, terminal.KEY_TAB)
+    assert s.graph.names.text() == "main" && s.message == ""
+    mt_key(mut s, terminal.KEY_TAB, 0, terminal.MOD_SHIFT)
+    mt_key(mut s, terminal.KEY_DOWN)
+    mt_enter(mut s, 2 * SECOND)
+    assert nu_prepared(mut s) == "Moved bookmark main to change-b." && mt_mode(s) == "review" && mt_asked(mut s) == ""
+    assert screen_app(s).contains("Esc back")
+    mt_key(mut s, terminal.KEY_ESCAPE, 3 * SECOND)
+    assert mt_mode(s) == "set bookmark" && s.graph.names.text() == "main" && s.trail.is_empty()
+    mt_key(mut s, terminal.KEY_ESCAPE, 3 * SECOND)
+    assert mt_mode(s) == "browse" && s.message == ""
+}
+
+test "set bookmark: from the menu it closes the menu, as Escape shows" {
+    let s = mt_ready("a b w")
+    mt_key(mut s, ' ')
+    s.picker.select(11)
+    mt_enter(mut s, 0)
+    assert mt_mode(s) == "set bookmark" && s.trail.is_empty()
+    mt_key(mut s, terminal.KEY_ESCAPE)
+    assert mt_mode(s) == "browse"
+}
+
+test "set bookmark: when the change is another commit by now, a second Enter sets it" {
+    let s = bk_naming([])
+    bk_type(mut s, "new")
+    mt_enter(mut s, 0)
+    s.effects.clear()
+    mt_failed(mut s, "The selected revision has changed. Refresh and select it again.")
+    assert mt_asked(mut s) == "load 200"
+    let now = mt_revision("b")
+    now.commit_id = "cb2"
+    let request = s.request
+    s.on_reply(.Loaded { request, revset: "log", limit: 200, operation: "op2", snapshot: mt_graph([mt_revision("a"), now, mt_revision("w")], false) }, 0)
+    assert mt_mode(s) == "set bookmark" && s.graph.names.text() == "new" && s.message == "The selected revision has changed. Press Enter to try again."
+    assert screen_app(s).contains("new")
+    s.effects.clear()
+    mt_enter(mut s, 2 * SECOND)
+    let asked = ""
+    for e in s.effects { if e is .Run(.Prepare { action: .BookmarkCreate { revision, .. }, .. }) { asked = revision.commit_id.clone() } }
+    assert asked == "cb2"
+    mt_failed(mut s, "Gone.")
+    mt_loaded(mut s, "a w", "op3")
+    assert mt_mode(s) == "browse" && s.message == "Gone. The change isn't in the graph anymore." && s.is_error
+}
+
+test "set bookmark: a failure in a temporary view keeps the field and the selection on its change" {
+    let s = mt_ready("a b c d w")
+    s.revset_view = .Some(s.save_view())
+    mt_pick(mut s, "c")
+    mt_key(mut s, 'B')
+    bk_type(mut s, "new")
+    mt_enter(mut s, 0)
+    mt_failed(mut s, "jj said no")
+    mt_loaded(mut s, "a b c d w", "op2")
+    assert mt_mode(s) == "set bookmark" && mt_selected(s) == "cc" && s.graph.names.text() == "new" && s.message == "jj said no"
+}
+
+test "set bookmark: bookmarks read later are offered, but don't replace the one taken" {
+    let s = bk_naming([])
+    let request = s.loaded_request
+    s.on_reply(.Bookmarked { request, bookmarks: [bk("one", "", "ca"), bk("two", "", "ca")] }, 0)
+    assert screen_app(s).contains("two  move from ca")
+    mt_key(mut s, terminal.KEY_TAB)
+    s.on_reply(.Bookmarked { request, bookmarks: [bk("two", "", "ca")] }, 0)
+    mt_key(mut s, terminal.KEY_TAB)
+    assert s.graph.names.text() == "two"
+}
+
+test "set bookmark: it is drawn at every size, with the names offered in view" {
+    let many: Vec<jjevolved.model.Bookmark> = []
+    for i in 0..9 { many.push(bk("name-$i", "", "ca")) }
+    for (cols, rows) in [(150u32, 40u32), (100, 24), (60, 15), (40, 10), (30, 8), (12, 6), (3, 3), (1, 1)] {
+        let s = mt_ready("a b c d e f g h i j k w")
+        s.bookmarks = many.clone()
+        mt_pick(mut s, "w")
+        s.on_event(.Resize { cols, rows, width: 0, height: 0, inband: false }, 0)
+        mt_key(mut s, 'B')
+        let app = screen_app(s)
+        if cols >= 100 { assert app.contains("change-w") && app.contains(" name-0  move from ca") && app.contains("+5 more") }
+        for _ in 0..6 { mt_key(mut s, terminal.KEY_TAB) }
+        if cols >= 60 { assert screen_app(s).contains(" name-5  move fr") && !screen_app(s).contains(" name-1 ") }
+        bk_type(mut s, "x")
+        assert !screen_app(s).contains("move from")
+        // Clicks don't take the field to another change.
+        mt_pick(mut s, "a")
+        assert mt_selected(s) == "cw"
+    }
+}

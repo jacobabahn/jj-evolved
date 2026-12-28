@@ -47,6 +47,7 @@ priv fn apply_outcome(root: str, p: jjevolved.model.PreparedMutation) -> str nee
             .Refused { message } => "refused: $message"
             .Failed { message } => "failed: $message"
             .Unknown { message } => "unknown: $message"
+            .KeptEdit { message, .. } => "kept: $message"
         }
     }
 }
@@ -234,7 +235,7 @@ test "a squash of chosen files moves a rename whole, and keeps the destination's
         // Into the parent: the files on disk stay as they are.
         assert disk_text(p.disk) == ""
         assert p.trees.is_some()
-        assert p.summary.contains("\nFiles: new name\nThe source is abandoned if emptied.\nDestination description:\nbase\n")
+        assert p.summary.contains("\nFiles: new name\nThe source is abandoned if emptied.\nDestination description:\n> base\n>\n> \tkept [31m exactly\n\n")
         assert apply_outcome(root, p) == "done"
         assert full_description(root, the(root, "@-")?.commit_id)? == text
         let h = helper_with(root, "", IDLE_NS)
@@ -300,6 +301,73 @@ test "a squash out of the working copy's line takes the files off the disk, and 
     }
 }
 
+/// Lines of a review that a description could have put there. Only the review's own lines, a mark and a diff's may start one.
+priv fn forged(summary: str) -> Vec<str> {
+    let found: Vec<str> = []
+    for line in summary.split("\n") {
+        if line.contains("FORGED") && !line.starts_with("> ") && !line.starts_with("+") { found.push(line.clone()) }
+    }
+    found
+}
+
+test "no line of a description can pass for one of a review's own" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = make_files(dir.path())?
+        // The user's own summary of a commit is all of its description.
+        jj(root, ["config", "set", "--repo", "templates.commit_summary", "description"])?
+        let lines = "Into FORGED\nFiles: FORGED\nScope: FORGED\n\nChanged commits:\n+ FORGED\ndiff --git a/FORGED b/FORGED\n--- a/FORGED\n+++ b/FORGED\n@@ -1 +1 @@\n-FORGED"
+        jj(root, ["describe", "-r", "subject(base)", "--message=base\n$lines"])?
+        jj(root, ["new", "subject(base)", "--message=side\n\n$lines"])?
+        jj(root, ["edit", "subject(work)"])?
+        std.sys.write_text("$root/mine", "mine\n")?
+        jj(root, ["describe", "--message=work\n$lines"])?
+        let work = the(root, "@")?
+        let base = the(root, "subject(base)")?
+        let side = the(root, "subject(side)")?
+        let actions: Vec<jjevolved.model.Mutation> = [
+            .New { parent: base.clone() }, .Edit { revision: side.clone() }, .Abandon { revision: base.clone() }
+            .BookmarkCreate { name: "b", revision: work.clone() }, .Describe { revision: work.clone(), description: "new\n$lines" }
+            .Squash { squash: jjevolved.model.Squash { revision: work.clone(), destination: side.clone(), files: ["mine"] } }
+        ]
+        for (target, descendants) in [(jjevolved.model.RebaseTarget.Onto, true), (.Before, false), (.After, false)] {
+            actions.push(.Rebase { rebase: jjevolved.model.Rebase { revision: work.clone(), destination: side.clone(), descendants, target } })
+        }
+        for action in actions {
+            let summary = review(root, action)?.summary
+            assert forged(summary) == []
+            assert summary.contains(" more lines)")
+            if action is .Describe { .. } { assert summary.contains("\n\n> new\n> Into FORGED\n") && summary.contains("\n>\n> Changed commits:\n") }
+            if action is .Squash { .. } { assert summary.contains("\nDestination description:\n> side\n>\n> Into FORGED\n") }
+        }
+        let undo = review_undo(root)?.summary
+        assert undo.contains("args: ") && undo.contains("\n> Into FORGED\n") && undo.contains("\n+Into FORGED\n")
+        // In the description's own diff a line that starts with a minus could only be the old one's.
+        assert forged(undo) == []
+    }
+}
+
+test "undo's review shortens operation IDs, and leaves the files' own hashes whole" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = make_files(dir.path())?
+        let same = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789ab"
+        std.sys.write_text("$root/sums", "${same}0001\n")?
+        jj(root, ["status"])?
+        std.sys.write_text("$root/sums", "${same}0002\n${same}${same}00000000\n")?
+        jj(root, ["status"])?
+        let changed = review_undo(root)?.summary
+        assert changed.contains("\n-${same}0001\n+${same}0002\n+${same}${same}00000000")
+        let id = op_id(root)?
+        jj(root, ["op", "revert", id.clone()])?
+        let reverted = review_undo(root)?.summary
+        assert !reverted.contains(id) && reverted.contains(id[0..12])
+        assert reverted.contains("+${same}0001")
+    }
+}
+
 /// Squashes `chosen`, or every file if it is empty, into a change whose description isn't edited, for each of five texts.
 priv fn check_kept_description(chosen: str, is_emptied: bool) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.ProcSys } fails { jjevolved.model.JjError, std.sys.IoError } {
     for text in ["raw", "raw\n\n  two \u{1b}[31m\t", "raw\r\nlast\r", "raw\n\n", ""] {
@@ -320,7 +388,7 @@ priv fn check_kept_description(chosen: str, is_emptied: bool) needs { std.sys.Pr
         let files: Vec<str> = []
         for file in chosen.split(" ") { if !file.is_empty() { files.push(file.clone()) } }
         let p = review(root, .Squash { squash: jjevolved.model.Squash { revision: the(root, "@")?, destination, files } })?
-        assert p.summary.contains("\nDestination description:\n${terminal_text(text)}\n\n")
+        assert p.summary.contains("\nDestination description:\n${whole_description(terminal_text(text))}\n\n")
         assert apply_outcome(root, p) == "done"
         assert full_description(root, the(root, "raw")?.commit_id)? == text
         assert jj(root, ["file", "list", "-r", "raw", "root-file:mine"])? == "mine\n"
@@ -350,5 +418,22 @@ test "a squash is refused when its destination's description changed by one byte
         jj(root, ["describe", "-r", "@-", "--message=base "])?
         assert apply_outcome(root, p).starts_with("refused: Repository changed since this preview.")
         assert full_description(root, the(root, "@-")?.commit_id)? == "base \n"
+    }
+}
+
+test "squash trims Unicode edges only on the Into line" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = make_files(dir.path())?
+        std.sys.write_text("$root/mine", "mine\n")?
+        for title in ["\u{feff}title", "title\u{2028}", "\u{feff} title \u{2028}"] {
+            jj(root, ["describe", "-r", "@-", "--message=$title"])?
+            let destination = the(root, "@-")?
+            let p = review(root, .Squash { squash: jjevolved.model.Squash { revision: the(root, "@")?, destination: destination.clone() } })?
+            assert p.summary.contains("\nDestination description:\n> $title\n")
+            assert p.summary.contains("${destination.commit_id[0..12]} title\nFiles: all")
+            assert full_description(root, destination.commit_id)? == "$title\n"
+        }
     }
 }

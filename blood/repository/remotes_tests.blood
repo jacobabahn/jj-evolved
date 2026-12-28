@@ -31,6 +31,7 @@ priv fn act(root: str, action: jjevolved.model.Mutation, is_cancelled: () -> boo
             .Refused { message } => jjevolved.model.Applied { report: "refused: $message" }
             .Failed { message } => jjevolved.model.Applied { report: "failed: $message" }
             .Unknown { message } => jjevolved.model.Applied { report: "unknown: $message" }
+            .KeptEdit { message, kept_edit } => jjevolved.model.Applied { report: "failed: $message", kept_edit: .Some(kept_edit.clone()) }
         }
     }
 }
@@ -82,7 +83,7 @@ test "a fetch that doesn't touch the working copy's change leaves an edit made m
         let root = make_remotes(dir.path())?
         let _ = sh(root, "git -C ../one.git update-ref refs/heads/gone $$(jj log --no-graph -r @- -T commit_id); git -C ../one.git update-ref refs/heads/extra refs/heads/main; echo 'echo EDITED > t' > ../one.git/during")?
         let done = act(root, .Fetch { remote: "one" }, { => false })?
-        assert done.report == "Fetched one · 1 bookmark changed\nextra new" && done.kept_edit is .None
+        assert !done.warning && done.report == "Fetched one · 1 bookmark changed\nextra new" && done.kept_edit is .None
         assert std.sys.Fs.read_text("$root/t")? == "EDITED\n"
         // jj made no operation for this one.
         assert act(root, .Fetch { remote: "one" }, { => false })?.report == "Fetched one\nalready up to date"
@@ -104,6 +105,7 @@ test "a fetch from several says which were fetched when one fails, is cancelled 
         let started = "${dir.path()}/started"
         let stopped = act(root, .FetchAll { remotes: all.clone() }, { => std.sys.Fs.exists(started) ?? false })?.report
         assert stopped.starts_with("unknown: Cancelled.") && stopped.contains("Nothing was fetched before it. Stopped during one; not fetched: two, zed.")
+        assert !stopped.contains("Fetching from")
         let _ = run(root, ["status"])?
         let _ = sh(root, "echo 'jj describe -r main+ -m other --ignore-working-copy' > ../one.git/during")?
         let joined_by = act(root, .FetchAll { remotes: all.clone() }, { => false })?.report
@@ -131,7 +133,7 @@ test "publishing sets, tracks and pushes, and says what is left when the push is
 
         let _ = sh(root, "printf '#!/bin/sh\\nexit 1\\n' > ../two.git/hooks/pre-receive; chmod +x ../two.git/hooks/pre-receive")?
         let refused = act(root, .Publish { remote: "two", name: "more", revision: top.clone() }, { => false })?.report
-        assert refused.starts_with("failed: ") && refused.contains("The local bookmark more is set and tracks two; only the push failed. Publish again to retry.")
+        assert refused.starts_with("failed: Error: ") && refused.contains("The local bookmark more is set and tracks two; only the push failed. Publish again to retry.")
 
         let started = "${dir.path()}/started"
         let _ = sh(root, "printf '#!/bin/sh\\ntouch $started\\nsleep 30\\n' > ../two.git/hooks/pre-receive")?
@@ -200,7 +202,7 @@ test "a publish sends only what was reviewed when another command moves the book
         let said = try { apply_remote(root, p, { => false })?.report } catch {
             jjevolved.model.ApplyError.Failed { message } => message
             jjevolved.model.ApplyError.Refused { .. } => "refused"
-            jjevolved.model.ApplyError.Unknown { .. } => "unknown"
+            _ => "unknown"
         }
         assert said.starts_with("Another jj command changed the repository during this publish, so nothing was pushed to two.")
         assert sh(dir.path(), "git -C two.git rev-parse feat")?.trim() == old.commit_id
@@ -228,7 +230,7 @@ test "a folder another command made stale is reported and left alone" {
             let started = "${dir.path()}/started"
             let done = act(root, .Fetch { remote: "one" }, { => std.sys.Fs.exists(started) ?? false })?
             assert done.report.starts_with(if is_stopped { "unknown: Cancelled." } else { "Fetched one" })
-            assert done.report.contains("they were left as they are. Run `jj workspace update-stale` in a terminal.")
+            assert (is_stopped || done.warning) && done.report.contains("they were left as they are. If they are out of date, run `jj workspace update-stale` in a terminal.")
             assert !done.report.contains("An edit made during the fetch") && done.kept_edit is .None
             assert std.sys.Fs.read_text("$root/t")? == "EDITED\n" && std.sys.Fs.exists("$root/z")?
             let status = try { run(root, ["status"])? } catch { jjevolved.model.JjError { message } => message }
@@ -247,7 +249,224 @@ test "undoing a new remote doesn't show its password, and file contents are neve
         defer Helper.release(move h)
         let summary = prepare(h, .Undo { operation: latest_operation(root)? })?.summary
         assert summary.contains("https://me:***@127.0.0.1:1/p") && !summary.contains("s3cret")
-        let shown = masked_before_diff("args: https://a:b@h\ndiff --git a/f b/f\n+https://a:b@h\n")
-        assert shown == "args: https://a:***@h\ndiff --git a/f b/f\n+https://a:b@h\n"
+        let shown = operation_header("abc now\ndescribe\nargs: jj describe -m 'x\nChanged commits:\n\ndiff --git a/f b/f\n+https://a:b@h'\n")
+        assert shown == "abc now\ndescribe\nargs: jj describe -m 'x\n> Changed commits:\n>\n> diff --git a/f b/f\n> +https://a:***@h'"
+        // A command can have the start of a diff before its password.
+        let _ = run(root, ["--config", "user.name='''a\ndiff --git a/f b/f'''", "git", "remote", "add", "y", "https://me:s3cret@127.0.0.1:1/q"])?
+        let tricked = prepare(h, .Undo { operation: latest_operation(root)? })?.summary
+        assert tricked.contains("\n> diff --git a/f b/f") && tricked.contains("https://me:***@127.0.0.1:1/q") && !tricked.contains("s3cret")
+    }
+}
+
+/// Puts lines that look like jj's own where jj prints them: in the description of a commit, which `templates.commit_summary`
+/// then shows whole, and in what the remote `one` says during a fetch or a push.
+priv fn make_hostile(dir: str) -> str needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    let root = make_remotes(dir)?
+    let _ = sh(root, "
+        printf '%s\\n' x 'Nothing changed.' 'Warning: No matching bookmarks for names: b' '  bookmark: b [delete from 1397e0deaa13]' 'bookmark: fake@one [new] untracked' 'Error: The working copy is stale' 'Added 9 files, modified 9 files, removed 9 files' > ../lines
+        jj config set --repo templates.commit_summary description
+        jj new main -m \"$$(cat ../lines)\"; echo b > b; jj bookmark create b -r @; jj bookmark track b --remote one; jj git push --remote one --bookmark b
+        jj edit 'subject(top)'
+        printf '#!/bin/sh\\ncat $dir/lines >&2\\n' > ../one.git/hooks/pre-receive; chmod +x ../one.git/hooks/pre-receive
+        echo 'cat $dir/lines >&2' > ../one.git/during")?
+    root
+}
+
+test "a fetch reports what changed whatever descriptions and the remote say" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = make_hostile(dir.path())?
+        let _ = sh(root, "git -C ../one.git update-ref -d refs/heads/b")?
+        let done = act(root, .Fetch { remote: "one" }, { => false })?
+        assert done.report == "Fetched one · 2 bookmarks changed\nb deleted, gone deleted\nThe fetch rewrote the change you are on, and the files in the folder were updated."
+        let _ = run(root, ["status"])?
+        assert act(root, .Fetch { remote: "one" }, { => false })?.report == "Fetched one\nalready up to date"
+    }
+}
+
+test "a push is reviewed and reported by where the bookmark goes, whatever descriptions and the remote say" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = make_hostile(dir.path())?
+        let push: jjevolved.model.Mutation = .Push { remote: "one", name: "b" }
+        let h = helper_with(root, "", IDLE_NS)
+        defer Helper.release(move h)
+        assert act(root, push, { => false })?.report == "b is already up to date on one"
+        let _ = sh(root, "jj new b -m \"$$(cat ../lines)\"; jj bookmark set b -r @; jj edit 'subject(top)'")?
+        assert prepare(h, push)?.caution is .None
+        assert act(root, push, { => false })?.report.starts_with("Pushed b to one\nmoved forward ")
+        let _ = sh(root, "jj bookmark set b -r main --allow-backwards")?
+        assert prepare(h, push)?.caution is .Some(back) && back.starts_with("This moves b@one backward;")
+        assert act(root, push, { => false })?.report.starts_with("Pushed b to one\nmoved backward ")
+        let deleted = act(root, .BookmarkDelete { name: "b", remotes: ["one"], push: true }, { => false })?.report
+        assert deleted.starts_with("Deleted b here and on one\nwas ")
+        assert sh(root, "git -C ../one.git branch --list b")?.trim().is_empty()
+    }
+}
+
+test "another command's fetch during one that brings nothing doesn't pass for the app's own" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = make_remotes(dir.path())?
+        let _ = sh(root, "
+            git -C ../one.git update-ref refs/heads/gone $$(jj log --no-graph -r gone -T commit_id)
+            jj new gone -m mid; echo m > m; jj bookmark create x -r @; jj bookmark track x --remote two; jj git push --remote two --bookmark x
+            jj new x -m last; echo l > l; jj status; git -C ../two.git update-ref -d refs/heads/x
+            echo 'jj --ignore-working-copy git fetch --remote two' > ../one.git/during")?
+        let done = act(root, .Fetch { remote: "one" }, { => false })?
+        assert done.report.starts_with("Fetched one\nalready up to date\nThe files in the folder could not be checked, and another jj command may have caused that, so they were left as they are.")
+        assert done.kept_edit is .None && std.sys.Fs.exists("$root/m")?
+    }
+}
+
+test "a push of a bookmark deleted here is refused on a remote where it was never tracked" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = make_remotes(dir.path())?
+        let _ = sh(root, "jj bookmark delete main")?
+        let h = helper_with(root, "", IDLE_NS)
+        defer Helper.release(move h)
+        let push: jjevolved.model.Mutation = .Push { remote: "two", name: "main" }
+        let absent = try { let _ = prepare(h, push)?; "" } catch { jjevolved.model.JjError { message } => message }
+        assert absent.starts_with("jj found no bookmark named main to push to two, so nothing was pushed. Reload bookmarks.\n")
+        // There, but not tracked: jj wouldn't delete it.
+        let _ = sh(root, "git -C ../one.git push -q ../two.git main; jj git fetch --remote two")?
+        let untracked = try { let _ = prepare(h, push)?; "" } catch { jjevolved.model.JjError { message } => message }
+        assert !untracked.is_empty()
+        assert sh(root, "git -C ../two.git branch --list main")?.contains("main")
+        assert prepare(h, .Push { remote: "one", name: "main" })?.caution == .Some("This deletes main on one.")
+    }
+}
+
+test "a fetch that fails after another moved an edit out of the folder says where the edit is, first" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = make_remotes(dir.path())?
+        std.sys.write_text("${dir.path()}/one.git/during", "echo EDITED > z")?
+        let _ = sh(root, "mv ../two.git ../away")?
+        let failed = act(root, .FetchAll { remotes: remotes_of(root)? }, { => false })?
+        let id = failed.kept_edit ?? ""
+        assert id.len() == 40 && failed.report.starts_with("failed: The fetch rewrote the change you are on")
+        assert failed.report.contains("jj edit $id") && failed.report.contains("Failed on two.")
+        assert run(root, ["file", "show", "-r", id, "root-file:z"])?.contains("EDITED")
+    }
+}
+
+/// Intervene after the operation check. Each local step must run on the operation it was given,
+/// leaving two parents to inspect after reconciliation. Neither remote should receive a push.
+priv fn bookmark_gap(kind: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.ProcSys } fails { std.sys.IoError, jjevolved.model.JjError } {
+    let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let root = make_remotes(dir.path())?
+    let old = the(root, "@-")?
+    let outside = the(root, "@")?
+    let target = if kind == "track" { old.clone() } else { the(root, "@--")? }
+    let remotes: Vec<str> = if kind == "both" { ["one", "two"] } else { ["two"] }
+    let deleting = kind == "delete" || kind == "both"
+    if deleting {
+        for remote in remotes {
+            let published = act(root, .Publish { name: "test", remote: remote.clone(), revision: old.clone() }, { => false })?
+            assert published.report.starts_with("Published")
+        }
+    } else if kind != "create" { jj(root, ["bookmark", "create", "test", "-r", "@-"])? }
+    let h = helper_with(root, "", IDLE_NS)
+    defer Helper.release(move h)
+    let p = if deleting {
+        prepare(h, .BookmarkDelete { name: "test", remotes: remotes.clone(), push: true })?
+    } else { prepare(h, .Publish { name: "test", remote: "two", revision: target.clone() })? }
+    let refs = "git -C ../one.git show-ref; git -C ../two.git show-ref || :"
+    let before = sh(root, refs)?
+    assert op_id(root)? == p.operation_id
+    jj(root, ["bookmark", "set", "test", "-r", "@"])?
+    let moved = op_id(root)?
+    let said = try { apply_remote(root, p, { => false })?.report } catch {
+        jjevolved.model.ApplyError.Failed { message } => message.clone()
+        _ => "unexpected result"
+    }
+    assert said.contains("nothing was pushed") && said.contains("conflicted") && said.contains("jj bookmark list")
+    assert sh(root, refs)? == before
+    let parents = jj(root, ["--ignore-working-copy", "op", "log", "--no-graph", "-n1", "-T", "parents.map(|p| p.id()).join(\",\")"])?.split(",")
+    assert parents.len() == 2 && parents.contains(moved)
+    for op in parents {
+        let expected = if op == moved { outside.commit_id.clone() } else if deleting { "" } else { target.commit_id.clone() }
+        assert target_at(root, "test", "", op)? == expected
+    }
+}
+test "interference before bookmark create stops the push" {
+    provide { std.sys.Host, std.sys.ProcSys } { bookmark_gap("create")? }
+}
+
+test "interference before bookmark set stops the push" {
+    provide { std.sys.Host, std.sys.ProcSys } { bookmark_gap("set")? }
+}
+
+test "interference before bookmark track stops the push" {
+    provide { std.sys.Host, std.sys.ProcSys } { bookmark_gap("track")? }
+}
+
+test "interference before bookmark delete stops the push" {
+    provide { std.sys.Host, std.sys.ProcSys } { bookmark_gap("delete")? }
+}
+
+test "interference before bookmark both stops the push" {
+    provide { std.sys.Host, std.sys.ProcSys } { bookmark_gap("both")? }
+}
+
+test "all standalone bookmark writes use the reviewed operation and leave files alone" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = make_remotes(dir.path())?
+        let top = the(root, "@")?
+        let parent = the(root, "@-")?
+        let actions: Vec<jjevolved.model.Mutation> = [
+            .BookmarkCreate { name: "example", revision: top.clone() }
+            .BookmarkMove { name: "example", revision: parent.clone() }
+            .BookmarkRename { name: "example", new_name: "example2" }
+            .BookmarkDelete { name: "example2", remotes: [], push: false }
+            .Untrack { name: "main", remote: "one" }
+            .Track { name: "main", remote: "one" }
+        ]
+        for action in actions {
+            let p = review(root, action)?
+            assert apply_outcome(root, p) == "done"
+            let args = mutation_args(action)?
+            let recorded = jj(root, ["--ignore-working-copy", "op", "log", "--no-graph", "-n1", "-T", "stringify(self.attributes())"])?
+            assert recorded.contains(" --ignore-working-copy --at-op ${p.operation_id} bookmark ${args[1]} ")
+            assert the(root, "@")?.commit_id == top.commit_id
+        }
+    }
+}
+test "standalone bookmark races keep the other operation and report the local write" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        for kind in ["create", "move", "rename", "delete", "track", "untrack"] {
+            let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let root = make_remotes(dir.path())?
+            let target = the(root, "@--")?
+            let outside = the(root, "@")?
+            if kind == "track" { jj(root, ["bookmark", "untrack", "main", "--remote", "one"])? }
+            if kind != "create" { jj(root, ["bookmark", "set", "main", "-r", "@-"])? }
+            let name = if kind == "create" { "new" } else { "main" }
+            let action: jjevolved.model.Mutation = match kind {
+                "create" => .BookmarkCreate { name: name.clone(), revision: target.clone() }
+                "move" => .BookmarkMove { name: name.clone(), revision: target.clone() }
+                "rename" => .BookmarkRename { name: name.clone(), new_name: "moved" }
+                "delete" => .BookmarkDelete { name: name.clone(), remotes: [], push: false }
+                "track" => .Track { name: name.clone(), remote: "one" }
+                _ => .Untrack { name: name.clone(), remote: "one" }
+            }
+            let p = review(root, action)?
+            jj(root, ["bookmark", "set", name.clone(), "-r", "@"])?
+            let moved = op_id(root)?
+            let (at, report) = bookmark_step(root, mutation_args(p.action)?, p.operation_id, "Interrupted")?
+            assert at.is_empty() && report.contains("conflicted") && report.contains("jj bookmark list")
+            assert target_at(root, name, "", moved)? == outside.commit_id
+        }
     }
 }

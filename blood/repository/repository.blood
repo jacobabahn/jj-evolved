@@ -31,7 +31,8 @@ pub fn snapshot_op_id(root: str) -> str needs { std.sys.Process, std.sys.Env } f
 priv fn jj_diff(root: str, commit_id: str, paths: [str], is_stale: () -> bool) -> str needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
     let args: Vec<str> = ["--ignore-working-copy", "--at-op=@", "diff", "--revision", commit_id.clone(), "--git", "--"]
     for path in paths { args.push(literal_path(path)) }
-    terminal_text(run_until(root, args, TIMEOUT_NS, is_stale)?)
+    let odd = odd_files_in(parse_odd_files(run(root, odd_files_args(commit_id))?)?, paths)
+    terminal_text(quote_names(run_until(root, args, TIMEOUT_NS, is_stale)?, odd)?)
 }
 
 /// The description exactly as it is stored. The one in a `Revision` is cleaned for showing.

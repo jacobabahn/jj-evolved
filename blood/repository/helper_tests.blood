@@ -70,6 +70,7 @@ while IFS= read -r line; do
   fi
   case "$line" in
     *\"kind\":\"opId\"*) [ -n "$script" ] || script=opId ;;
+    *\"kind\":\"files\"*) script=echo: ;;
   esac
   case "$script" in
     echo:*)
@@ -280,7 +281,8 @@ test "the fake helper answers, records its launch and serves several requests th
             let ps = helper_pids(root)
             assert ps.len() == 1
             pid = ps[0]
-            assert helper_requests(root).len() == 5
+            // A diff takes two: the names with control characters in them are asked for as well.
+            assert helper_requests(root).len() == 6
             let starts = helper_lines("${root}/starts")
             assert starts.len() == 1
             assert starts[0] == "${pid}|0|--repository $root --ignore-working-copy --at-op=@ --no-pager --color=never --config ui.log-word-wrap=false serve"

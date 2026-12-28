@@ -1,0 +1,215 @@
+/// The Git menu and the lists under it, as data. Reading what they need happens in the background; choosing in them is in `menu.blood`.
+namespace jjevolved.app
+
+/// An entry of a menu while it is put together.
+struct Entry {
+    key: str = ""
+    name: str
+    description: str = ""
+    is_header: bool = false
+    does: MenuAct
+}
+
+/// A list of `entries`. The enum can't hold them as they are, since each has an act of its own.
+fn open(title: str, entries: Vec<Entry>, has_source: bool = true) -> MenuAct {
+    let rows: Vec<jjevolved.ui.PickRow> = []
+    let acts: Vec<MenuAct> = []
+    for i in 0..entries.len() {
+        let e = entries[i]
+        rows.push(jjevolved.ui.PickRow { id: i, key: e.key.clone(), name: e.name.clone(), description: e.description.clone(), is_header: e.is_header, is_hotkey: !e.key.is_empty() })
+        acts.push(e.does.clone())
+    }
+    .Open { title: title.clone(), rows, acts, has_source }
+}
+
+/// What choosing an entry does, or what reading something came to.
+pub enum MenuAct {
+    Nothing
+    /// Opens a list. `acts` has what each of the `rows` does, by its id.
+    Open { title: str, rows: Vec<jjevolved.ui.PickRow>, acts: Vec<MenuAct>, has_source: bool }
+    Notice { title: str, text: str }
+    /// Shows the preview of `action` first.
+    Confirm { action: jjevolved.model.Mutation }
+    /// Applies `action` at once, unless its preparation asks for a review.
+    Apply { action: jjevolved.model.Mutation }
+    /// Fetches from `remote`, then previews rebasing the stack of `revision` onto trunk.
+    Sync { remote: str, revision: jjevolved.model.Revision }
+    /// Takes a bookmark name, starting from `name`, to publish `revision` under.
+    AskPublish { remote: str, revision: jjevolved.model.Revision, name: str }
+    /// Takes a new name for the local bookmark `name`.
+    AskRename { name: str }
+    /// Lists every revision to move the local bookmark `name` to.
+    AskTarget { name: str }
+    Read { what: MenuRead }
+    /// Says why there is nothing more to do.
+    Say { text: str }
+}
+
+/// What a menu has to read before it can go on.
+pub enum MenuRead {
+    Git { revision: Option<jjevolved.model.Revision> }
+    /// Publishes the revision without the menu.
+    Publish { revision: jjevolved.model.Revision }
+    Remotes
+    /// Every bookmark. `known` are the revisions in the graph, which needn't be read.
+    Bookmarks { known: Vec<jjevolved.model.Revision> }
+    PushTo { remote: str }
+    PublishName { remote: str, revision: jjevolved.model.Revision }
+    /// Whether the stack can be synced at all, before anything is fetched.
+    Stack { revision: jjevolved.model.Revision }
+    /// What there is to rebase once it was fetched.
+    Trunk { revision: jjevolved.model.Revision }
+}
+
+priv const NO_REMOTES: str = "No Git remotes are configured. Add one in your terminal with jj git remote add <name> <url>."
+
+/// What is said while it is read.
+fn read_label(what: MenuRead) -> str {
+    match what {
+        .Git { .. } | .Publish { .. } | .Remotes => "Loading remotes…"
+        .Bookmarks { .. } => "Loading bookmarks…"
+        .PushTo { .. } => "Loading push bookmarks…"
+        .PublishName { .. } => "Loading bookmark name…"
+        .Stack { .. } | .Trunk { .. } => "Checking the stack…"
+    }
+}
+
+/// Reads what a menu asked for. It never writes.
+fn answer_menu(root: str, helper: jjevolved.repository.Helper, what: MenuRead) -> MenuAct needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    match what {
+        .Git { revision } => {
+            let remotes = helper.remotes()?
+            if remotes.is_empty() { return .Notice { title: "Git", text: NO_REMOTES.clone() } }
+            let found = jjevolved.model.PublishBookmarks { names: [], is_advance: false }
+            if revision is .Some(r) { found = helper.publish_bookmarks(r, helper.bookmarks()?)? }
+            git_menu(remotes, jjevolved.repository.default_push_remote(root, remotes), revision, found)
+        }
+        .Publish { revision } => {
+            let remotes = helper.remotes()?
+            if remotes.is_empty() { return .Notice { title: "Git", text: NO_REMOTES.clone() } }
+            publish_entry(remotes, jjevolved.repository.default_push_remote(root, remotes), revision, helper.publish_bookmarks(revision, helper.bookmarks()?)?)
+        }
+        .Remotes => remotes_menu(helper.remotes()?)
+        .Bookmarks { known } => read_bookmarks(root, helper, known)?
+        .PushTo { remote } => {
+            let bookmarks = helper.bookmarks()?
+            let entries: Vec<Entry> = []
+            for name in push_names(remote, bookmarks) {
+                let on: Option<jjevolved.model.Revision> = .None
+                if jjevolved.model.push_route(name, remote, bookmarks) is .Publish { commit_id, .. } && helper.resolve(commit_id, 1) is .One { revision } { on = .Some(revision.clone()) }
+                entries.push(push_entry(name, remote, bookmarks, on))
+            }
+            if entries.is_empty() { return .Notice { title: "Push bookmark", text: "No local or tracked deleted bookmarks to push." } }
+            open("Push to $remote", entries)
+        }
+        .PublishName { remote, revision } => .AskPublish { remote: remote.clone(), revision: revision.clone(), name: jjevolved.repository.generated_bookmark_name(root, revision) }
+        .Stack { revision } => {
+            if helper.trunk_rebase(revision)? is .Blocked { reason } { fail jjevolved.model.JjError { message: reason.clone() } }
+            let remotes = helper.remotes()?
+            if remotes.is_empty() { return .Notice { title: "Git", text: NO_REMOTES.clone() } }
+            each_remote(remotes, jjevolved.repository.default_push_remote(root, remotes), "Fetch from remote", { r => .Sync { remote: r.name.clone(), revision: revision.clone() } })
+        }
+        .Trunk { revision } => match helper.trunk_rebase(revision)? {
+            .Rebase { rebase } => .Confirm { action: .Rebase { rebase } }
+            .Nothing { reason } | .NoTrunk { reason } | .Blocked { reason } => .Say { text: reason.clone() }
+        }
+    }
+}
+
+/// Acts on the default remote, or asks which when there is none.
+fn each_remote(remotes: [jjevolved.model.Remote], preferred: Option<jjevolved.model.Remote>, title: str, does: jjevolved.model.Remote -> MenuAct) -> MenuAct {
+    if preferred is .Some(r) { return does(r) }
+    let entries: Vec<Entry> = []
+    for r in remotes { entries.push(Entry { name: r.name.clone(), description: jjevolved.repository.mask_passwords(r.url), does: does(r) }) }
+    open(title, entries)
+}
+
+/// With several remotes, an entry that fetches from all of them and names them.
+priv fn fetch_all_entry(remotes: [jjevolved.model.Remote], key: str) -> Vec<Entry> {
+    if remotes.len() < 2 { return [] }
+    let names: Vec<str> = []
+    let all: Vec<jjevolved.model.Remote> = []
+    for r in remotes {
+        names.push(r.name.clone())
+        all.push(r.clone())
+    }
+    [Entry { key: key.clone(), name: "Fetch all remotes", description: "Fetch from ${std.text.join(names, ", ")}, one at a time", does: .Apply { action: .FetchAll { remotes: all } } }]
+}
+
+fn publish_act(remote: str, name: str, revision: jjevolved.model.Revision) -> MenuAct { .Apply { action: .Publish { remote: remote.clone(), name: name.clone(), revision: revision.clone() } } }
+
+fn publish_entry(remotes: [jjevolved.model.Remote], preferred: Option<jjevolved.model.Remote>, revision: jjevolved.model.Revision, found: jjevolved.model.PublishBookmarks) -> MenuAct {
+    each_remote(remotes, preferred, "Push to remote", { r =>
+        let ask: MenuAct = .Read { what: .PublishName { remote: r.name.clone(), revision: revision.clone() } }
+        if found.names.is_empty() { return ask }
+        if found.names.len() == 1 { return publish_act(r.name, found.names[0], revision) }
+        let entries: Vec<Entry> = []
+        let about: str = if found.is_advance { "Advance this bookmark to the selected change, then push it" } else { "Already on the selected change" }
+        for name in found.names { entries.push(Entry { name: name.clone(), description: about.clone(), does: publish_act(r.name, name, revision) }) }
+        entries.push(Entry { name: "Other name…", description: "Create or move a bookmark by name", does: ask })
+        open("Bookmark to push to ${r.name}", entries)
+    })
+}
+
+fn git_menu(remotes: [jjevolved.model.Remote], preferred: Option<jjevolved.model.Remote>, revision: Option<jjevolved.model.Revision>, found: jjevolved.model.PublishBookmarks) -> MenuAct {
+    let to = match preferred { .Some(r) => " ${r.name}", .None => "" }
+    let after = if to.is_empty() { "to a remote" } else { "to$to" }
+    let entries: Vec<Entry> = []
+    if revision is .Some(target) {
+        let first = if found.names.is_empty() { "" } else { found.names[0].clone() }
+        let (name, description) = if found.names.len() > 1 {
+            ("Push this change", "Choose ${std.text.join(found.names, ", ")} or another name, then push $after")
+        } else if first.is_empty() {
+            ("Push this change", "Name a bookmark here, track it and push $after")
+        } else if found.is_advance {
+            ("Advance $first here and push", "Move bookmark $first forward to this change, then push $after")
+        } else { ("Push $first", "Track and push bookmark $first $after") }
+        entries.push(Entry { key: "p", name, description, does: publish_entry(remotes, preferred, target, found) })
+        if found.names.len() == 1 {
+            entries.push(Entry { key: "n", name: "Push under another name", description: "Name a bookmark here instead of $first, then push $after"
+                does: each_remote(remotes, preferred, "Push to remote", { r => .Read { what: .PublishName { remote: r.name.clone(), revision: target.clone() } } }) })
+        }
+    }
+    entries.push(Entry { key: "f", name: "Fetch$to", description: "Fetch bookmarks and commits"
+        does: each_remote(remotes, preferred, "Fetch from remote", { r => .Apply { action: .Fetch { remote: r.name.clone() } } }) })
+    entries.append_move(fetch_all_entry(remotes, "F"))
+    if revision is .Some(target) {
+        let from = if to.is_empty() { " from a remote" } else { to.clone() }
+        entries.push(Entry { key: "s", name: "Sync with trunk", description: "Fetch$from, then preview rebasing this change's stack onto trunk()", does: .Read { what: .Stack { revision: target.clone() } } })
+    }
+    entries.push(Entry { key: "r", name: "Remotes", description: "Push another bookmark or a deletion, or fetch from a chosen remote", does: .Read { what: .Remotes } })
+    open("Git", entries)
+}
+
+fn remotes_menu(remotes: [jjevolved.model.Remote]) -> MenuAct {
+    if remotes.is_empty() { return .Notice { title: "Git remotes", text: NO_REMOTES.clone() } }
+    let entries = fetch_all_entry(remotes, "")
+    for r in remotes {
+        let under: Vec<Entry> = [
+            Entry { name: "Fetch", description: "Fetch bookmarks and commits from this remote", does: .Apply { action: .Fetch { remote: r.name.clone() } } }
+            Entry { name: "Push bookmark", description: "Choose one bookmark to publish", does: .Read { what: .PushTo { remote: r.name.clone() } } }
+        ]
+        entries.push(Entry { name: r.name.clone(), description: jjevolved.repository.mask_passwords(r.url), does: open("Remote ${r.name}", under) })
+    }
+    open("Git remotes", entries, false)
+}
+
+/// The local bookmarks, and those deleted here that `remote` still has.
+priv fn push_names(remote: str, bookmarks: [jjevolved.model.Bookmark]) -> Vec<str> {
+    let names: Vec<str> = []
+    for b in bookmarks { if (b.remote.is_empty() || b.remote == remote && b.is_tracked) && !names.contains(b.name) { names.push(b.name.clone()) } }
+    names
+}
+
+/// `on` is the revision the bookmark is on, needed only when it has to be tracked first.
+priv fn push_entry(name: str, remote: str, bookmarks: [jjevolved.model.Bookmark], on: Option<jjevolved.model.Revision>) -> Entry {
+    let route = jjevolved.model.push_route(name, remote, bookmarks)
+    if route is .Refuse { reason } {
+        return Entry { name: name.clone(), description: "Track $name@$remote first", does: .Notice { title: "Push bookmark", text: reason.clone() } }
+    }
+    if route is .Publish { .. } && on is .Some(revision) {
+        return Entry { name: name.clone(), description: "Track $name@$remote, then publish this bookmark", does: publish_act(remote, name, revision) }
+    }
+    let is_here = bookmarks.any({ b => b.name == name && b.remote.is_empty() && !b.targets.is_empty() })
+    Entry { name: name.clone(), description: if is_here { "Publish this bookmark" } else { "Delete the remote bookmark after a review" }, does: .Apply { action: .Push { remote: remote.clone(), name: name.clone() } } }
+}

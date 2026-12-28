@@ -1,0 +1,306 @@
+/// The bookmark browser: a row for each name, and what can be done with it.
+namespace jjevolved.app
+
+/// How many revisions are asked for at a time. Each is named in full.
+priv const TARGETS_AT_ONCE: u64 = 500
+
+/// The bookmarks and remotes, and the revisions the bookmarks are on. `known` are those in the graph.
+fn read_bookmarks(root: str, helper: jjevolved.repository.Helper, known: Vec<jjevolved.model.Revision>) -> MenuAct needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    let bookmarks = helper.bookmarks()?
+    let remotes = helper.remotes()?
+    let on: Map<str, jjevolved.model.Revision> = Map.new()
+    for r in known { on.insert(r.commit_id.clone(), r.clone()) }
+    let missing: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for b in bookmarks { for id in b.targets { if !on.contains(id) && seen.insert(id.clone()) { missing.push("present($id)") } } }
+    let at: u64 = 0
+    while at < missing.len() {
+        let end = std.num.min(missing.len(), at + TARGETS_AT_ONCE)
+        // Without them the browser still works; those targets are named by their commit.
+        let found: Vec<jjevolved.model.Revision> = helper.revisions(std.text.join(missing.slice(at, end), " | "), .None) catch { jjevolved.model.JjError { .. } => [] }
+        for r in found { on.insert(r.commit_id.clone(), r.clone()) }
+        at = end
+    }
+    bookmarks_menu(bookmarks, remotes, jjevolved.repository.default_push_remote(root, remotes), on)
+}
+
+fn bookmarks_menu(bookmarks: Vec<jjevolved.model.Bookmark>, remotes: Vec<jjevolved.model.Remote>, preferred: Option<jjevolved.model.Remote>, on: Map<str, jjevolved.model.Revision>) -> MenuAct {
+    let entries: Vec<Entry> = [
+        Entry { name: "Remotes", is_header: true, does: .Nothing }
+        Entry { name: "Git remotes", description: "Fetch and push", does: .Read { what: .Remotes } }
+    ]
+    let names: Vec<str> = []
+    let named: Map<str, Vec<u64>> = Map.new()
+    for i in 0..bookmarks.len() {
+        let name = bookmarks[i].name.clone()
+        let same = named.remove(name) ?? []
+        if same.is_empty() { names.push(name.clone()) }
+        same.push(i)
+        named.insert(name, move same)
+    }
+    if !names.is_empty() { entries.push(Entry { name: "Bookmarks", is_header: true, does: .Nothing }) }
+    for name in names {
+        let same: Vec<jjevolved.model.Bookmark> = []
+        for i in named.get_cloned(name) ?? [] { same.push(bookmarks[i].clone()) }
+        entries.push(bookmark_entry(name, same, remotes, preferred, on))
+    }
+    open("Bookmarks", entries, false)
+}
+
+/// The row of `name`, where `same` are the local bookmark and the remote ones of that name.
+priv fn bookmark_entry(name: str, same: Vec<jjevolved.model.Bookmark>, remotes: Vec<jjevolved.model.Remote>, preferred: Option<jjevolved.model.Remote>, on: Map<str, jjevolved.model.Revision>) -> Entry {
+    let local: Option<jjevolved.model.Bookmark> = .None
+    let others: Vec<jjevolved.model.Bookmark> = []
+    let tracked: Vec<str> = []
+    for b in same {
+        if b.targets.is_empty() { continue }
+        if b.remote.is_empty() { local = .Some(b.clone()) }
+        if !jjevolved.model.is_real_remote(b) { continue }
+        others.push(b.clone())
+        if b.is_tracked { tracked.push(b.remote.clone()) }
+    }
+    let .Some(here) = local else { return remote_only_entry(name, others, on) }
+
+    let entries = resolve_entries(here, others, on)
+    entries.push(Entry { name: "Move bookmark", description: "Choose a new target revision", does: .AskTarget { name: name.clone() } })
+    entries.push(Entry { name: "Rename bookmark", description: "Give it a new name; it stays where it is", does: .AskRename { name: name.clone() } })
+    let there: Vec<str> = []
+    for r in tracked { there.push("$name@$r") }
+    entries.push(Entry {
+        name: "Delete bookmark", description: if there.is_empty() { "Delete the local bookmark" } else { "Delete the local bookmark, and optionally ${std.text.join(there, ", ")}" }
+        does: .Confirm { action: .BookmarkDelete { name: name.clone(), remotes: tracked.clone(), push: false } }
+    })
+    if !here.has_conflict {
+        for r in others {
+            if !r.is_tracked || r.ahead == 0 { continue }
+            entries.push(Entry { name: "Push to ${r.remote}", description: "Push the ${r.ahead} ${if r.ahead == 1 { "commit" } else { "commits" }} ${r.remote} lacks", does: push_act(r.remote, name) })
+        }
+        if here.is_local_only && others.is_empty() {
+            let to: str = match preferred { .Some(r) => r.name.clone(), .None => "a remote" }
+            entries.push(Entry { name: "Push to $to", description: "Add this bookmark to the remote and track it", does: each_remote(remotes, preferred, "Push to remote", { r => push_act(r.name, name) }) })
+        }
+    }
+    for r in others { entries.push(tracking_entry(r, true)) }
+
+    let states: Vec<str> = []
+    for r in others { states.push(sync_state(here, r)) }
+    // A tracked remote's state says already that it is in conflict.
+    let conflict: str = if here.has_conflict && tracked.is_empty() { "conflicted · " } else { "" }
+    let state = if !states.is_empty() { std.text.join(states, " · ") } else if here.is_local_only { "local only" } else { "local" }
+    Entry { name: "$name${if here.has_conflict { " !" } else { "" }}", description: "$conflict$state · ${targets_text(here, on)}", does: open(name, entries) }
+}
+
+/// A name with no local bookmark: it was deleted here, never tracked, or is Git's own.
+priv fn remote_only_entry(name: str, others: Vec<jjevolved.model.Bookmark>, on: Map<str, jjevolved.model.Revision>) -> Entry {
+    if others.is_empty() {
+        return Entry { name: name.clone(), description: "Local Git bookmark", does: .Notice { title: "Local Git bookmark", text: "The @git bookmark reflects the local Git repository. Manage it with Git." } }
+    }
+    let states: Vec<str> = []
+    let entries: Vec<Entry> = []
+    for r in others {
+        states.push("remote only on ${r.remote} (${if r.is_tracked { "tracked, deleted locally" } else { "untracked" }}) ${targets_text(r, on)}")
+        if r.is_tracked { entries.push(Entry { name: "Push deletion to ${r.remote}", description: "Delete this bookmark on the remote after a review", does: push_act(r.remote, name) }) }
+        entries.push(tracking_entry(r, false))
+    }
+    Entry { name: name.clone(), description: std.text.join(states, " · "), does: open(name, entries) }
+}
+
+priv fn push_act(remote: str, name: str) -> MenuAct { .Apply { action: .Push { remote: remote.clone(), name: name.clone() } } }
+
+priv fn tracking_entry(r: jjevolved.model.Bookmark, has_local: bool) -> Entry {
+    let there = "${r.name}@${r.remote}"
+    if !r.is_tracked {
+        return Entry { name: "Track $there", description: "Create or merge a local bookmark and follow future updates", does: .Confirm { action: .Track { remote: r.remote.clone(), name: r.name.clone() } } }
+    }
+    Entry {
+        name: "Untrack $there"
+        description: if has_local { "Keep the local bookmark; stop following remote updates" } else { "Keep $there on the remote; a later push will no longer delete it" }
+        does: .Confirm { action: .Untrack { remote: r.remote.clone(), name: r.name.clone() } }
+    }
+}
+
+/// The ways out of a conflict: moving the bookmark to one of its targets, each named by the tracked remotes that have it.
+/// The only one no remote has is the local side.
+priv fn resolve_entries(here: jjevolved.model.Bookmark, others: Vec<jjevolved.model.Bookmark>, on: Map<str, jjevolved.model.Revision>) -> Vec<Entry> {
+    if !here.has_conflict { return [] }
+    let sides: Vec<str> = []
+    let unnamed: u64 = 0
+    for id in here.targets {
+        let there: Vec<str> = []
+        for r in others { if r.is_tracked && r.targets.len() == 1 && r.targets[0] == id { there.push("${r.name}@${r.remote}") } }
+        if there.is_empty() { unnamed += 1 }
+        sides.push(std.text.join(there, ", "))
+    }
+    let out: Vec<Entry> = []
+    for i in 0..here.targets.len() {
+        let id = here.targets[i].clone()
+        let .Some(revision) = on.get_cloned(id) else { continue }
+        out.push(Entry {
+            name: if !sides[i].is_empty() { "Set to ${sides[i]}" } else if unnamed == 1 { "Keep local" } else { "Set to ${id[0..std.num.min(12, id.len())]}" }
+            description: "Resolve the conflict: move ${here.name} to ${revision_text(revision)}"
+            does: .Confirm { action: .BookmarkMove { name: here.name.clone(), revision } }
+        })
+    }
+    out
+}
+
+/// How the local bookmark stands against the one on a remote.
+priv fn sync_state(here: jjevolved.model.Bookmark, r: jjevolved.model.Bookmark) -> str {
+    if !r.is_tracked { return "untracked on ${r.remote}" }
+    // jj counts against one of the targets, which would mislead.
+    if here.has_conflict { return "conflicted with ${r.remote}" }
+    if !r.has_conflict && here.targets.len() == 1 && here.targets == r.targets { return "in sync with ${r.remote}" }
+    if r.ahead > 0 && r.behind > 0 { return "diverged from ${r.remote} (ahead ${r.ahead}, behind ${r.behind})" }
+    if r.ahead > 0 { "ahead of ${r.remote} by ${r.ahead}" } else if r.behind > 0 { "behind ${r.remote} by ${r.behind}" } else { "differs from ${r.remote}" }
+}
+
+priv fn revision_text(r: jjevolved.model.Revision) -> str {
+    let line = draw_first_line(r.description)
+    "${jjevolved.model.short_change_id(r)} ${if line.is_empty() { "(no description)" } else { line }}"
+}
+
+/// Where a bookmark is, as the graph names it. The several targets of a conflict go without their descriptions.
+priv fn targets_text(b: jjevolved.model.Bookmark, on: Map<str, jjevolved.model.Revision>) -> str {
+    let out: Vec<str> = []
+    for id in b.targets {
+        out.push(match on.get_cloned(id) {
+            .Some(r) => if b.targets.len() > 1 { jjevolved.model.short_change_id(r) } else { revision_text(r) }
+            .None => "commit ${id[0..std.num.min(12, id.len())]}"
+        })
+    }
+    std.text.join(out, ", ")
+}
+
+/// The deletion with its other answer to whether the remotes are included, when some track the bookmark.
+fn other_deletion(action: jjevolved.model.Mutation) -> Option<jjevolved.model.Mutation> {
+    let .BookmarkDelete { name, remotes, push } = action else { return .None }
+    if remotes.is_empty() { .None } else { .Some(.BookmarkDelete { name: name.clone(), remotes: remotes.clone(), push: !push }) }
+}
+
+/// What `r` does in the review of a deletion.
+fn deletion_hint(action: jjevolved.model.Mutation) -> Option<str> {
+    let .BookmarkDelete { remotes, push, .. } = action else { return .None }
+    if remotes.is_empty() { return .None }
+    .Some("${if push { "keep it on" } else { "also delete on" }} ${std.text.join(remotes, ", ")}")
+}
+
+/// `B`: takes the name of a bookmark in the row of the selected change.
+fn State.start_set_bookmark(mut s: State) {
+    let .Some(revision) = s.graph.snapshot.revisions.get_cloned(s.graph.selected) else { return }
+    s.trail = []
+    let _ = s.open_set_bookmark(revision, "")
+}
+
+/// Opens the field on `revision`, or on what it is by now. False when the graph has it no more.
+fn State.open_set_bookmark(mut s: State, revision: jjevolved.model.Revision, text: str) -> bool {
+    let .Some(now) = s.find_change(revision) else { return false }
+    // The graph stays as it is around the field, so a check under way is dropped.
+    s.request += 1
+    s.is_checking = false
+    s.mode = .SetBookmark { revision: now.clone() }
+    s.focus = Pane.Revisions
+    s.report("", false)
+    s.graph.open_names(now.commit_id, text)
+    // The history may have been read again behind a review.
+    if s.select_named(now) { s.load_diff(true) }
+    s.offer_names()
+    s.fit_panes()
+    true
+}
+
+/// Selects the revision that is named. Reading the history again may have left a temporary view, and with it the selection.
+/// False when it was selected already.
+priv fn State.select_named(mut s: State, revision: jjevolved.model.Revision) -> bool {
+    let height = s.rows_inside()
+    let .Some(at) = s.graph.snapshot.revisions.find_index({ r => r.commit_id == revision.commit_id }) else { return false }
+    if at == s.graph.selected { return false }
+    s.graph.select(at, height)
+    true
+}
+
+/// The same commit in the graph, or else the only one of its change.
+priv fn State.find_change(s: State, r: jjevolved.model.Revision) -> Option<jjevolved.model.Revision> {
+    let found: Vec<jjevolved.model.Revision> = []
+    for x in s.graph.snapshot.revisions {
+        if x.commit_id == r.commit_id { return .Some(x.clone()) }
+        if x.change_id == r.change_id { found.push(x.clone()) }
+    }
+    if found.len() == 1 { .Some(found[0].clone()) } else { .None }
+}
+
+/// Offers the bookmarks that match, when the text or the bookmarks changed.
+fn State.offer_names(mut s: State) {
+    let .SetBookmark { revision } = s.mode else { return }
+    let height = s.rows_inside()
+    s.graph.names.offer(s.bookmarks, revision.commit_id)
+    s.graph.reveal_names(height)
+}
+
+fn State.on_set_bookmark_key(mut s: State, revision: jjevolved.model.Revision, code: u32, mods: u8, is_repeat: bool, now: u64) {
+    if s.is_busy { return }
+    let is_ctrl = (mods & terminal.MOD_CTRL) != 0
+    if code == terminal.KEY_ESCAPE { return s.close_boxes(now) }
+    if code == terminal.KEY_ENTER {
+        // A new bookmark needs no review.
+        if !is_repeat { s.set_bookmark(revision) }
+        return
+    }
+    let is_back = code == terminal.KEY_UP || code == terminal.KEY_TAB && (mods & terminal.MOD_SHIFT) != 0 || is_ctrl && code == 'p'
+    if is_back || code == terminal.KEY_DOWN || code == terminal.KEY_TAB || is_ctrl && code == 'n' {
+        if s.graph.names.next(is_back) { s.edited_name() }
+        return
+    }
+    if s.graph.names.key(code, mods) { s.edited_name() }
+}
+
+fn State.edited_name(mut s: State) {
+    if s.is_error { s.report("", false) }
+    s.offer_names()
+}
+
+/// Enter: a new bookmark is made at once, as undo takes it back. Moving one is reviewed, since it may go backwards.
+priv fn State.set_bookmark(mut s: State, revision: jjevolved.model.Revision) {
+    let name = s.graph.names.text().trim().clone()
+    if name.is_empty() { return s.report("Type a bookmark name.", true) }
+    let .Some(at) = s.bookmarks.find_index({ b => b.remote.is_empty() && b.name == name }) else {
+        return s.apply_now(.BookmarkCreate { name, revision: revision.clone() }, "Creating bookmark…")
+    }
+    if s.bookmarks[at].targets.len() == 1 && s.bookmarks[at].targets[0] == revision.commit_id { return s.report("$name is already on this change.", true) }
+    s.prepare(.BookmarkMove { name, revision: revision.clone() })
+}
+
+/// Setting it failed, and the history was read again. The change may be another commit now, such as after its files were
+/// edited; then another Enter works.
+fn State.follow_set_bookmark(mut s: State) {
+    let .SetBookmark { revision } = s.mode.clone() else { return }
+    let said = s.message.replace(" Refresh and select it again.", "")
+    let .Some(now) = s.find_change(revision) else {
+        s.browse()
+        s.hold("$said The change isn't in the graph anymore.")
+        return
+    }
+    if now.commit_id == revision.commit_id {
+        // The diff is read again after this in any case.
+        let _ = s.select_named(now)
+        return s.offer_names()
+    }
+    let text = s.graph.names.text()
+    s.is_message_held = false
+    let _ = s.open_set_bookmark(now, text)
+    s.hold("$said Press Enter to try again.")
+}
+
+/// Reads every revision to move the bookmark `name` to, while its menu stays open.
+fn State.start_target(mut s: State) {
+    s.begin(.Destinations)
+    s.report("Loading destinations…", false)
+    s.effects.push(.Run(.Candidates { request: s.request, revset: "all()" }))
+}
+
+/// The bookmark whose target is being read, which is the entry chosen in the menu.
+fn State.moving_bookmark(s: State) -> Option<str> {
+    if !(s.mode is .Pick { pick: Pick { kind: .Menu, .. } }) { return .None }
+    let .Some(id) = s.picker.selection() else { return .None }
+    if id >= s.menu.acts.len() { return .None }
+    if s.menu.acts[id] is .AskTarget { name } { .Some(name.clone()) } else { .None }
+}

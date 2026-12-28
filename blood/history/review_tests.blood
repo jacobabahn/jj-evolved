@@ -133,10 +133,11 @@ test "ReviewView.draw shows an undo's summary and diff alone" {
 test "ReviewView.set_prefixes emphasises the graph's change IDs in the summary" {
     let r = review_open(review_prepared("● kkkkkkkk / 0123456789ab A", .None), 80, 5)
     assert !review_bold(review_paint(r), 2, 0)
-    r.set_prefixes([jjevolved.model.Revision {
+    let revision = jjevolved.model.Revision {
         commit_id: "", change_id: "kkkkkkkkkkkkkkkk", change_prefix: "kkk", description: "", author: "", bookmarks: "", tags: ""
         parents: [], is_working_copy: false, has_conflict: false
-    }])
+    }
+    r.set_prefixes([revision.clone(), revision])
     let app = review_paint(r)
     assert review_bold(app, 4, 0) && !review_bold(app, 5, 0)
 }
@@ -279,6 +280,9 @@ test "ReviewView.draw puts the scroll bar's thumb where the original does among 
     let long = std.text.repeat("word ", 40).trim_end()
     let text = "first\n$long\nshort\n$long\nx\nx\nx\nx\nx\nx\nlast"
     let r = review_open(review_prepared(text, .None), 40, 8)
+    // The original indents no rows, so there are fewer.
+    r.summary.hangs = false
+    r.resize(40, 8)
     let bars: Vec<str> = []
     for rows in [0i64, 1i64, 3i64, 6i64, 9i64, 12i64, 99i64] {
         r.scroll_by(std.i64.MIN)
@@ -366,4 +370,95 @@ test "ReviewView.draw names the squash over the second graph, and shows no graph
     let shown = std.text.join(review_rows(review_open(abandon, 61, 20)), "\n")
     assert shown.starts_with("This changes files on disk.") && shown.contains("a.ts") && shown.contains("Abandon k")
     assert !shown.contains("Current tree") && !shown.contains("undo") && !shown.contains("Undo")
+}
+
+/// Rows of `text`'s review in `width` columns that go on with a line, and how many of those could pass for a line of their own.
+priv fn review_continued(text: str, width: u16) -> (u64, u64) {
+    let r = review_open(review_prepared(text, .None), width, 1)
+    let starts = r.summary.row_starts()
+    let continued: u64 = 0
+    let wrong: u64 = 0
+    for line in 0..starts.len() - 1 {
+        let is_quoted = r.summary.diff.line_text(line).starts_with("> ")
+        for row in starts[line]..starts[line + 1] {
+            let shown = review_paint(r).row(0)
+            if row > starts[line] {
+                continued += 1
+                let half = r.summary.width.to_u64() / 2
+                let lead: str = if is_quoted { "> "[0..std.num.min(2, half)].clone() } else { " ".repeat(std.num.min(4, half)) }
+                if !shown.starts_with(lead) && !shown.trim_end().is_empty() { wrong += 1 }
+                // The first word of a line of the review's own, where it would be.
+                if ["Files:", "Into", "Scope:", "Onto", "Changed"].any({ start => shown.starts_with(start) }) { wrong += 1 }
+            }
+            r.scroll_by(1)
+        }
+    }
+    (continued, wrong)
+}
+
+test "no row that goes on with a description can pass for a line of the review's, at any width" {
+    // Each has a word that starts a row at one width or another.
+    let forged = "Files: FORGED Into FORGED Scope: FORGED Onto FORGED Changed commits: FORGED "
+    let long = "$forged${forged}wörter 日本語 $forged"
+    let text = "Abandon kkkkkkkk / 0123456789ab $long(+3 more lines)\n\nAffected revision/descendant context (up to 200):\nkkkkkkkk / 0123456789ab $long\n\nargs: jj describe -m '$long\n> $long\n> $long\n\nChanged commits:\n+ kkkkkkkk 01234567 $long"
+    let continued: u64 = 0
+    // One column is the scroll bar's.
+    for width in 3u16..160 {
+        let (rows, wrong) = review_continued(text, width)
+        assert wrong == 0
+        continued += rows
+    }
+    assert continued > 1000
+}
+
+test "a file's header is indented where it goes on, in a plain diff too, and the diff's code isn't" {
+    let name = "folder with spaces/diff --git a~FORGED b~FORGED"
+    let p = jjevolved.preview.PreviewView.new()
+    p.resize(30, 12)
+    p.set_content(jjevolved.preview.parse("diff --git a/$name b/$name\n--- a/$name\n+++ b/$name\n@@ -1,1 +1,1 @@\n-a line of code that is longer than the pane\n+b\n"), false)
+    let app = tui.TestApp.new<i32>(30, 12)
+    let theme = review_theme()
+    app.draw { mut v => p.draw(mut v, theme) }
+    let headers: u64 = 0
+    for i in 0..12 { if app.row(i).starts_with("diff --git") { headers += 1 } }
+    assert headers == 1
+}
+
+priv fn check_text_bar(app: tui.TestApp<i32>, height: u16, position: u64, last: u64) {
+    let top = app.row(0)
+    let bottom = app.row(height.to_u64() - 1)
+    assert (top.ends_with("█") || top.ends_with("▀")) == (position == 0)
+    assert (bottom.ends_with("█") || bottom.ends_with("▄")) == (position == last)
+    if height > 1 { assert app.contains("█") || app.contains("▄") || app.contains("▀") }
+}
+
+test "preview and review thumbs touch either end only at the corresponding row" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    // A single long line gives the preview no line number with which to estimate its position.
+    let text = "word ".repeat(600)
+    for _ in 0..12 {
+        let width = (3 + rng.below(85)).to_u16()
+        let height = (1 + rng.below(24)).to_u16()
+        let p = jjevolved.preview.PreviewView.new()
+        p.resize(width, height)
+        p.set_content(jjevolved.preview.parse(text.clone()), false)
+        let r = review_open(review_prepared(text, .None), width, height)
+        // Exercise the fallback for summaries too large to count as well.
+        if rng.below(2) == 0 { r.summary_starts.clear() }
+        let theme = review_theme()
+        let last = p.row_starts()[1] - height.to_u64()
+        let review_last = r.summary.row_starts()[1] - height.to_u64()
+        for index in 0..5 {
+            let pos = match index { 0 => 0, 1 => 1, 2 => rng.below(last), 3 => last - 1, _ => last }
+            p.scroll_by(std.i64.MIN)
+            p.scroll_by(pos.to_i64())
+            let app = tui.TestApp.new<i32>(width, height)
+            app.draw { mut v => p.draw(mut v, theme) }
+            check_text_bar(app, height, pos, last)
+            let to = match index { 0 => 0, 1 => 1, 2 => rng.below(review_last), 3 => review_last - 1, _ => review_last }
+            r.scroll_by(std.i64.MIN)
+            r.scroll_by(to.to_i64())
+            check_text_bar(review_paint(r), height, to, review_last)
+        }
+    }
 }

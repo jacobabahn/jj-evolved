@@ -17,31 +17,42 @@ test "names are read bare and quoted" {
     for bad in ["", "main", "\"open", "\"a\"x y", " x"] { assert take_name(bad, ' ') is .None }
 }
 
-priv fn dry(what: str) -> str { "Changes to push to o:\n  bookmark: \"m x\" [$what]\nDry-run requested, not pushing.\n" }
+priv fn moved(kind: PushKind, from: str, to: str) -> Option<PushChange> { .Some(PushChange { kind, from: from.clone(), to: to.clone() }) }
 
-test "a push that drops commits, deletes or can't be read asks for a review" {
-    assert push_caution("m x", "o", dry("add to 1397e0deaa13"))? is .None
-    assert push_caution("m x", "o", dry("move forward from 1397e0deaa13 to 2397e0deaa13"))? is .None
-    assert push_caution("m x", "o", dry("move backward from 1397e0deaa13 to 2397e0deaa13"))? == .Some("This moves m x@o backward; commits now on the remote bookmark will no longer be reachable from it.")
-    assert push_caution("m x", "o", dry("move sideways from 1397e0deaa13 to 2397e0deaa13"))?.is_some()
-    assert push_caution("m x", "o", dry("delete from 1397e0deaa13"))? == .Some("This deletes m x on o.")
-    assert push_caution("m x", "o", dry("shift to 1397e0deaa13"))? is .Some(why) && why.contains("does not say")
-    assert push_caution("m", "o", dry("add to 1397e0deaa13"))? is .Some(other) && other.contains("does not say")
-    assert push_caution("m", "o", "Bookmark m@o already matches m\nNothing changed.\n")? is .None
-    let missing = "Warning: No matching bookmarks for names: m\nNothing changed.\n"
-    let said = try { let _ = push_caution("m", "o", missing)?; "" } catch { jjevolved.model.JjError { message } => message }
-    assert said.starts_with("jj found no bookmark named m to push to o, so nothing was pushed.")
+/// A bookmark at `target`, or a deleted one when that is empty.
+priv fn on(name: str, remote: str, target: str) -> jjevolved.model.Bookmark {
+    let targets: Vec<str> = if target.is_empty() { [] } else { [target.clone()] }
+    jjevolved.model.Bookmark { name: name.clone(), remote: remote.clone(), targets, has_conflict: false, is_tracked: true, ahead: 0, behind: 0 }
+}
+
+test "a push that drops commits or deletes asks for a review" {
+    let a = "1397e0deaa13"
+    let b = "2397e0deaa13"
+    assert push_caution("m x", "o", .None) is .None
+    assert push_caution("m x", "o", moved(.Add, "", a)) is .None
+    assert push_caution("m x", "o", moved(.Forward, a, b)) is .None
+    assert push_caution("m x", "o", moved(.Backward, a, b)) == .Some("This moves m x@o backward; commits now on the remote bookmark will no longer be reachable from it.")
+    assert push_caution("m x", "o", moved(.Sideways, a, b)).is_some()
+    assert push_caution("m x", "o", moved(.Delete, a, "")) == .Some("This deletes m x on o.")
 }
 
 test "reports say what a push or fetch did" {
-    assert push_report("Pushed", "m", "o", "  bookmark: m [move forward from 1397e0deaa13 to 2397e0deaa13]\n")? == "Pushed m to o\nmoved forward 1397e0de → 2397e0de"
-    assert push_report("Pushed", "m", "o", "  bookmark: m [delete from 1397e0deaa13]\n")? == "Pushed m to o\ndeleted (was 1397e0de)"
-    assert push_report("Pushed", "m", "o", "Nothing changed.\n")? == "m is already up to date on o"
-    let output = "Fetching from Git remotes: o\nbookmark: a@o [updated] tracked\nbookmark: \"b c\"@\"o|x\" [new] untracked\nbookmark: d@o [deleted] untracked\nbookmark: e@o [new] untracked\n"
-    assert fetch_report("o", output) == "Fetched o · 4 bookmarks changed\na updated, b c new, d deleted, +1 more"
-    assert fetch_report("o", "Nothing changed.\n") == "Fetched o\nalready up to date"
-    assert fetch_all_report([("o", "bookmark: a@o [updated] tracked\n"), ("p", "Nothing changed.\n")]) == "Fetched 2 remotes · 1 bookmark changed\na@o updated"
+    let a = "1397e0deaa13"
+    let b = "2397e0deaa13"
+    assert push_report("Pushed", "m", "o", moved(.Forward, a, b)) == "Pushed m to o\nmoved forward 1397e0de → 2397e0de"
+    assert push_report("Pushed", "m", "o", moved(.Delete, a, "")) == "Pushed m to o\ndeleted (was 1397e0de)"
+    assert push_report("Pushed", "m", "o", .None) == "m is already up to date on o"
+    let before = [on("a", "o", a), on("a", "p", a), on("d", "o", a), on("same", "o", a), on("gone before", "o", ""), on("a", "", a)]
+    let after = [on("a", "o", b), on("a", "p", a), on("b c", "o", a), on("e", "o", a), on("same", "o", a), on("d", "o", ""), on("x", "", a)]
+    assert fetch_report(["o"], false, before, after) == "Fetched o · 4 bookmarks changed\na updated, b c new, d deleted, +1 more"
+    assert fetch_report(["p"], false, before, after) == "Fetched p\nalready up to date"
+    assert fetch_report(["p", "o"], true, before, after).starts_with("Fetched 2 remotes · 4 bookmarks changed\na@o updated, ")
     assert with_conflicts("r", []) == "r" && with_conflicts("r", ["a", "b"]) == "r\nnow conflicted: a, b"
+}
+
+test "only jj's own error decides which advice a failed push gets" {
+    assert !with_hint("Error: Won't push commit 1397e0deaa13 since it has no description").contains("Remote operation failed.")
+    assert with_hint("git: Error: Won't push commit\nError: Failed to push\nError: Won't push commit").contains("Remote operation failed.")
 }
 
 test "secrets in URLs are masked, and nothing else is" {

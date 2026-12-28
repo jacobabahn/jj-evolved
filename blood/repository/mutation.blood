@@ -60,7 +60,7 @@ pub fn prepare(helper: Helper, action: jjevolved.model.Mutation) -> jjevolved.mo
         }
         .Describe { revision, description } => {
             assert_current(helper, [revision.clone()], operation_id)?
-            summary = "Describe ${jjevolved.model.label(revision)}\n\n$description"
+            summary = "Describe ${jjevolved.model.label(revision)}\n\n${whole_description(description)}"
         }
         .Abandon { revision } => {
             assert_current(helper, [revision.clone()], operation_id)?
@@ -94,9 +94,20 @@ pub fn prepare(helper: Helper, action: jjevolved.model.Mutation) -> jjevolved.mo
         }
         .Undo { operation } => {
             if operation.id != operation_id { fail jj_error("The latest operation changed. Open operation history again.") }
-            let changes = run(helper.root, ["--ignore-working-copy", "--at-op=@", "op", "show", operation.id.clone(), "--no-graph", "--git", "-p"])?
+            // What it did is asked for apart from its header, which has the command as it was typed: that can hold a password,
+            // or lines like a diff's.
+            let show: Vec<str> = ["--ignore-working-copy", "--at-op=@", "op", "show", operation.id.clone()]
+            let changes = show.clone()
+            show.push("--no-op-diff")
+            changes.append_move(["-T", "\"\"", "--no-graph", "--config", ONE_LINE_COMMITS])
+            let odd = odd_files_of_operation(helper.root, operation.id)?
+            // Which of its commits' files each part of the diff is about isn't known, so a name with lines of its own can't be told from the diff.
+            let has_lines = odd.any({ f => f.path.contains("\n") || f.source.contains("\n") })
+            if !has_lines { changes.append_move(["--git", "-p"]) }
+            let shown = run_all(helper.root, [show, changes])?
             disk = undo_changes(helper.root, operation_id, project_operation(helper.root, operation_id, mutation_args(action)?)?)?
-            summary = "Undo this exact operation by applying its inverse:\n\n${short_operation_ids(terminal_text(masked_before_diff(readable_operation(helper.root, operation.id, changes)?)))}"
+            summary = "Undo this exact operation by applying its inverse:\n\n${operation_header(readable_operation(helper.root, operation.id, shown[0])?)}\n${with_quoted_names(shown[1], odd).0}"
+            if has_lines { summary.push("\nThe changes inside files are not shown, because files with these names are among them:\n${odd_names(odd)}") }
         }
     }
     if helper.op_id()? != operation_id { fail jj_error("Repository changed while preparing the preview. Try again.") }
@@ -137,8 +148,8 @@ pub const REWRITTEN_MESSAGE: str = "A change was rewritten since review. Reload 
 
 priv fn apply_local(root: str, prepared: jjevolved.model.PreparedMutation, args: [str]) -> jjevolved.model.Applied needs { std.sys.Process, std.sys.Env, std.sys.ProcSys } fails { jjevolved.model.ApplyError } {
     if args[0] == "bookmark" {
-        run_write(root, args, TIMEOUT_NS, WRITE_GRACE_NS)?
-        return jjevolved.model.Applied {}
+        let (_, report) = bookmark_step(root, args, prepared.operation_id, "Another jj command changed the repository during this bookmark update.")?
+        return jjevolved.model.Applied { warning: !report.is_empty(), report }
     }
     let marker = write_marker()
     let all: Vec<str> = [marker.clone()]
@@ -241,6 +252,19 @@ priv fn complete_squash(h: Helper, s: jjevolved.model.Squash) -> jjevolved.model
     full
 }
 
+/// Match the original's title trimming on the Into line alone. Neither the
+/// description quoted below it nor the revision used for the write is changed.
+priv fn into_label(destination: jjevolved.model.Revision) -> str {
+    let shown = destination.clone()
+    let text = destination.description.trim()
+    while text.starts_with("\u{feff}") { text = text[3..].trim() }
+    let suffix = text.find("\n") ?? text.len()
+    let title = text[0..suffix].trim_end()
+    while title.ends_with("\u{2028}") { title = title[0..title.len() - 3].trim_end() }
+    shown.description = "$title${text[suffix..]}"
+    jjevolved.model.label(shown)
+}
+
 /// `asked` names the files as they were chosen.
 priv fn squash_summary(h: Helper, asked: jjevolved.model.Squash) -> str needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
     let shown: Vec<str> = []
@@ -249,7 +273,7 @@ priv fn squash_summary(h: Helper, asked: jjevolved.model.Squash) -> str needs { 
     // Read again, because a Revision's is cleaned for showing.
     let description = match asked.description { .Some(d) => d.clone(), .None => full_description(h.root, asked.destination.commit_id)? }
     let changes = h.diff_files(asked.revision.commit_id, asked.files, { => false })?
-    "Squash from ${jjevolved.model.label(asked.revision)}\nInto ${jjevolved.model.label(asked.destination)}\nFiles: $names\nThe source is abandoned if emptied.\nDestination description:\n$description\n\n$changes"
+    "Squash from ${jjevolved.model.label(asked.revision)}\nInto ${into_label(asked.destination)}\nFiles: $names\nThe source is abandoned if emptied.\nDestination description:\n${whole_description(description)}\n\n$changes"
 }
 
 /// `r` and every descendant, which is what a rebase with descendants moves.
@@ -269,10 +293,31 @@ pub fn latest_operation(root: str) -> jjevolved.model.Operation needs { std.sys.
     jjevolved.model.Operation { id: o.id.clone(), description: short_operation_ids(terminal_text(o.description)), time: terminal_text(o.time), is_current: o.current }
 }
 
-/// jj shows an operation's command, which can hold a remote's URL. File contents stay exactly as they are.
-priv fn masked_before_diff(changes: str) -> str {
-    let at = if changes.starts_with("diff --git ") { 0 } else { changes.find("\ndiff --git ") ?? changes.len() }
-    "${mask_passwords(changes[0..at])}${changes[at..]}"
+/// jj's default summary of a commit, which has only the first line of its description. A user's own can have all of it.
+priv const ONE_LINE_COMMITS: str = "templates.commit_summary=\"format_commit_summary_with_refs(self, bookmarks)\""
+
+/// What jj says about an operation before its changes, with short IDs and without passwords. The command comes last. Its
+/// second line and later ones, such as a typed description's, are marked, so they can't pass for the list of changes below.
+priv fn operation_header(shown: str) -> str {
+    let out: Vec<str> = []
+    let is_command = false
+    for line in short_operation_ids(mask_passwords(terminal_text(shown).trim_end())).split("\n") {
+        out.push(if is_command { quoted(line) } else { line.clone() })
+        is_command = is_command || line.starts_with("args: ")
+    }
+    std.text.join(out, "\n")
+}
+
+/// `text` with every line marked, so that none can pass for the review's own.
+priv fn quoted(text: str) -> str {
+    let lines: Vec<str> = []
+    for line in text.split("\n") { lines.push(if line.is_empty() { ">" } else { "> $line" }) }
+    std.text.join(lines, "\n")
+}
+
+/// A description that is itself under review: all of it, marked.
+priv fn whole_description(text: str) -> str {
+    if text.trim().is_empty() { "(no description)" } else { quoted(text.trim_end()) }
 }
 
 /// jj writes operation IDs in full, 128 hex characters. The first 12, which its op log shows, still name the operation.

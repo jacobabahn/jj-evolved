@@ -9,6 +9,7 @@ layer FakeJj: std.sys.Process needs { std.sys.Fs } {
             else if line.contains("--template") { "○  ${BASE_RECORD}\n│  ::jj-evolved-description::\n" }
             else if line.contains("config get") { std.sys.Fs.read_text("/revset") ?? "" }
             else if line.contains("--version") { std.sys.Fs.read_text("/version") ?? "" }
+            else if line.contains("-T if(") { "" }
             else if line.contains("diff") { "+\u{1b}]0;x\u{7}\n" }
             else { "/repo\n" }
         std.sys.Output { status: .Code { code: 0 }, stdout, stderr: "" }
@@ -40,6 +41,7 @@ test "each question asks jj with the original's arguments" {
 /repo: --no-pager --color=never --ignore-working-copy config get revsets.log
 /repo: --no-pager --color=never --ignore-working-copy --at-op=@ op log --no-graph --limit 1 -T id
 /repo: --no-pager --color=never op log --no-graph --limit 1 -T id
+/repo: --no-pager --color=never --ignore-working-copy diff -r abc -T $ODD_FILES
 /repo: --no-pager --color=never --ignore-working-copy --at-op=@ diff --revision abc --git --
 "
     }

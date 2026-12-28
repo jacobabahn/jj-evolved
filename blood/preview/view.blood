@@ -19,12 +19,21 @@ pub struct PreviewView {
     pub draws_bar: bool = true
     /// The change IDs whose unique prefix is emphasised in text.
     pub prefixes: Vec<jjevolved.model.ChangePrefix> = []
+    /// Whether the rows any line goes on in are indented, so that none can pass for a line of its own. Those of a file's header
+    /// always are, since a name can have anything in it, and code has a gutter for that.
+    pub hangs: bool = false
     /// Whether there is more than fits, which takes the last column for the scroll bar.
     priv has_bar: bool = false
 }
 
 /// Columns a gutter must leave for code, or it shrinks to the sign.
 const MIN_CODE: u64 = 8
+
+/// Columns that rows after a line's first are indented by, with `hangs`. No line of a review starts with as many spaces.
+const HANGING: u64 = 4
+
+/// What the review puts before each line of a description. Rows after the first have it too.
+const QUOTE: str = "> "
 
 /// Bytes of a metadata line's label.
 const LABEL: u64 = 10
@@ -218,13 +227,27 @@ priv fn PreviewView.gutter(p: PreviewView, line: Line) -> u64 {
     if width >= full + MIN_CODE { full } else { std.num.min(2, width) }
 }
 
+/// What the rows after the first of line `i` start with. Even two columns leave one for text.
+priv fn PreviewView.lead(p: PreviewView, i: u64) -> str {
+    let kind = p.diff.lines[i].kind
+    if kind != .Header && !p.hangs || is_code(p.diff.lines[i]) { return "" }
+    let first = i
+    while first > 0 && p.diff.lines[first].continued { first -= 1 }
+    let most = p.text_width() / 2
+    if p.diff.line_text(first).starts_with(QUOTE) { return QUOTE[0..std.num.min(QUOTE.len(), most)].clone() }
+    " ".repeat(std.num.min(HANGING, most))
+}
+
 /// Cuts `text`, which is line `i` as shown, into screen rows. There is always at least one.
 priv fn PreviewView.wrap(p: PreviewView, text: str, i: u64, mut rows: Vec<Row>) {
     let cols = p.text_width() - p.gutter(p.diff.lines[i])
+    let later = cols - p.lead(i).len()
+    let is_later = p.diff.lines[i].continued
     let at: u64 = 0
     rows.clear()
     loop {
-        let row = next_row(text, at, cols, p.width_method)
+        let row = next_row(text, at, if is_later { later } else { cols }, p.width_method)
+        is_later = true
         rows.push(row)
         if row.next >= text.len() { break }
         at = row.next
@@ -306,7 +329,7 @@ priv fn PreviewView.draw_lines<Msg>(p: PreviewView, mut v: tui.View<Msg>, theme:
             if now.new.language is .WebScript { mark_built_in_types(text, mut spans) }
             sides = .Some(now)
             hunk = line.hunk
-            mark_code(line, text, spans, theme, mut marks)
+            for span in spans { marks.push(Mark { start: span.start, end: span.end, style: tone_style(span.tone, theme) }) }
         } else if line.kind is .Meta && !line.continued {
             mark_meta(text, p.diff.change_prefix, theme, mut marks)
         } else if line.kind is .Text && !line.continued {
@@ -314,18 +337,19 @@ priv fn PreviewView.draw_lines<Msg>(p: PreviewView, mut v: tui.View<Msg>, theme:
         }
         let first = if i == p.top.line { row_at(of_line, p.top.at) } else { 0 }
         let mark: u64 = 0
+        let lead = p.lead(i)
         for r in first..of_line.len() {
             if left == 0 { return }
-            p.draw_row(mut v, theme, line, text, of_line[r], marks, mut mark)
+            p.draw_row(mut v, theme, line, if r > 0 || line.continued { lead } else { "" }, text, of_line[r], marks, mut mark)
             left -= 1
         }
     }
 }
 
 /// `mark` is the first of `marks` that may reach this row, and moves on with the rows.
-priv fn PreviewView.draw_row<Msg>(p: PreviewView, mut v: tui.View<Msg>, theme: jjevolved.ui.Theme, line: Line, text: str, row: Row, marks: Vec<Mark>, mut mark: u64) {
+priv fn PreviewView.draw_row<Msg>(p: PreviewView, mut v: tui.View<Msg>, theme: jjevolved.ui.Theme, line: Line, lead: str, text: str, row: Row, marks: Vec<Mark>, mut mark: u64) {
     let gutter = p.gutter(line)
-    let width = p.text_width() - gutter
+    let width = p.text_width() - gutter - lead.len()
     let background = match line.kind {
         .Added => theme.added_bg
         .Removed => theme.removed_bg
@@ -339,6 +363,7 @@ priv fn PreviewView.draw_row<Msg>(p: PreviewView, mut v: tui.View<Msg>, theme: j
     }
     let whole = v.open_row(height: .fixed(1))
     if gutter > 0 { draw_gutter(mut v, theme, line, gutter, row.start == 0 && !line.continued) }
+    if !lead.is_empty() { v.text(lead, width: .fixed(lead.len().to_u16()), height: .fixed(1), foreground: foreground, background: background) }
     // Its own leaf, so a mark that combines with what is before it can't join the gutter.
     let rich = v.open_rich(width: .fixed(width.to_u16()), height: .fixed(1), foreground: foreground, background: background)
     marked_spans(mut v, text, row.start, row.end, marks, mut mark)
@@ -363,23 +388,6 @@ priv fn draw_gutter<Msg>(mut v: tui.View<Msg>, theme: jjevolved.ui.Theme, line: 
         v.span(sign)
     }
     v.end_rich(move rich)
-}
-
-priv fn mark_code(line: Line, text: str, spans: Vec<syntax.Span>, theme: jjevolved.ui.Theme, mut marks: Vec<Mark>) {
-    if !line.continued && is_conflict_edge(text) {
-        marks.push(Mark { start: 0, end: text.len(), style: tui.Style { foreground: theme.conflict, bold: true } })
-        return
-    }
-    for s in spans { marks.push(Mark { start: s.start, end: s.end, style: tone_style(s.tone, theme) }) }
-}
-
-/// Whether `text` opens or closes a conflict: 7 or more `<` or `>`, then a space or nothing.
-priv fn is_conflict_edge(text: str) -> bool {
-    let b: [u8] = text
-    if b.is_empty() || (b[0] != '<' && b[0] != '>') { return false }
-    let n: u64 = 0
-    while n < b.len() && b[n] == b[0] { n += 1 }
-    n >= 7 && (n == b.len() || b[n] == ' ')
 }
 
 priv fn mark_meta(text: str, change_prefix: u64, theme: jjevolved.ui.Theme, mut marks: Vec<Mark>) {
@@ -412,5 +420,27 @@ priv fn PreviewView.draw_bar<Msg>(p: PreviewView, mut v: tui.View<Msg>, theme: j
     let total = std.num.max(p.diff.lines.len(), height + 1)
     let end = total - height
     let offset = if p.top == last { end } else { std.num.min(p.top.line * end / std.num.max(1, last.line), end - 1) }
-    jjevolved.ui.draw_scrollbar(mut v, theme, p.height, total, offset)
+    draw_text_bar(mut v, theme, p.height, total, offset, p.top == (Top {}), p.top == last)
+}
+
+/// Lines can stand in for many rows. Use the actual scroll limits, even when the estimate or rounding says otherwise.
+pub fn draw_text_bar<Msg>(mut v: tui.View<Msg>, theme: jjevolved.ui.Theme, height: u16, total: u64, offset: u64, at_top: bool, at_end: bool) {
+    let h = height.to_u64()
+    if h == 0 || total <= h { return }
+    let track = h * 2
+    let size = std.num.max(1, track * h / total)
+    let travel = track - size
+    let range = total - h
+    let rounded = (std.num.min(offset, range) * travel + range / 2) / range
+    // With a one-row track the two ends alone use both halves. No middle position can be shown there.
+    let start = if at_top { 0 } else if at_end { travel } else { std.num.max(1, std.num.min(rounded, travel - 1)) }
+    let end = if at_end { track } else { std.num.min(track - 1, start + size) }
+    let bar = ""
+    for i in 0..h {
+        if i > 0 { bar.push("\n") }
+        let upper = i * 2 >= start && i * 2 < end
+        let lower = i * 2 + 1 >= start && i * 2 + 1 < end
+        bar.push(if upper && lower { "█" } else if upper { "▀" } else if lower { "▄" } else { " " })
+    }
+    v.text(bar, foreground: theme.border, width: .fixed(1), height: .fixed(height))
 }

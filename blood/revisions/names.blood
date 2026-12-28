@@ -1,0 +1,100 @@
+/// Typing the name of a bookmark into a revision's row, with the local bookmarks it could be offered below.
+namespace jjevolved.revisions
+
+/// A bookmark offered: moving it, unless it is on the revision already.
+priv struct NameChoice { name: str, detail: str }
+
+/// The field, and which of the names offered was taken last.
+pub struct NameList {
+    priv field: jjevolved.ui.Field
+    priv choices: Vec<NameChoice> = []
+    priv at: Option<u64> = .None
+    /// The field's text and caret after a name was taken.
+    priv taken: Option<(str, u64)> = .None
+}
+
+pub fn NameList.new(text: str) -> NameList { NameList { field: jjevolved.ui.Field.line(text) } }
+
+pub fn NameList.text(l: NameList) -> str { l.field.text() }
+
+pub fn NameList.key(mut l: NameList, code: u32, mods: u8) -> bool { l.field.key(code, mods) }
+
+pub fn NameList.paste(mut l: NameList, text: str) { l.field.paste(text) }
+
+/// Whether a name was taken and not changed since.
+pub fn NameList.is_taken(l: NameList) -> bool { l.taken is .Some((text, caret)) && text == l.field.text() && caret == l.field.caret() }
+
+/// Offers the local bookmarks whose name has the text, those that start with it first, for the revision `commit_id`.
+pub fn NameList.offer(mut l: NameList, bookmarks: Vec<jjevolved.model.Bookmark>, commit_id: str) {
+    if l.is_taken() { return }
+    l.taken = .None
+    l.at = .None
+    let typed = l.field.text().trim().clone()
+    let needle = jjevolved.ui.lower(typed)
+    let order: Vec<(str, u64)> = []
+    for i in 0..bookmarks.len() {
+        let b = bookmarks[i]
+        if !b.remote.is_empty() || b.targets.is_empty() || b.name == typed { continue }
+        let name = jjevolved.ui.lower(b.name)
+        if !name.contains(needle) { continue }
+        order.push(("${if name.starts_with(needle) { "0" } else { "1" }}${sort_key(b.name)}", i))
+    }
+    order.sort_by(|a, b| std.text.cmp(a.0, b.0))
+    l.choices = []
+    for (_, i) in order {
+        let b = bookmarks[i]
+        let from: Vec<str> = []
+        for id in b.targets { from.push(id[0..std.num.min(8, id.len())].clone()) }
+        l.choices.push(NameChoice { name: b.name.clone(), detail: if b.targets.contains(commit_id) { "already here" } else { "move from ${std.text.join(from, ", ")}" } })
+    }
+}
+
+/// Takes the next name, or the one before, going round. False without any.
+pub fn NameList.next(mut l: NameList, is_backwards: bool) -> bool {
+    let n = l.choices.len()
+    if n == 0 { return false }
+    let at = match l.at {
+        .Some(at) => if is_backwards { (at + n - 1) % n } else { (at + 1) % n }
+        .None => if is_backwards { n - 1 } else { 0 }
+    }
+    l.at = .Some(at)
+    let name = l.choices[at].name.clone()
+    l.field.set(name, name.len())
+    l.taken = .Some((name.clone(), name.len()))
+    true
+}
+
+priv fn names_first(l: NameList) -> u64 { if l.at is .Some(at) { std.u64.saturating_sub(at, SHOWN - 1) } else { 0 } }
+
+/// Up to four names, and how many more there are.
+fn NameList.rows(l: NameList) -> u64 { std.num.min(l.choices.len() - names_first(l), SHOWN + 1) }
+
+/// Draws row `row` of them after the graph's `lane`.
+fn NameList.draw_row<Msg>(l: NameList, mut v: tui.View<Msg>, theme: jjevolved.ui.Theme, lane: str, row: u64, width: u16) {
+    let method = v.width_method
+    let from = names_first(l)
+    let to = std.num.min(l.choices.len(), from + SHOWN)
+    let cols: u64 = 0
+    for i in from..to { cols = std.num.max(cols, ui.tokens.str_width_with(jjevolved.ui.clean(l.choices[i].name), method)) }
+    cols = std.num.min(cols, LABEL_COLS)
+    let first = v.decl.spans.len()
+    let line = v.open_rich(width: .fixed(width), height: .fixed(1), background: theme.panel)
+    v.span("   ")
+    jjevolved.ui.graph_spans(mut v, lane, theme)
+    if row < SHOWN {
+        let choice = l.choices[from + row]
+        let name = ui.tokens.fit(jjevolved.ui.clean(choice.name), cols, ui.tokens.Cut.Right)
+        let shown = " ${jjevolved.ui.pad_to(name, cols, method)} "
+        if l.at == .Some(from + row) { v.span(shown, foreground: theme.menu_text, background: theme.menu) } else { v.span(shown, foreground: theme.bookmark) }
+        v.span(" ${choice.detail}", foreground: theme.muted)
+    } else { v.span(" +${l.choices.len() - to} more", foreground: theme.muted) }
+    jjevolved.ui.cut_spans(mut v, first, width)
+    v.end_rich(move line)
+}
+
+/// Draws the field, on the band of the selected revision.
+fn NameList.draw_field<Msg>(l: NameList, mut v: tui.View<Msg>, theme: jjevolved.ui.Theme, width: u16) {
+    let inside = theme
+    inside.text = theme.bookmark
+    l.field.draw(mut v, "name-field", inside, width, 1, "bookmark name")
+}

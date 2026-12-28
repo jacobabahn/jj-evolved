@@ -3,10 +3,10 @@ namespace jjevolved.app
 
 /// An entry of the action menu. Only what the port can do is listed.
 @derive(Copy, Eq)
-priv enum Action { Describe, DescribeInEditor, Edit, New, Rebase, RebaseDescendants, Squash, Abandon, Files, Status, Undo, LoadMore }
+priv enum Action { Describe, DescribeInEditor, Edit, New, Rebase, RebaseDescendants, Squash, Abandon, SetBookmark, Publish, Git, Files, Status, Undo, LoadMore }
 
 /// The menu in order. An entry without an action is a header.
-priv const ACTIONS: [(Option<Action>, str, str, str); 16] = [
+priv const ACTIONS: [(Option<Action>, str, str, str); 20] = [
     (.None, "", "Edit", "")
     (.Some(.Describe), "Enter", "Describe", "Edit the selected change's description in the app")
     (.Some(.DescribeInEditor), "D", "Describe in editor", "Edit the full multiline description in JJ's configured editor")
@@ -17,6 +17,10 @@ priv const ACTIONS: [(Option<Action>, str, str, str); 16] = [
     (.Some(.RebaseDescendants), "—", "Rebase with descendants", "Move the selected change and its descendants")
     (.Some(.Squash), "S", "Squash", "Choose destination, files and description in a form")
     (.Some(.Abandon), "a", "Abandon", "Remove the selected change and rebase its descendants")
+    (.None, "", "Bookmarks & remotes", "")
+    (.Some(.SetBookmark), "B", "Set bookmark", "Create a bookmark on the selected change, or move an existing one here")
+    (.Some(.Publish), "—", "Publish change", "Push under this change's bookmark, advance the nearest one, or name a new one")
+    (.Some(.Git), "g", "Git", "Push the selected change, fetch, sync its stack with trunk, or browse remotes")
     (.None, "", "Inspect", "")
     (.Some(.Files), "l", "Browse changed files", "Preview one file at a time")
     (.None, "", "Repository", "")
@@ -36,7 +40,7 @@ fn State.open_actions(mut s: State) {
     s.open_picker("Actions", move rows, .Actions)
 }
 
-priv fn State.open_picker(mut s: State, title: str, move rows: Vec<jjevolved.ui.PickRow>, move kind: PickKind) {
+fn State.open_picker(mut s: State, title: str, move rows: Vec<jjevolved.ui.PickRow>, move kind: PickKind) {
     // The graph stays as it is behind the list, so a check under way is dropped.
     s.request += 1
     s.is_checking = false
@@ -47,14 +51,17 @@ priv fn State.open_picker(mut s: State, title: str, move rows: Vec<jjevolved.ui.
     s.fit_pick()
 }
 
-fn State.on_pick_key(mut s: State, pick: Pick, code: u32, mods: u8, is_held: bool, now: u64) {
+fn State.on_pick_key(mut s: State, pick: Pick, code: u32, mods: u8, is_held: bool, is_repeat: bool, now: u64) {
     if s.is_busy { return }
     let is_ctrl = (mods & terminal.MOD_CTRL) != 0
     if code == terminal.KEY_DOWN || is_ctrl && code == 'n' { return s.step_pick(true) }
     if code == terminal.KEY_UP || is_ctrl && code == 'p' { return s.step_pick(false) }
     if code == terminal.KEY_PAGE_DOWN || code == terminal.KEY_PAGE_UP { return s.pick_view.page(if code == terminal.KEY_PAGE_DOWN { 1 } else { -1 }) }
     if code == terminal.KEY_ENTER {
-        if !is_held && s.picker.selection() is .Some(id) { s.choose_row(pick, id, now) }
+        // Some rows write at once, so an Enter still down from the box before, or from a try that failed, mustn't choose one.
+        if is_repeat { return }
+        if pick.kind is .Menu { return s.choose_act(s.picker.selection(), now) }
+        if s.picker.selection() is .Some(id) { s.choose_row(pick, id, now) }
         return
     }
     if pick.is_filtering {
@@ -68,6 +75,16 @@ fn State.on_pick_key(mut s: State, pick: Pick, code: u32, mods: u8, is_held: boo
         s.filter_picker(text)
         return
     }
+    if pick.kind is .Menu && (mods == 0 || mods == terminal.MOD_SHIFT) {
+        let typed = if mods != 0 && code >= 'a' && code <= 'z' { code - 32 } else { code }
+        if s.picker.hotkey(typed) is .Some(id) {
+            if !is_held {
+                s.picker.select(id)
+                s.choose_act(.Some(id), now)
+            }
+            return
+        }
+    }
     if mods != 0 { return }
     match code {
         'j' => s.step_pick(true)
@@ -76,17 +93,12 @@ fn State.on_pick_key(mut s: State, pick: Pick, code: u32, mods: u8, is_held: boo
             s.field = jjevolved.ui.Field.line("")
             s.mode = .Pick { pick: Pick { kind: pick.kind.clone(), is_filtering: true } }
         }
-        _ if code == terminal.KEY_ESCAPE || code == 'h' || code == terminal.KEY_LEFT => {
-            s.browse()
-            s.report("", false)
-            s.return_to_diff()
-            s.refresh_if_wanted(now)
-        }
+        _ if code == terminal.KEY_ESCAPE || code == 'h' || code == terminal.KEY_LEFT => if !s.go_back() { s.close_boxes(now) }
         _ => {}
     }
 }
 
-priv fn State.step_pick(mut s: State, is_down: bool) {
+fn State.step_pick(mut s: State, is_down: bool) {
     let before = s.picker.selection()
     s.picker.step(is_down)
     if s.picker.selection() != before { s.preview_target() }
@@ -94,15 +106,24 @@ priv fn State.step_pick(mut s: State, is_down: bool) {
 
 /// Reads the change selected in a list of revisions for the preview below it. The preview behind the box gives way: only
 /// the newest diff is read, and closing the list asks for that one again.
-priv fn State.preview_target(mut s: State) {
-    let .Pick { pick: Pick { kind: .Revisions { targets }, .. } } = s.mode.clone() else { return }
-    let .Some(id) = s.picker.selection() else { return }
-    let .Some(revision) = targets.get_cloned(id) else { return }
+fn State.preview_target(mut s: State) {
+    if !s.is_listing_revisions() { return }
     s.diff_request += 1
     s.waiting_diff = .None
+    let .Some(id) = s.picker.selection() else {
+        s.pick_title = "Destinations"
+        s.pick_view.set_content(jjevolved.preview.parse(s.message.clone()), false)
+        return
+    }
+    let (target, style) = match s.mode {
+        .Destinations { .. } => (s.listed.get_cloned(id), DiffStyle.Destination)
+        .Pick { pick: Pick { kind: .Revisions { targets }, .. } } => (targets.get_cloned(id), DiffStyle.Related)
+        _ => return
+    }
+    let .Some(revision) = target else { return }
     s.pick_title = "Selection preview"
     s.pick_view.set_content(jjevolved.preview.parse("${target_name(revision)}\n\n${commit_start(revision)}"), false)
-    s.effects.push(.Run(.Diff { request: s.diff_request, revision, path: .None, is_plain: true }))
+    s.effects.push(.Run(.Diff { request: s.diff_request, revision, path: .None, style }))
 }
 
 /// Shows the diff that came, or why none did, in the preview of the list. False when no such list is open.
@@ -113,14 +134,15 @@ fn State.show_target(mut s: State, title: str, diff: jjevolved.preview.Diff) -> 
     true
 }
 
-fn State.is_listing_revisions(s: State) -> bool { s.mode is .Pick { pick: Pick { kind: .Revisions { .. }, .. } } }
+fn State.is_listing_revisions(s: State) -> bool { s.mode is .Destinations { .. } | .Pick { pick: Pick { kind: .Revisions { .. }, .. } } }
 
 /// The rows inside a list's box below its source lines, for the list and then for its preview with a border. The original's
 /// list has 45% of them.
-priv fn pick_rows(s: State) -> (u16, u16) {
+fn pick_rows(s: State) -> (u16, u16) {
     let (_, tall) = overlay_size(s)
-    // The border, the source lines and a blank row.
-    let room = if tall > 5 { tall - 5 } else { 1 }
+    // The border, a blank row, the source (unless choosing a bookmark target), search and message.
+    let used = if s.mode is .Destinations { list } { destination_heading(s, list) + 1 } else { 5u16 }
+    let room = if tall > used { tall - used } else { 1 }
     let list = std.num.max(2, (room.to_u64() * 45 + 50) / 100).to_u16()
     (list, if room > list + 2 { room - list } else { 2 })
 }
@@ -148,23 +170,12 @@ priv fn State.choose_row(mut s: State, pick: Pick, id: u64, now: u64) {
     if id >= ACTIONS.len() { return }
     let .Some(action) = ACTIONS[id].0 else { return }
     // The menu stays until there is a review, which then goes back to it, or a reason why there is none.
-    if !(action is .Edit | .Abandon | .Undo) {
+    if !(action is .Describe | .Edit | .Abandon | .Undo | .Publish | .Git) {
         s.browse()
         s.report("", false)
     }
-    s.start_action(action, id, now)
+    s.start_action(action, now)
 }
-
-/// Escape in what was opened from the menu: opens it again, on the same entry.
-fn State.reopen_menu(mut s: State, entry: u64) {
-    s.browse()
-    s.report("", false)
-    s.open_actions()
-    s.picker.select(entry)
-}
-
-/// The entry of the open menu that is being started.
-fn State.menu_entry(s: State) -> Option<u64> { if s.mode is .Pick { pick: Pick { kind: .Actions, .. } } { s.picker.selection() } else { .None } }
 
 /// Closing a box also closes a status or an error that the preview showed behind it.
 fn State.return_to_diff(mut s: State) {
@@ -187,10 +198,10 @@ fn State.end_announcement(mut s: State) {
     s.is_error = s.is_earlier_error
 }
 
-priv fn State.start_action(mut s: State, action: Action, entry: u64, now: u64) {
+priv fn State.start_action(mut s: State, action: Action, now: u64) {
     let .Some(revision) = s.graph.snapshot.revisions.get_cloned(s.graph.selected) else { return }
     match action {
-        .Describe => s.start_describe(.Some(entry))
+        .Describe => s.start_describe()
         .DescribeInEditor => s.edit_description()
         // From here it is reviewed, unlike with its key.
         .Edit => s.prepare(.Edit { revision })
@@ -199,6 +210,9 @@ priv fn State.start_action(mut s: State, action: Action, entry: u64, now: u64) {
         .RebaseDescendants => s.start_rebase(true)
         .Squash => s.start_form([])
         .Abandon => s.start_abandon()
+        .SetBookmark => s.start_set_bookmark()
+        .Publish => s.read_menu(.Publish { revision })
+        .Git => s.read_menu(.Git { revision: .Some(revision) })
         .Files => s.start_files()
         .Status => s.show_status()
         .Undo => s.start_undo()
@@ -299,13 +313,15 @@ priv fn State.show_no_target(mut s: State) {
 }
 
 fn draw_pick(s: State, mut v: tui.View<Msg>, pick: Pick) {
+    if pick.kind is .Menu && !s.menu.notice.is_empty() { return draw_notice(s, mut v) }
     let (outer, tall) = overlay_size(s)
     let width = if outer > 2 { outer - 2 } else { 1 }
     let theme = s.theme
     let lines = message_lines(s.message, width.to_u64())
     let color = if s.is_error { theme.conflict } else { theme.muted }
     draw_overlay(s, mut v, "pick", s.picker.title) { mut v =>
-        if s.graph.selection() is .Some(source) { draw_source_lines(mut v, source, false, theme, width) }
+        let has_source = !(pick.kind is .Menu) || s.menu.has_source
+        if has_source && s.graph.selection() is .Some(source) { draw_source_lines(mut v, source, false, theme, width) }
         if s.is_listing_revisions() {
             let (list, below) = pick_rows(s)
             s.picker.draw(mut v, theme, width, list)
@@ -319,13 +335,13 @@ fn draw_pick(s: State, mut v: tui.View<Msg>, pick: Pick) {
             }
         }
         draw_message(mut v, lines, color, width)
-        let used = 5 + (if pick.is_filtering { 1u64 } else { 0u64 }) + (if lines.is_empty() { 0 } else { MESSAGE_ROWS })
+        let used = (if has_source { 5u64 } else { 3u64 }) + (if pick.is_filtering { 1u64 } else { 0u64 }) + (if lines.is_empty() { 0 } else { MESSAGE_ROWS })
         if tall.to_u64() > used { s.picker.draw(mut v, theme, width, (tall.to_u64() - used).to_u16()) }
     }
 }
 
 /// The change selected in the list, in `rows` rows with its border.
-priv fn draw_target(s: State, mut v: tui.View<Msg>, width: u16, rows: u16) {
+fn draw_target(s: State, mut v: tui.View<Msg>, width: u16, rows: u16) {
     if width < 3 { return }
     let theme = s.theme
     let title = " ${s.pick_title} "

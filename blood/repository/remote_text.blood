@@ -1,12 +1,12 @@
-/// What jj prints about bookmarks and remotes, and what the app says about it. Nothing here runs a command.
+/// Names and passwords in what jj prints about remotes, and what the app says about them. Nothing here runs a command.
 namespace jjevolved.repository
 
 /// How a push changes a remote bookmark.
 @derive(Copy, Eq)
 priv enum PushKind { Add, Forward, Backward, Sideways, Delete }
 
-/// The commit IDs are as short as jj prints them, and empty where there is none.
-priv struct PushChange { name: str, kind: PushKind, from: str, to: str }
+/// The commit IDs are empty where there is none.
+priv struct PushChange { kind: PushKind, from: str, to: str }
 
 /// A new bookmark's name as a jj argument. jj takes any name in quotes, but Git can't store one that breaks its own
 /// rules, so the bookmark could never be pushed. Such a name is refused.
@@ -49,62 +49,11 @@ priv fn take_name(line: str, stop: u8) -> Option<(str, str)> {
     .Some((name, line[end + 1..].clone()))
 }
 
-/// Reads the bookmark lines of `jj git push`, with or without --dry-run.
-priv fn push_changes(output: str) -> Vec<PushChange> {
-    let changes: Vec<PushChange> = []
-    for line in output.split("\n") {
-        let text = line.trim()
-        if !text.starts_with("bookmark: ") { continue }
-        let .Some((name, rest)) = take_name(text["bookmark: ".len()..].clone(), ' ') else { continue }
-        let end = rest.find("]") ?? 0
-        if end == 0 || !rest.starts_with("[") { continue }
-        let words: Vec<str> = []
-        let inside = rest[1..end].clone()
-        for w in inside.split(" ") { words.push(w.clone()) }
-        let n = words.len()
-        if n == 3 && words[0] == "add" && words[1] == "to" {
-            changes.push(PushChange { name, kind: .Add, from: "", to: words[2].clone() })
-        } else if n == 3 && words[0] == "delete" && words[1] == "from" {
-            changes.push(PushChange { name, kind: .Delete, from: words[2].clone(), to: "" })
-        } else if n == 6 && words[0] == "move" && words[2] == "from" && words[4] == "to" {
-            let kind: PushKind = match words[1] {
-                "forward" => .Forward
-                "backward" => .Backward
-                "sideways" => .Sideways
-                _ => continue
-            }
-            changes.push(PushChange { name, kind, from: words[3].clone(), to: words[5].clone() })
-        }
-    }
-    changes
-}
-
-priv fn change_of(name: str, output: str) -> Option<PushChange> {
-    for c in push_changes(output) { if c.name == name { return .Some(c.clone()) } }
-    .None
-}
-
-priv fn has_line(output: str, wanted: str) -> bool { output.split("\n").any({ l => l == wanted }) }
-
-/// jj also says "Nothing changed." when no bookmark matched. That push did nothing, so it is a failure and never
-/// "already up to date".
-priv fn check_matched(name: str, remote: str, output: str) fails { jjevolved.model.JjError } {
-    if output.split("\n").any({ l => l.starts_with("Warning: No matching bookmarks") }) {
-        fail jj_error("jj found no bookmark named $name to push to $remote, so nothing was pushed. Reload bookmarks.\n${output.trim()}")
-    }
-}
-
-/// Why a push must stop for a review: it deletes the remote bookmark, or drops commits from it. A dry run that doesn't say
-/// what happens to the bookmark stops too.
-priv fn push_caution(name: str, remote: str, dry_run: str) -> Option<str> fails { jjevolved.model.JjError } {
-    check_matched(name, remote, dry_run)?
-    let .Some(c) = change_of(name, dry_run) else {
-        if has_line(dry_run, "Nothing changed.") { return .None }
-        return .Some("jj's dry run does not say how this push changes $name@$remote; check its output below.")
-    }
+/// Why a push must stop for a review: it deletes the remote bookmark, or drops commits from it.
+priv fn push_caution(name: str, remote: str, change: Option<PushChange>) -> Option<str> {
+    let .Some(c) = change else { return .None }
     match c.kind {
-        .Add => .None
-        .Forward => .None
+        .Add | .Forward => .None
         .Delete => .Some("This deletes $name on $remote.")
         .Backward => .Some(drops(name, remote, "backward"))
         .Sideways => .Some(drops(name, remote, "sideways"))
@@ -116,11 +65,8 @@ priv fn drops(name: str, remote: str, direction: str) -> str {
 }
 
 /// What a finished push did. `verb` is "Pushed" or "Published".
-priv fn push_report(verb: str, name: str, remote: str, output: str) -> str fails { jjevolved.model.JjError } {
-    check_matched(name, remote, output)?
-    let .Some(c) = change_of(name, output) else {
-        return if has_line(output, "Nothing changed.") { "$name is already up to date on $remote" } else { "$verb $name to $remote" }
-    }
+priv fn push_report(verb: str, name: str, remote: str, change: Option<PushChange>) -> str {
+    let .Some(c) = change else { return "$name is already up to date on $remote" }
     let from = short_commit(c.from)
     let to = short_commit(c.to)
     let how = match c.kind {
@@ -135,33 +81,39 @@ priv fn push_report(verb: str, name: str, remote: str, output: str) -> str fails
 
 priv fn short_commit(id: str) -> str { id[0..std.num.min(8, id.len())].clone() }
 
-/// Reads the bookmark lines of `jj git fetch`, such as `bookmark: main@origin [updated] tracked`: names and what happened.
-priv fn fetched_bookmarks(output: str) -> Vec<(str, str)> {
-    let found: Vec<(str, str)> = []
-    for line in output.split("\n") {
-        if !line.starts_with("bookmark: ") { continue }
-        let .Some((name, rest)) = take_name(line["bookmark: ".len()..].clone(), '@') else { continue }
-        let .Some((_, state)) = take_name(rest, ' ') else { continue }
-        let end = state.find("]") ?? 0
-        if end > 0 && state.starts_with("[") { found.push((name, state[1..end].clone())) }
+/// The bookmarks of `remote` that differ between two lists, by name, and what happened to them.
+priv fn fetched_changes(before: [jjevolved.model.Bookmark], after: [jjevolved.model.Bookmark], remote: str) -> Vec<(str, str)> {
+    let was = targets_on(before, remote)
+    let now = targets_on(after, remote)
+    let changes: Vec<(str, str)> = []
+    for b in after {
+        if b.remote != remote || b.targets.is_empty() { continue }
+        // Every one listed has a target, so empty is one that wasn't there.
+        let targets = was.get(b.name) ?? ""
+        if targets.is_empty() { changes.push((b.name.clone(), "new")) } else if targets != std.text.join(b.targets, " ") { changes.push((b.name.clone(), "updated")) }
     }
+    for b in before { if b.remote == remote && !b.targets.is_empty() && (now.get(b.name) ?? "").is_empty() { changes.push((b.name.clone(), "deleted")) } }
+    changes.sort_by(|a, b| std.text.cmp(a.0, b.0))
+    changes
+}
+
+priv fn targets_on(bookmarks: [jjevolved.model.Bookmark], remote: str) -> Map<str, str> {
+    let found: Map<str, str> = Map.new()
+    for b in bookmarks { if b.remote == remote && !b.targets.is_empty() { let _ = found.insert(b.name.clone(), std.text.join(b.targets, " ")) } }
     found
 }
 
-/// What a fetch from one remote changed.
-priv fn fetch_report(remote: str, output: str) -> str {
+/// What a fetch changed. With `is_all` the same name can come from more than one remote, so each is named with its own.
+priv fn fetch_report(remotes: [str], is_all: bool, before: [jjevolved.model.Bookmark], after: [jjevolved.model.Bookmark]) -> str {
     let changes: Vec<str> = []
-    for b in fetched_bookmarks(output) { changes.push("${b.0} ${b.1}") }
-    changed_report(remote, changes)
+    for r in remotes {
+        for c in fetched_changes(before, after, r) { changes.push(if is_all { "${c.0}@$r ${c.1}" } else { "${c.0} ${c.1}" }) }
+    }
+    changed_report(fetched_from(remotes, is_all), changes)
 }
 
-/// What a fetch from several changed. The same name can come from more than one, so each is named with its remote.
-priv fn fetch_all_report(results: [(str, str)]) -> str {
-    let changes: Vec<str> = []
-    for r in results {
-        for b in fetched_bookmarks(r.1) { changes.push("${b.0}@${r.0} ${b.1}") }
-    }
-    changed_report("${results.len()} remote${plural_s(results.len())}", changes)
+priv fn fetched_from(remotes: [str], is_all: bool) -> str {
+    if is_all { "${remotes.len()} remote${plural_s(remotes.len())}" } else { joined(remotes, ", ") }
 }
 
 priv fn changed_report(fetched: str, changes: [str]) -> str {

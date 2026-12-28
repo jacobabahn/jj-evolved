@@ -1,0 +1,229 @@
+/// File names with control characters. jj prints them as they are, so one with a line break can add lines to a diff or a
+/// status that look like another file's. jj's templates give the true names, which are then quoted where jj printed them.
+namespace jjevolved.repository
+
+/// A changed file with a control character in its name, or in the one it was renamed or copied from.
+priv struct OddFile {
+    path: str
+    source: str
+    status: str
+}
+
+/// Prints an OddFile a line for the files of a diff, and nothing for the others.
+priv const ODD_FILES: str = "if(stringify(path).match(regex:'[\\x00-\\x1f\\x7f-\\x{9f}]') || stringify(source.path()).match(regex:'[\\x00-\\x1f\\x7f-\\x{9f}]'), '[' ++ json(path) ++ ',' ++ json(source.path()) ++ ',' ++ json(status) ++ \"]\\n\")"
+
+/// The same for the files that each commit of a log changes.
+priv const ODD_FILES_OF_COMMIT: str = "self.diff().files().filter(|f| stringify(f.path()).match(regex:'[\\x00-\\x1f\\x7f-\\x{9f}]') || stringify(f.source().path()).match(regex:'[\\x00-\\x1f\\x7f-\\x{9f}]')).map(|f| '[' ++ json(f.path()) ++ ',' ++ json(f.source().path()) ++ ',' ++ json(f.status()) ++ \"]\\n\").join('')"
+
+priv fn odd_files_args(revision: str) -> Vec<str> { ["--ignore-working-copy", "diff", "-r", revision.clone(), "-T", ODD_FILES] }
+
+priv fn parse_odd_files(output: str) -> Vec<OddFile> fails { jjevolved.model.JjError } {
+    let files: Vec<OddFile> = []
+    for line in output.split("\n") {
+        if line.is_empty() { continue }
+        let row = std.json.decode<Vec<str>>(line) catch { std.json.Bad { .. } => fail jj_error("Unexpected jj file record.") }
+        if row.len() != 3 { fail jj_error("Unexpected jj file record.") }
+        files.push(OddFile { path: row[0].clone(), source: row[1].clone(), status: row[2].clone() })
+    }
+    files
+}
+
+/// The files of `changed` that a diff limited to `paths` has. A renamed one of which only the old name is chosen is a removed
+/// file there.
+priv fn odd_files_in(changed: Vec<OddFile>, paths: [str]) -> Vec<OddFile> {
+    if paths.is_empty() { return changed.clone() }
+    let wanted: Set<str> = Set.new()
+    for path in paths { wanted.insert(path.clone()) }
+    let files: Vec<OddFile> = []
+    for f in changed {
+        let has_path = wanted.contains(f.path)
+        // What was copied from hasn't changed for that. If it has, it is in `changed` itself.
+        if !has_path && (f.status == "copied" || !wanted.contains(f.source)) { continue }
+        let path = if has_path { f.path.clone() } else { f.source.clone() }
+        // Limited to the new name, jj still says where the file came from.
+        let source = if has_path { f.source.clone() } else { path.clone() }
+        files.push(OddFile { path, source, status: f.status.clone() })
+    }
+    files
+}
+
+priv fn is_odd(name: str) -> bool { shown_path("a/$name") != "a/$name" }
+
+/// `diff` with the names of `files` quoted, as Git does it, wherever jj put them. Lines inside a hunk are never changed. Fails
+/// when one of the files isn't there, since the diff could then show anything.
+priv fn quote_names(diff: str, files: [OddFile]) -> str fails { jjevolved.model.JjError } {
+    if files.is_empty() { return diff.clone() }
+    let (text, found) = with_quoted_names(diff, files)
+    if found != files.len() { fail jj_error("This diff can't be shown safely: a file name in it has a line break or another control character, and jj didn't list it where expected.") }
+    text
+}
+
+/// Also answers how many different ones of `files` it found.
+priv fn with_quoted_names(diff: str, files: [OddFile]) -> (str, u64) {
+    let out = std.bytes.Bytes.with_capacity(diff.len() + 64)
+    let bytes: [u8] = diff
+    let n = bytes.len()
+    let headers: Vec<(str, str)> = []
+    // Without its source, a file is one with only its own name.
+    for f in files {
+        headers.push(git_line(f))
+        headers.push(git_line(OddFile { path: f.path.clone(), source: f.path.clone(), status: f.status.clone() }))
+    }
+    let is_found: Vec<bool> = Vec.filled(files.len(), false)
+    let found: u64 = 0
+    let at: u64 = 0
+    // A line is copied up to its end each time, so what a name adds is only ever looked at as a part of that name.
+    while at < n {
+        let file: Option<u64> = .None
+        let header: (str, str) = ("", "")
+        if starts_at(bytes, at, "diff --git ") {
+            for i in 0..headers.len() {
+                // One name can be the start of another.
+                if headers[i].0.len() > header.0.len() && is_line_at(bytes, at, headers[i].0) {
+                    file = .Some(i / 2)
+                    header = headers[i].clone()
+                }
+            }
+        }
+        if file is .Some(i) {
+            if !is_found[i] { found += 1 }
+            is_found[i] = true
+            out.push_str(header.1)
+            at = push_line_end(mut out, bytes, at + header.0.len())
+            at = push_header(mut out, bytes, at, name_lines(files[i]))
+        } else {
+            at = push_line(mut out, bytes, at)
+        }
+        at = push_hunks(mut out, bytes, at)
+    }
+    (out.into_str_lossy(), found)
+}
+
+/// A line as jj prints it, and as it is shown.
+priv fn git_line(f: OddFile) -> (str, str) {
+    ("diff --git a/${f.source} b/${f.path}", "diff --git ${shown_path("a/${f.source}")} ${shown_path("b/${f.path}")}")
+}
+
+/// The other lines of a file's header that can have its name.
+priv fn name_lines(f: OddFile) -> Vec<(str, str)> {
+    let old = "a/${f.source}"
+    let new = "b/${f.path}"
+    let lines: Vec<(str, str)> = [("--- $old", "--- ${shown_path(old)}"), ("+++ $new", "+++ ${shown_path(new)}")]
+    for how in ["rename", "copy"] {
+        lines.push(("$how from ${f.source}", "$how from ${shown_path(f.source)}"))
+        lines.push(("$how to ${f.path}", "$how to ${shown_path(f.path)}"))
+    }
+    for (a, b) in [(old.clone(), new.clone()), ("/dev/null", new.clone()), (old.clone(), "/dev/null")] {
+        lines.push(("Binary files $a and $b differ", "Binary files ${shown_path(a)} and ${shown_path(b)} differ"))
+    }
+    lines
+}
+
+/// Whether `line`, which may have line breaks in it, is what stands at `at`.
+priv fn is_line_at(bytes: [u8], at: u64, line: str) -> bool {
+    let want: [u8] = line
+    let end = at + want.len()
+    end <= bytes.len() && std.bytes.eq(bytes[at..end], want) && (end == bytes.len() || bytes[end] == '\n')
+}
+
+priv fn push_line_end(mut out: std.bytes.Bytes, bytes: [u8], at: u64) -> u64 {
+    if at >= bytes.len() { return bytes.len() }
+    out.push_byte('\n')
+    at + 1
+}
+
+/// Copies the rest of a line with its end, and answers where the next one starts.
+priv fn push_line(mut out: std.bytes.Bytes, bytes: [u8], at: u64) -> u64 {
+    let end = std.bytes.find_byte(bytes, at, bytes.len(), '\n')
+    out.push_bytes(bytes[at..end])
+    push_line_end(mut out, bytes, end)
+}
+
+/// The rest of a file's header.
+priv fn push_header(mut out: std.bytes.Bytes, bytes: [u8], from: u64, names: Vec<(str, str)>) -> u64 {
+    let at = from
+    while at < bytes.len() && !starts_at(bytes, at, "@@ ") && !starts_at(bytes, at, "diff --git ") {
+        let known: Option<(str, str)> = .None
+        for line in names { if is_line_at(bytes, at, line.0) { known = .Some(line.clone()) } }
+        if known is .Some(line) {
+            out.push_str(line.1)
+            at = push_line_end(mut out, bytes, at + line.0.len())
+        } else if ["index ", "old mode ", "new mode ", "new file mode ", "deleted file mode ", "--- /dev/null", "+++ /dev/null"].any({ start => starts_at(bytes, at, start) }) {
+            at = push_line(mut out, bytes, at)
+        } else { return at }
+    }
+    at
+}
+
+/// The hunks at `from`, by the line counts each begins with.
+priv fn push_hunks(mut out: std.bytes.Bytes, bytes: [u8], from: u64) -> u64 {
+    let at = from
+    while starts_at(bytes, at, "@@ -") {
+        let .Some((old, new)) = hunk_counts(bytes, at) else { return at }
+        at = push_line(mut out, bytes, at)
+        while at < bytes.len() && (old > 0 || new > 0) {
+            match bytes[at] {
+                '-' => old = old.saturating_sub(1)
+                '+' => new = new.saturating_sub(1)
+                '\\' => {}
+                ' ' | '\n' => {
+                    old = old.saturating_sub(1)
+                    new = new.saturating_sub(1)
+                }
+                _ => return at
+            }
+            at = push_line(mut out, bytes, at)
+        }
+        if starts_at(bytes, at, "\\ ") { at = push_line(mut out, bytes, at) }
+    }
+    at
+}
+
+priv fn starts_at(bytes: [u8], at: u64, start: str) -> bool {
+    let want: [u8] = start
+    at + want.len() <= bytes.len() && std.bytes.eq(bytes[at..at + want.len()], want)
+}
+
+/// How many lines of either side `@@ -1,2 +3,4 @@` announces. A count that is left out is 1.
+priv fn hunk_counts(bytes: [u8], at: u64) -> Option<(u64, u64)> {
+    let (old, next) = hunk_count(bytes, at + 4)?
+    if !starts_at(bytes, next, " +") { return .None }
+    let (new, end) = hunk_count(bytes, next + 2)?
+    if starts_at(bytes, end, " @@") { .Some((old, new)) } else { .None }
+}
+
+priv fn hunk_count(bytes: [u8], from: u64) -> Option<(u64, u64)> {
+    let (_, at) = digits_at(bytes, from)?
+    if at < bytes.len() && bytes[at] == ',' { digits_at(bytes, at + 1) } else { .Some((1, at)) }
+}
+
+priv fn digits_at(bytes: [u8], from: u64) -> Option<(u64, u64)> {
+    let at = from
+    let n: u64 = 0
+    while at < bytes.len() && at < from + 18 && bytes[at] >= '0' && bytes[at] <= '9' {
+        n = n * 10 + (bytes[at] - '0').to_u64()
+        at += 1
+    }
+    if at == from { .None } else { .Some((n, at)) }
+}
+
+/// The files with such names in what operation `operation_id`, the newest, changed: those of every commit it made or hid.
+priv fn odd_files_of_operation(root: str, operation_id: str) -> Vec<OddFile> needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    let parents = run(root, ["--ignore-working-copy", "--at-op=$operation_id", "op", "log", "--no-graph", "--limit", "1", "-T", "parents.map(|p| p.id()).join(' ')"])?.trim()
+    if parents.is_empty() { return [] }
+    let before: Vec<str> = []
+    for id in parents.split(" ") { before.push("at_operation($id, visible_heads())") }
+    let old = "(${std.text.join(before, " | ")})"
+    let new = "at_operation($operation_id, visible_heads())"
+    parse_odd_files(run(root, ["--ignore-working-copy", "--at-op=$operation_id", "log", "--no-graph", "-r", "$old..$new | $new..$old", "-T", ODD_FILES_OF_COMMIT])?)?
+}
+
+/// Every such name once, quoted, a line each.
+priv fn odd_names(files: [OddFile]) -> str {
+    let names: Vec<str> = []
+    for f in files {
+        let both: Vec<str> = [f.source.clone(), f.path.clone()]
+        for name in both { if is_odd(name) && !names.contains(shown_path(name)) { names.push(shown_path(name)) } }
+    }
+    std.text.join(names, "\n")
+}
