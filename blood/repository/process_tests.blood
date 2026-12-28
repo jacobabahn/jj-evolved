@@ -1,0 +1,91 @@
+namespace jjevolved.repository
+
+/// Whether `pid` still runs a second from now: a kill takes a moment on a busy machine. One nobody has reaped yet doesn't count.
+priv fn is_running(pid: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0..100 {
+        let stat = std.sys.Fs.read_text("/proc/$pid/stat") ?? return false
+        if stat.contains(") Z ") { return false }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    true
+}
+
+priv fn pid_in(path: str) -> u64 needs { std.sys.Fs } {
+    std.num.parse_u64((std.sys.Fs.read_text(path) ?? "").trim()) ?? 0
+}
+
+/// Leaves a grandchild that would outlive jj, with its pid in `pid`.
+priv const SLOW: str = "sleep 60 & echo $$! > pid; echo half >&2; wait"
+
+priv fn message_of(root: str, args: [str], timeout_ns: u64, is_stale: () -> bool) -> str needs { std.sys.Process, std.sys.Env } {
+    run_until(root, args, timeout_ns, is_stale) catch { jjevolved.model.JjError { message } => message }
+}
+
+test "a jj that takes too long is stopped with everything it started" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let said = message_of(dir.path(), ["util", "exec", "--", "sh", "-c", SLOW], 1_000_000_000) { => false }
+        assert said == "jj command exceeded 1 seconds and was stopped."
+        let pid = pid_in("${dir.path()}/pid")
+        assert pid > 0
+        assert !is_running(pid)
+    }
+}
+
+test "a stale jj is killed soon with everything it started" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let before = std.sys.Clock.now()
+        let said = message_of(dir.path(), ["util", "exec", "--", "sh", "-c", SLOW], TIMEOUT_NS) { => std.sys.Clock.now() > before + 300_000_000 }
+        assert said == "Cancelled."
+        assert std.sys.Clock.now() - before < 1_000_000_000
+        let pid = pid_in("${dir.path()}/pid")
+        assert pid > 0
+        assert !is_running(pid)
+    }
+}
+
+test "output larger than a pipe arrives whole, and quickly" {
+    provide { std.sys.Host } {
+        let before = std.sys.Clock.now()
+        let script = "head -c 3000000 /dev/zero | tr '\\0' x; head -c 300000 /dev/zero | tr '\\0' e >&2"
+        let out = run("/", ["util", "exec", "--", "sh", "-c", script])?
+        assert out.len() == 3_000_000
+        assert std.sys.Clock.now() - before < 2_000_000_000
+    }
+}
+
+test "jj runs unprompted, with no stdin, in a session of its own" {
+    provide { std.sys.Host } {
+        let script = "echo \"$$JJ_INTERACTIVE $$GIT_TERMINAL_PROMPT $$(wc -c)\"; [ \"$$(ps -o sid= -p $$PPID)\" = \"$$(ps -o sid= -p $$$$)\" ] && ps -o tty= -p $$$$"
+        let out = run("/", ["util", "exec", "--", "sh", "-c", script])?
+        assert out.starts_with("0 0 0\n")
+        assert out.contains("?")
+    }
+}
+
+test "jj's own error is the message, without escapes" {
+    provide { std.sys.Host } {
+        assert message_of("/", ["util", "exec", "--", "sh", "-c", "printf '\\033[31mbad\\033[0m\\n' >&2; exit 3"], TIMEOUT_NS) { => false } .contains("bad")
+        assert !message_of("/", ["util", "exec", "--", "sh", "-c", "printf '\\033[31mbad\\033[0m\\n' >&2; exit 3"], TIMEOUT_NS) { => false } .contains("\u{1b}")
+        assert message_of("/no such place", ["root"], TIMEOUT_NS) { => false } == "/no such place is not a directory."
+    }
+}
+
+test "a version is read with or without its commit" {
+    assert jj_release("jj 0.47.1-abc123\n") == .Some((0, 47, 1))
+    assert jj_release("0.47.1") == .Some((0, 47, 1))
+    assert jj_release("jj 1.2.3") == .Some((1, 2, 3))
+    assert jj_release("jj custom") == .None
+    assert jj_release("jj 0.47") == .None
+    assert jj_release("jj 0.47.x") == .None
+    assert jj_release("") == .None
+}
+
+test "only a jj older than 0.47.0 is refused" {
+    for ok in ["jj 0.47.0", "jj 0.48.0", "jj 1.0.0", "custom build"] { require_supported(ok)? }
+    let said = try { require_supported("jj 0.46.9-abc")?; "" } catch { jjevolved.model.JjError { message } => message }
+    assert said == "jj 0.46.9 is too old: jj-evolved needs jj 0.47.0 or later. Upgrade jj, then run jj-evolved again."
+}

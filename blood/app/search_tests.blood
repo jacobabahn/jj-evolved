@@ -1,0 +1,451 @@
+/// Searching, temporary views, typing revsets and choosing destinations from the list.
+namespace jjevolved.app
+
+priv fn se_revision(name: str) -> jjevolved.model.Revision {
+    jjevolved.model.Revision {
+        commit_id: "c$name", change_id: "k$name", change_prefix: "k", description: "About $name", author: "Ann"
+        bookmarks: "", tags: "", parents: [], is_working_copy: name == "w", has_conflict: false
+    }
+}
+
+priv fn se_revisions(names: str) -> Vec<jjevolved.model.Revision> {
+    let out: Vec<jjevolved.model.Revision> = []
+    for name in names.split(" ") { if !name.is_empty() { out.push(se_revision(name)) } }
+    out
+}
+
+priv fn se_snapshot(names: str, has_more: bool = false) -> jjevolved.model.Snapshot {
+    let out = jjevolved.model.Snapshot { root: "/repo", revisions: se_revisions(names), graph: [], has_more }
+    for rev in 0..out.revisions.len() {
+        out.graph.push(.Revision { rev, prefix: "○  " })
+        out.graph.push(.Description { rev, prefix: "│  " })
+    }
+    out
+}
+
+priv fn se_around(name: str, near: str) -> Around {
+    Around { revision: se_revision(name), snapshot: se_snapshot(near), outside: ["c$name"] }
+}
+
+priv fn se_loaded(mut s: State, names: str, revset: str = "log", move found: Found = Found {}, operation: str = "op") {
+    let request = s.request
+    let limit = s.limit
+    s.on_reply(.Loaded { request, revset: revset.clone(), limit, operation: operation.clone(), snapshot: se_snapshot(names), bookmarks: .Some([]), found }, 0)
+}
+
+priv fn se_ready(names: str) -> State {
+    let s = State.new("/repo", 100, 30, 0)
+    s.start()
+    se_loaded(mut s, names)
+    s.effects.clear()
+    s
+}
+
+priv fn se_key(mut s: State, code: u32, mods: u8 = 0, now: u64 = 0) { s.on_event(.Key { code, mods, kind: terminal.KEY_PRESS }, now) }
+
+priv fn se_type(mut s: State, text: str) { for c: u32 in text.chars() { se_key(mut s, c) } }
+
+/// What was asked for since the last call, without the diffs.
+priv fn se_asked(mut s: State) -> str {
+    let out: Vec<str> = []
+    for e in s.effects {
+        out.push(match e {
+            .Quit => "quit"
+            .Run(.Diff { .. }) => continue
+            .Run(.Load { revset, limit, keep, .. }) => {
+                let around = if keep.around is .Some(r) { " around ${r.commit_id}" } else { "" }
+                "load ${revset.clone() ?? "-"} $limit${if keep.has_search { " search" } else { "" }}$around"
+            }
+            .Run(.Check { keep, .. }) => "check${if keep.around.is_some() { " around" } else { "" }}"
+            .Run(.Candidates { revset, .. }) => "candidates $revset"
+            .Run(.Reveal { revision, revset, .. }) => "reveal ${revision.commit_id} in $revset"
+            .Run(.Resolve { query, .. }) => "resolve $query"
+            .Run(.Symbols) => "symbols"
+            .Write { prepared } => "write ${done_text(prepared.action)}"
+            _ => "other"
+        })
+    }
+    s.effects.clear()
+    std.text.join(out, ", ")
+}
+
+priv fn se_selected(s: State) -> str { if s.graph.selection() is .Some(r) { r.commit_id.clone() } else { "" } }
+
+priv fn se_candidates(mut s: State, names: str) { s.on_reply(.CandidatesRead { request: s.request, revisions: se_revisions(names) }, 0) }
+
+priv fn se_revealed(mut s: State, name: str, near: str) { s.on_reply(.Revealed { request: s.request, around: se_around(name, near) }, 0) }
+
+/// Typing a search in "a b c w", where x is in the revset but not in the graph.
+priv fn se_searching() -> State {
+    let s = se_ready("a b c w")
+    se_key(mut s, '/')
+    assert se_asked(mut s) == "candidates log" && s.message == "Loading search scope…"
+    se_candidates(mut s, "a b c w x")
+    assert s.mode is .Search && !s.is_busy
+    s
+}
+
+/// The temporary view around x, opened from b.
+priv fn se_outside() -> State {
+    let s = se_ready("a b c w")
+    s.on_msg(.SelectRevision(1), 0)
+    s.effects.clear()
+    s.reveal(se_revision("x"), 0)
+    assert s.is_busy && se_asked(mut s) == "reveal cx in log"
+    se_revealed(mut s, "x", "a x")
+    assert !s.is_busy && se_selected(s) == "cx" && s.revset_view.is_some()
+    s.effects.clear()
+    s
+}
+
+test "line paste finds a change ID copied with its newline" {
+    let s = se_searching()
+    s.on_paste("kc\n", 0)
+    assert s.on_search_due(SECOND)
+    assert s.search_status() == "1 of 1" && se_selected(s) == "cc"
+    assert s.search.query == "kc"
+}
+
+test "search goes to the first match once no more is typed" {
+    let s = se_searching()
+    se_type(mut s, "about")
+    assert s.search_status() == "Searching…" && !s.on_search_due(50_000_000)
+    assert s.on_search_due(100_000_000)
+    assert s.search_status() == "1 of 5" && se_selected(s) == "ca"
+    se_type(mut s, " c")
+    assert s.on_search_due(SECOND) && se_selected(s) == "cc"
+    se_key(mut s, terminal.KEY_ENTER)
+    assert s.is_browsing() && s.search.query == "about c" && s.search_status() == "1 of 1"
+    se_key(mut s, terminal.KEY_ESCAPE)
+    assert s.search.query == "" && se_selected(s) == "cc"
+}
+
+test "search: Escape puts back the selection and the earlier search" {
+    let s = se_searching()
+    se_type(mut s, "about b")
+    se_key(mut s, terminal.KEY_ENTER)
+    assert se_selected(s) == "cb"
+    se_key(mut s, '/')
+    se_candidates(mut s, "a b c w x")
+    assert s.field.text() == "about b"
+    se_key(mut s, 'u', terminal.MOD_CTRL)
+    se_type(mut s, "about x")
+    let _ = s.on_search_due(SECOND)
+    se_revealed(mut s, "x", "a x")
+    assert se_selected(s) == "cx" && s.mode is .Search && s.view_rows() == 1
+    se_key(mut s, terminal.KEY_ESCAPE)
+    assert s.is_browsing() && se_selected(s) == "cb" && s.search.query == "about b" && s.revset_view.is_none() && s.outside.is_empty()
+    assert s.graph.snapshot.revisions.len() == 4
+}
+
+test "search: ' and \" go round the matches, also through one outside the graph" {
+    let s = se_searching()
+    se_type(mut s, "about")
+    se_key(mut s, terminal.KEY_ENTER)
+    s.effects.clear()
+    for id in ["cb", "cc", "cw"] {
+        se_key(mut s, '\'')
+        assert se_selected(s) == id
+    }
+    se_key(mut s, '\'')
+    assert se_asked(mut s) == "reveal cx in log" && s.is_busy
+    se_revealed(mut s, "x", "w x")
+    assert se_selected(s) == "cx" && s.search_status() == "5 of 5"
+    se_key(mut s, '\'', terminal.MOD_SHIFT)
+    assert se_selected(s) == "cw" && s.revset_view.is_some()
+    se_key(mut s, 'o', terminal.MOD_CTRL)
+    assert s.revset_view.is_none() && se_selected(s) == "cw"
+    se_key(mut s, '\'')
+    se_revealed(mut s, "x", "w x")
+    se_key(mut s, '\'')
+    assert se_asked(mut s) == "reveal cx in log, reveal ca in log"
+}
+
+test "search: Enter waits for a match that is still being read" {
+    let s = se_searching()
+    se_type(mut s, "about x")
+    se_key(mut s, terminal.KEY_ENTER)
+    assert s.is_browsing() && s.is_busy && se_asked(mut s) == "reveal cx in log"
+    se_revealed(mut s, "x", "x")
+    assert !s.is_busy && se_selected(s) == "cx" && s.message == "Ready."
+}
+
+test "search: a match read for what was typed before is dropped" {
+    let s = se_searching()
+    se_type(mut s, "about x")
+    let _ = s.on_search_due(SECOND)
+    let old = s.request
+    se_type(mut s, "y")
+    s.on_reply(.Revealed { request: old, around: se_around("x", "x") }, 0)
+    assert s.revset_view.is_none() && se_selected(s) == "cw"
+}
+
+test "search: keys typed before it opens are for it, and none does anything else" {
+    let s = se_ready("a b c w")
+    se_key(mut s, '/')
+    se_type(mut s, "q")
+    se_key(mut s, terminal.KEY_ENTER)
+    se_key(mut s, 'n')
+    assert se_asked(mut s) == "candidates log"
+    se_candidates(mut s, "a b c w")
+    assert s.is_browsing() && s.search.query == "q" && se_asked(mut s) == ""
+    se_key(mut s, '/')
+    se_type(mut s, "x")
+    let request = s.request
+    se_key(mut s, terminal.KEY_ESCAPE)
+    assert s.is_browsing() && !s.is_busy
+    s.on_reply(.CandidatesRead { request, revisions: [] }, 0)
+    assert s.is_browsing()
+}
+
+test "a temporary view goes back to where the graph was" {
+    let s = se_outside()
+    assert s.outside.len() == 1 && s.view_rows() == 1
+    se_key(mut s, 'l', terminal.MOD_CTRL)
+    assert s.message == "Press ^O to return to history before loading more." && se_asked(mut s) == ""
+    // A second one is still left for the revset.
+    s.reveal(se_revision("y"), 0)
+    se_revealed(mut s, "y", "y x")
+    se_key(mut s, 'o', terminal.MOD_CTRL)
+    assert se_selected(s) == "cb" && s.graph.snapshot.revisions.len() == 4 && s.outside.is_empty()
+}
+
+test "a temporary view outlasts a check, which reads both" {
+    let s = se_outside()
+    s.on_tick(0)
+    assert se_asked(mut s) == "check around"
+    let again = se_revision("x")
+    again.commit_id = "cx2"
+    let around = se_around("x", "a")
+    around.snapshot.revisions[0] = again.clone()
+    around.revision = again
+    se_loaded(mut s, "n a b c w", "log", Found { around: .Some(around) }, "op2")
+    assert se_selected(s) == "cx2" && s.revset_view.is_some()
+    se_key(mut s, 'o', terminal.MOD_CTRL)
+    assert se_selected(s) == "cb" && s.graph.snapshot.revisions.len() == 5
+}
+
+test "a temporary view closes when its change is gone, and by ^R" {
+    let s = se_outside()
+    s.on_tick(0)
+    se_loaded(mut s, "a b", "log", Found {}, "op2")
+    assert s.revset_view.is_none() && se_selected(s) == "cb" && s.outside.is_empty()
+    let other = se_outside()
+    se_key(mut other, 'r', terminal.MOD_CTRL)
+    assert se_asked(mut other) == "load log 200"
+    se_loaded(mut other, "a b c w x")
+    assert other.revset_view.is_none() && se_selected(other) == "cx"
+}
+
+test "leaving a temporary view drops the check that would bring it back" {
+    let s = se_outside()
+    s.on_tick(0)
+    let request = s.request
+    se_key(mut s, 'o', terminal.MOD_CTRL)
+    s.on_reply(.Loaded { request, revset: "log", limit: PAGE, operation: "op2", snapshot: se_snapshot("a"), found: Found { around: .Some(se_around("x", "x")) } }, 0)
+    assert s.graph.snapshot.revisions.len() == 4 && s.revset_view.is_none()
+}
+
+test "a revset is typed over the one that applies, or edited after a moving key" {
+    let s = se_ready("a b")
+    se_key(mut s, 'L')
+    assert s.mode is .Revset && s.field.text() == "log" && s.is_prefilled && se_asked(mut s) == "symbols"
+    se_type(mut s, "@-")
+    assert s.field.text() == "@-"
+    se_key(mut s, terminal.KEY_ESCAPE)
+    assert s.is_browsing() && s.revset == "log"
+    se_key(mut s, 'L')
+    se_key(mut s, terminal.KEY_LEFT)
+    se_type(mut s, "x")
+    assert s.field.text() == "loxg"
+    se_key(mut s, terminal.KEY_ESCAPE)
+    se_key(mut s, 'L')
+    s.on_paste("main\n", 0)
+    assert s.field.text().trim() == "main"
+}
+
+test "a revset that jj refuses keeps the prompt open, and one it accepts is remembered" {
+    let s = se_ready("a b")
+    se_key(mut s, 'L')
+    se_type(mut s, "main(")
+    s.effects.clear()
+    se_key(mut s, terminal.KEY_ENTER)
+    assert se_asked(mut s) == "load main( 200" && s.is_busy
+    s.on_reply(.Failed { request: s.request, message: "Error: no" }, 0)
+    assert s.mode is .Revset && s.is_error && s.revset == "log" && s.field.text() == "main("
+    // Until the next Enter it stays, whatever is typed, taken or pasted.
+    se_key(mut s, terminal.KEY_BACKSPACE)
+    assert s.is_error && s.message == "Error: no"
+    s.on_paste("x", 0)
+    se_key(mut s, terminal.KEY_BACKSPACE)
+    assert s.is_error && s.message == "Error: no"
+    s.recent = ["main()"]
+    s.completions = jjevolved.revisions.Completions.new("main", s.recent)
+    s.completions.refresh("main", 4)
+    se_key(mut s, terminal.KEY_TAB)
+    assert s.is_error && s.field.text() == "main()"
+    s.recent = []
+    se_key(mut s, 'u', terminal.MOD_CTRL)
+    se_type(mut s, "main")
+    se_key(mut s, terminal.KEY_ENTER)
+    assert !s.is_error && s.message == "Loading revset…"
+    se_loaded(mut s, "z y", "main")
+    assert s.is_browsing() && s.revset == "main" && s.recent.len() == 1 && s.recent[0] == "main" && se_selected(s) == "cz"
+    // Nothing typed stands for the configured one.
+    se_key(mut s, 'L')
+    se_key(mut s, 'u', terminal.MOD_CTRL)
+    s.effects.clear()
+    se_key(mut s, terminal.KEY_ENTER)
+    assert se_asked(mut s) == "load log 200"
+}
+
+priv fn se_drawn(s: State) -> tui.TestApp<Msg> {
+    let app = tui.TestApp.new<Msg>(s.cols, s.rows)
+    let _ = app.draw { mut v => draw(s, mut v) }
+    move app
+}
+
+/// The row that points at an error in the revset.
+priv fn se_error_row(s: State) -> str {
+    let app = se_drawn(s)
+    for i in 0..s.rows.to_u64() { if app.row(i).contains("^---") { return app.row(i) } }
+    ""
+}
+
+/// The caret's column in the revset's field on a screen of 150 columns.
+priv fn se_caret(s: State) -> u64 { se_drawn(s).rt.grid.cursor_col - 15 }
+
+test "an error in a revset points into the text that was asked for" {
+    let s = se_ready("a b")
+    s.on_event(.Resize { cols: 100, rows: 30, width: 0, height: 0, inband: false }, 0)
+    se_key(mut s, 'L')
+    se_type(mut s, "a & & b")
+    se_key(mut s, terminal.KEY_ENTER)
+    s.on_reply(.Failed { request: s.request, message: "Error: Failed to parse revset: Syntax error\nCaused by:  --> 1:5\n  |\n1 | a & & b\n  |     ^---\n  |\n  = expected <expression>" }, 0)
+    let before = se_error_row(s)
+    assert before.contains("^--- expected <expression>")
+    se_key(mut s, terminal.KEY_HOME)
+    for _ in 0..4 { se_key(mut s, terminal.KEY_DELETE) }
+    assert s.field.text() == "& b" && se_error_row(s) == before
+}
+
+test "moving back in a long revset keeps the text around the caret in view" {
+    let s = se_ready("a b")
+    s.on_event(.Resize { cols: 150, rows: 40, width: 0, height: 0, inband: false }, 0)
+    se_key(mut s, 'L')
+    let text = ""
+    for i in 0..170 { text.push("${i % 10}") }
+    se_type(mut s, text)
+    // The columns the original's caret is at after the same keys, in a field of 122.
+    assert se_caret(s) == 97
+    for (code, times, col) in [(terminal.KEY_LEFT, 1u64, 96u64), (terminal.KEY_LEFT, 52, 44), (terminal.KEY_LEFT, 30, 24), (terminal.KEY_LEFT, 30, 24), (terminal.KEY_RIGHT, 1, 25), (terminal.KEY_RIGHT, 40, 65), (terminal.KEY_RIGHT, 50, 97), (terminal.KEY_HOME, 1, 0), (terminal.KEY_RIGHT, 100, 97), (terminal.KEY_END, 1, 97)] {
+        for _ in 0..times { se_key(mut s, code) }
+        assert se_caret(s) == col
+    }
+}
+
+test "Tab and Shift-Tab go through the suggestions" {
+    let s = se_ready("a b")
+    s.recent = ["main", "@"]
+    se_key(mut s, 'L')
+    se_key(mut s, terminal.KEY_TAB)
+    assert s.field.text() == "main" && !s.is_prefilled
+    se_key(mut s, terminal.KEY_TAB)
+    assert s.field.text() == "@"
+    se_key(mut s, terminal.KEY_TAB, terminal.MOD_SHIFT)
+    assert s.field.text() == "main"
+}
+
+test "a new change is looked for in the configured revset" {
+    let s = se_ready("a w")
+    s.revset = "main"
+    se_key(mut s, 'n')
+    let action = jjevolved.model.Mutation.New { parent: se_revision("a") }
+    s.on_reply(.Prepared { request: s.request, prepared: jjevolved.model.PreparedMutation { action, operation_id: "op", summary: "", trees: .None } }, 0)
+    s.effects.clear()
+    s.on_reply(.Written { failure: .None }, 0)
+    assert se_asked(mut s) == "load log 200"
+}
+
+/// Choosing where b is squashed into, with the list of destinations open.
+priv fn se_listing() -> State {
+    let s = se_ready("a b c w")
+    s.on_msg(.SelectRevision(1), 0)
+    se_key(mut s, 'S')
+    s.effects.clear()
+    se_key(mut s, '/')
+    assert se_asked(mut s) == "candidates all()"
+    se_candidates(mut s, "a b c w x")
+    assert s.mode is .Destinations { .. } && s.listed.len() == 4
+    s
+}
+
+test "destinations: what is typed is searched for at once and looked up in jj" {
+    let s = se_listing()
+    se_type(mut s, "about c")
+    assert s.listed.len() == 1 && s.message == "1 destination"
+    // jj may name another one than the first match, so Enter waits for its answer.
+    se_key(mut s, terminal.KEY_ENTER)
+    assert se_asked(mut s) == "resolve about c" && s.mode is .Destinations { .. }
+    s.on_reply(.Resolved { request: s.request, resolution: .Nothing { message: "no" } }, 0)
+    assert s.mode is .Choose { .. } && se_selected(s) == "cc"
+}
+
+test "destinations: a revset can name one that isn't in the graph" {
+    let s = se_listing()
+    se_type(mut s, "root()")
+    assert s.listed.is_empty() && s.message == "No text matches. Checking it as a revset…"
+    let _ = s.on_search_due(SECOND)
+    s.effects.clear()
+    s.on_reply(.Resolved { request: s.request, resolution: .One { revision: se_revision("x") } }, 0)
+    assert s.listed.len() == 1 && s.message.starts_with("Resolves to ")
+    se_key(mut s, terminal.KEY_ENTER)
+    assert se_asked(mut s) == "reveal cx in log" && s.mode is .Choose { .. }
+    se_revealed(mut s, "x", "x")
+    assert se_selected(s) == "cx" && s.mode is .Choose { .. } && s.view_rows() == 1 && s.hint_rows() == 2
+    se_key(mut s, terminal.KEY_ENTER)
+    assert s.is_busy && s.work == Work.Prepare
+}
+
+test "destinations: the change being moved is never offered" {
+    let s = se_listing()
+    se_type(mut s, "zz")
+    let _ = s.on_search_due(SECOND)
+    s.on_reply(.Resolved { request: s.request, resolution: .One { revision: se_revision("b") } }, 0)
+    assert s.listed.is_empty() && s.message == "That is the change being moved. Choose another destination."
+    se_key(mut s, terminal.KEY_ESCAPE)
+    assert s.listed.len() == 4
+    se_key(mut s, terminal.KEY_ESCAPE)
+    assert s.mode is .Choose { .. } && se_selected(s) == "cb"
+}
+
+test "a syntax error is drawn under its place in the revset" {
+    let text = "Error: Failed to parse revset: Syntax error\nCaused by:  --> 1:6\n  |\n1 | main(\n  |      ^---\n  |\n  = expected <argument>"
+    let lines = revset_error(text, "main(", 2, 60, ui.tokens.WidthMethod.Unicode)
+    assert lines.len() == 2 && lines[0] == "       ^--- expected <argument>" && lines[1] == "Failed to parse revset: Syntax error"
+    let narrow = revset_error(text, "main(", 2, 9, ui.tokens.WidthMethod.Unicode)
+    assert narrow[0].starts_with("Failed")
+    let other = revset_error("Error: Revision `x` doesn't exist", "x", 2, 60, ui.tokens.WidthMethod.Unicode)
+    assert other.len() == 1
+}
+
+test "the temporary view and the search are on screen at every size" {
+    let sizes: Vec<(u32, u32)> = [(100, 30), (60, 15), (40, 10), (20, 6), (10, 3), (1, 1)]
+    for (cols, rows) in sizes {
+        for name in ["outside", "search", "revset", "destinations"] {
+            let s = match name { "outside" => se_outside(), "search" => se_searching(), "destinations" => se_listing(), _ => se_ready("a b") }
+            if name == "revset" { se_key(mut s, 'L') }
+            s.on_event(.Resize { cols, rows, width: 0, height: 0, inband: false }, 0)
+            let app = tui.TestApp.new<Msg>(cols.to_u16(), rows.to_u16())
+            app.rt.set_theme(s.theme.to_tui(.Truecolor))
+            let _ = app.draw { mut v => draw(s, mut v) }
+            assert s.cols == cols && s.rows == rows
+            if cols == 100 {
+                assert app.contains(match name {
+                    "outside" => "temporary view (up to 40) · + outside filter", "search" => "/Search active revset"
+                    "destinations" => "Search text, bookmarks, tags, IDs, or type a revset", _ => "› log"
+                })
+            }
+        }
+    }
+}

@@ -1,0 +1,41 @@
+namespace jjevolved.repository
+
+test "name patterns are read as jj does, or not at all" {
+    for (pattern, name, is_match) in [
+        ("origin", "origin", true), ("origin", "Origin", false), ("o*n", "origin", true), ("o*x", "origin", false), ("*", "any", true)
+        ("exact:'o*'", "origin", false), ("exact:'o*'", "o*", true), ("substring:rig", "origin", true), ("glob-i:'ORI?IN'", "origin", true)
+        (" \"a b\" ", "a b", true), ("glob:'?'", "é", false), ("glob:'??'", "é", true), ("my-fork.x", "my-fork.x", true), ("a*b*c", "aXbYbZc", true)
+    ] { assert name_pattern(pattern) is .Some(p) && pattern_matches(p, name) == is_match }
+    for bad in ["regex:x", "a|b", "~a", "", "a b", "'a'b'", "glob:'a**'", "glob:'[ab]'", "\"\\x41\"", "a..b", "-a", "a-", "exact:", "or?gin"] {
+        assert name_pattern(bad) is .None
+    }
+}
+
+test "the default push remote, publish names and trunk of a real repository" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = make_remotes(dir.path())?
+        let all = remotes_of(root)?
+        assert default_push_remote(root, all) is .None
+        for (setting, expected) in [("'\"two\"'", "two"), ("'[\"exact:one\"]'", "one"), ("'\"*\"'", ""), ("'\"o*|t*\"'", ""), ("'\"nope\"'", "")] {
+            let _ = sh(root, "jj config set --repo git.push $setting")?
+            assert (match default_push_remote(root, all) { .Some(r) => r.name.clone(), .None => "" }) == expected
+        }
+        let h = helper_with(root, "", IDLE_NS)
+        defer Helper.release(move h)
+        let top = the(root, "@")?
+        let near = h.publish_bookmarks(top, h.bookmarks()?)?
+        assert near.is_advance && near.names == ["gone"]
+        let here = h.publish_bookmarks(the(root, "@-")?, h.bookmarks()?)?
+        assert !here.is_advance && here.names == ["gone"]
+        assert generated_bookmark_name(root, top).contains(top.change_id[0..8])
+
+        assert h.trunk_rebase(top)? is .NoTrunk { .. }
+        let _ = sh(root, "jj config set --repo 'revset-aliases.\"trunk()\"' main; jj new 'root()' -m far; echo f > f; jj status")?
+        assert h.trunk_rebase(top)? is .Nothing { reason } && reason.starts_with("Already based on trunk (")
+        assert h.trunk_rebase(the(root, "main")?)? is .Blocked { .. }
+        let far = the(root, "@")?
+        assert h.trunk_rebase(far)? is .Rebase { rebase } && rebase.descendants && rebase.revision.commit_id == far.commit_id
+    }
+}

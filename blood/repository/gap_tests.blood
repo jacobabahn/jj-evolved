@@ -1,0 +1,295 @@
+namespace jjevolved.repository
+
+/// Run another command exactly after apply's last check, before the actual write.
+priv fn in_gap(kind: str, dirty: bool = false, late_error: bool = false) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.ProcSys } fails { jjevolved.model.JjError, std.sys.IoError, std.Malformed } {
+    let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let root = make_history(dir.path())?
+    jj(root, ["new", "-m", "top"])?
+    std.sys.write_text("$root/new", "new")?
+    jj(root, ["status"])?
+    let top = the(root, "@")?
+    let base = the(root, "base")?
+    let chosen = if dirty { top.clone() } else { base.clone() }
+    let p = match kind {
+        "new" | "snapshot" => review(root, .New { parent: chosen.clone() })?
+        "edit" => review(root, .Edit { revision: chosen.clone() })?
+        "describe" => review(root, .Describe { revision: top.clone(), description: "app" })?
+        "abandon" => review(root, .Abandon { revision: top.clone() })?
+        "squash" => review(root, .Squash { squash: jjevolved.model.Squash { revision: top.clone(), destination: the(root, "@-")? } })?
+        "rebase" => review(root, .Rebase { rebase: jjevolved.model.Rebase { revision: top.clone(), destination: base.clone(), descendants: true } })?
+        _ => review(root, .Undo { operation: latest_operation(root)? })?
+    }
+    let args = mutation_args(p.action)?
+    assert op_id(root)? == p.operation_id
+    if late_error {
+        // Run the real write, then return 255 from its launcher, like a checkout failure after commit.
+        let marker = write_marker()
+        let cmd = std.sys.command("sh")
+        std.sys.in_dir(mut cmd, root)
+        for arg in ["-c", "jj \"$@\" && exit 255", "wrapper", "--no-pager", "--color=never", marker.clone()] { std.sys.arg(mut cmd, arg) }
+        for arg in args { std.sys.arg(mut cmd, arg) }
+        let output = std.sys.Process.run_status(cmd)?
+        assert output.status is .Code { code: 255 }
+        assert !output.stderr.contains("Warning: Unknown")
+        return try { check_write(root, p, marker, "Concurrent checkout")?.report.clone() } catch { _ => "unexpected failure" }
+    }
+    if dirty || kind == "snapshot" { std.sys.write_text("$root/edited", "keep")? }
+    else if kind == "describe" || kind == "abandon" { jj(root, ["describe", "-m", "outside"])? }
+    else if kind == "undo" { jj(root, ["bookmark", "create", "outside"])? }
+    else { jj(root, ["new", "-m", "outside"])? }
+    let answer = try {
+        let applied = apply_local(root, p, args)?
+        if applied.report.is_empty() { "done" } else { applied.report.clone() }
+    } catch {
+        jjevolved.model.ApplyError.Unknown { message } => message.clone()
+        jjevolved.model.ApplyError.Failed { message } => message.clone()
+        _ => "unexpected failure"
+    }
+    if dirty { assert std.sys.Fs.read_text("$root/edited")? == "keep" }
+    answer
+}
+
+test "concurrent write before new" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let result = in_gap("new")?
+        assert result.contains("Another jj command") && result.contains("jj op log")
+        assert result.contains("@ moved")
+    }
+}
+
+test "concurrent write before edit" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let result = in_gap("edit")?
+        assert result.contains("Another jj command") && result.contains("jj op log")
+        assert result.contains("@ moved")
+    }
+}
+
+test "concurrent write before describe" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let result = in_gap("describe")?
+        assert result.contains("rewritten since review")
+    }
+}
+
+test "concurrent write before abandon" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let result = in_gap("abandon")?
+        assert result.contains("rewritten since review")
+    }
+}
+
+test "concurrent write before squash" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let result = in_gap("squash")?
+        assert result.contains("Another jj command") && result.contains("jj op log")
+        assert result.contains("descendant")
+    }
+}
+
+test "concurrent write before rebase" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let result = in_gap("rebase")?
+        assert result.contains("Another jj command") && result.contains("jj op log")
+        assert result.contains("descendant")
+    }
+}
+
+test "concurrent write before undo" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let result = in_gap("undo")?
+        assert result.contains("Another jj command") && result.contains("jj op log")
+        assert result.contains("@")
+    }
+}
+
+test "concurrent write before snapshot" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let result = in_gap("snapshot")?
+        assert result == "done"
+    }
+}
+
+test "a save on the target in the gap protects the edited commit" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        for kind in ["new", "edit", "describe", "abandon", "squash", "rebase"] {
+            assert in_gap(kind, true)? == REWRITTEN_MESSAGE
+        }
+        assert in_gap("undo", true)?.contains("divergent")
+    }
+}
+
+test "merge as source and destination, non-head parent, root and immutable errors" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = make_history(dir.path())?
+        let merge = the(root, "@")?
+        assert merge.parents.len() == 2
+        let change = review(root, .Describe { revision: merge.clone(), description: "merged" })?
+        assert apply(root, change, { => false })?.report.is_empty()
+        let rewritten = the(root, "@")?
+        assert rewritten.parents == merge.parents
+        let child = review(root, .New { parent: rewritten.clone() })?
+        assert apply(root, child, { => false })?.report.is_empty()
+        assert the(root, "@")?.parents == [rewritten.commit_id.clone()]
+        let ancestor = the(root, "subject(left)")?
+        assert apply_outcome(root, review(root, .Edit { revision: ancestor.clone() })?) == "done"
+        let zero = the(root, "root()")?
+        let error = apply_outcome(root, review(root, .Describe { revision: zero.clone(), description: "no" })?)
+        assert error.contains("immutable") && !error.contains(REWRITTEN_MESSAGE)
+        assert apply_outcome(root, review(root, .New { parent: zero.clone() })?) == "done"
+    }
+}
+
+test "a visible ancestor of another workspace and one selected divergent version" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = make_history(dir.path())?
+        jj(root, ["workspace", "add", "../other", "-r", "base"])?
+        let other = "${dir.path()}/other"
+        jj(other, ["describe", "-m", "only there"])?
+        let ancestor = the(other, "@")?
+        jj(other, ["new", "-m", "child"])?
+        assert apply_outcome(root, review(root, .New { parent: ancestor.clone() })?) == "done"
+        assert the(root, "@")?.parents == [ancestor.commit_id.clone()]
+        jj(root, ["describe", "-m", "old"])?
+        let old = the(root, "@")?
+        jj(root, ["describe", "-m", "first"])?
+        let first = the(root, "@")?
+        jj(root, ["describe", old.commit_id.clone(), "-m", "second"])?
+        assert snapshot(root, "change_id(${old.change_id})", true, 3)?.revisions.len() == 2
+        let p = review(root, .Describe { revision: first.clone(), description: "chosen" })?
+        assert apply(root, p, { => false })?.report.is_empty()
+        assert the(root, "subject(chosen)")?.change_id == old.change_id
+        assert the(root, "subject(second)")?.change_id == old.change_id
+    }
+}
+
+test "no-op, an identical competing invocation, and unreadable results" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = make_history(dir.path())?
+        let p = review(root, .Edit { revision: the(root, "@")? })?
+        assert apply(root, p, { => false })?.report.is_empty()
+        let bad = try { let _ = check_write(dir.path(), p, write_marker())?; false } catch {
+            jjevolved.model.ApplyError.Unknown { message } => message.contains("couldn't be checked")
+            _ => false
+        }
+        assert bad
+        let change = review(root, .Edit { revision: the(root, "base")? })?
+        assert apply(root, change, { => false })?.report.is_empty()
+        let noticed = try { let _ = apply_local(root, change, mutation_args(change.action)?)?; false } catch {
+            jjevolved.model.ApplyError.Unknown { message } => message.contains("Another jj command")
+            jjevolved.model.ApplyError.Failed { message } => message.contains("Another jj command")
+            _ => false
+        }
+        assert noticed
+    }
+}
+test "the editor's operation is identifiable even after jj reconciles a concurrent describe" {
+    provide { std.sys.Host } {
+        for during in [":", "jj describe -m outside", "echo new > saved; jj status", "jj abandon @"] {
+            let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let root = make_history(dir.path())?
+            let selected = the(root, "@")?
+            let reviewed = op_id(root)?
+            let marker = write_marker()
+            std.sys.write_text("${dir.path()}/editor", "#!/bin/sh\nset -e\n$during\necho written > \"$$1\"\n")?
+            let status = sh(root, "chmod +x ../editor; JJ_EDITOR=../editor jj --no-pager $marker describe --editor '${visible(selected.commit_id)}' || echo $?")?
+            let report = check_editor_write(root, reviewed, selected, marker, status.contains("255"))?
+            if status.contains("255") { assert report.contains("update-stale") }
+            if during == ":" { assert report.is_empty() }
+            else {
+                assert report.contains("Another jj command") && report.contains("jj op log")
+                let written = the(root, "subject(written)")?
+                assert report.contains(written.commit_id[0..12])
+                if during != "jj abandon @" { assert report.contains("is divergent") }
+            }
+
+        }
+    }
+}
+
+test "exit 255 after a committed operation warns instead of offering a retry" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        for kind in ["new", "edit", "describe", "abandon", "squash", "rebase", "undo"] {
+            let message = in_gap(kind, false, true)?
+            assert message.contains("Done with a warning") && message.contains("jj workspace update-stale")
+            if kind == "describe" { assert message.contains("holds the typed description") }
+        }
+    }
+}
+
+test "moving a merge onto its child follows the rewrite and refuses an ambiguous destination" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        for divergent in [false, true] {
+            let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let root = make_history(dir.path())?
+            let merge = the(root, "@")?
+            jj(root, ["new", "-m", "child"])?
+            if divergent {
+                let old = the(root, "@")?
+                jj(root, ["describe", "-m", "chosen"])?
+                jj(root, ["describe", old.commit_id.clone(), "-m", "other"])?
+            }
+            let child = the(root, "@")?
+            jj(root, ["new", "-m", "leaf"])?
+            let action = jjevolved.model.Mutation.Rebase { rebase: jjevolved.model.Rebase { revision: merge.clone(), destination: child.clone(), descendants: false } }
+            if divergent {
+                let before = state_of(root)?
+                let message = try { let _ = review(root, action)?; "" } catch { jjevolved.model.JjError { message } => message.clone(), _ => ? }
+                assert message.contains("destination has more than one version") && state_of(root)? == before
+                let original = try { let _ = run(root, ["--ignore-working-copy", "log", "-r", "present(${child.change_id})"])?; "" } catch { jjevolved.model.JjError { message } => message.clone() }
+                assert original.contains("divergent")
+                continue
+            }
+            let p = review(root, action)?
+            assert apply(root, p, { => false })?.report.is_empty()
+            let moved = the(root, merge.change_id)?
+            let parent = the(root, "${moved.commit_id}-")?
+            assert parent.change_id == child.change_id && parent.commit_id != child.commit_id
+            assert parent.description == child.description && parent.parents == merge.parents
+            let id = op_id(root)?
+            let written = WriteHead { operation: id.clone(), id, parent: p.operation_id.clone(), wrote: true, concurrent: false }
+            let wrong = child.clone()
+            wrong.commit_id = merge.commit_id.clone()
+            assert !follows_review(root, written, wrong, parent.commit_id)?
+            let undo = review(root, .Undo { operation: latest_operation(root)? })?
+            assert apply(root, undo, { => false })?.report.is_empty()
+        }
+    }
+}
+
+test "rewriting a stack and undoing it does not report interference" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        for kind in ["down", "up", "abandon", "describe", "new", "edit"] {
+            sh(dir.path(), "jj git init $kind; cd $kind
+                echo a > a; jj describe -m bottom; jj new -m middle
+                echo b > b; jj new -m top; echo c > c; jj new")?
+            let root = "${dir.path()}/$kind"
+            let bottom = the(root, "@---")?
+            let top = the(root, "@-")?
+            let action: jjevolved.model.Mutation = match kind {
+                "down" => .Squash { squash: jjevolved.model.Squash { revision: top.clone(), destination: bottom.clone() } }
+                "up" => .Squash { squash: jjevolved.model.Squash { revision: bottom.clone(), destination: top.clone() } }
+                "abandon" => .Abandon { revision: bottom.clone() }
+                "describe" => .Describe { revision: bottom.clone(), description: "new name" }
+                "new" => .New { parent: bottom.clone() }
+                _ => .Edit { revision: bottom.clone() }
+            }
+            let p = review(root, action)?
+            assert apply(root, p, { => false })?.report.is_empty()
+            let undo = review(root, .Undo { operation: latest_operation(root)? })?
+            assert apply(root, undo, { => false })?.report.is_empty()
+            assert the(root, "@---")?.commit_id == bottom.commit_id && the(root, "@-")?.commit_id == top.commit_id
+        }
+    }
+}

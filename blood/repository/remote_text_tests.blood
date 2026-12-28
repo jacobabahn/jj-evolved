@@ -1,0 +1,54 @@
+namespace jjevolved.repository
+
+test "a bookmark name Git can't store is refused with the reason" {
+    assert new_bookmark_name("feat/é-1")? == "\"feat/é-1\""
+    for (name, reason) in [
+        ("", "it is empty"), ("a b", "it contains a space"), ("a\\b", "it contains a space"), ("a..b", "it contains .."), ("@", "it contains .."),
+        ("-x", "it starts with -"), ("a//b", "a part"), ("a/.b", "a part"), ("x.lock/y", "a part"), ("a.", "a part"), ("/a", "a part")
+    ] {
+        let said = try { let _ = new_bookmark_name(name)?; "" } catch { jjevolved.model.JjError { message } => message }
+        assert said.starts_with("Git cannot use the bookmark name ") && said.contains(": $reason")
+    }
+}
+
+test "names are read bare and quoted" {
+    assert take_name("main@origin [new]", '@') == .Some(("main", "origin [new]"))
+    assert take_name("\"a \\\"@ b\"@o x", '@') == .Some(("a \"@ b", "o x"))
+    for bad in ["", "main", "\"open", "\"a\"x y", " x"] { assert take_name(bad, ' ') is .None }
+}
+
+priv fn dry(what: str) -> str { "Changes to push to o:\n  bookmark: \"m x\" [$what]\nDry-run requested, not pushing.\n" }
+
+test "a push that drops commits, deletes or can't be read asks for a review" {
+    assert push_caution("m x", "o", dry("add to 1397e0deaa13"))? is .None
+    assert push_caution("m x", "o", dry("move forward from 1397e0deaa13 to 2397e0deaa13"))? is .None
+    assert push_caution("m x", "o", dry("move backward from 1397e0deaa13 to 2397e0deaa13"))? == .Some("This moves m x@o backward; commits now on the remote bookmark will no longer be reachable from it.")
+    assert push_caution("m x", "o", dry("move sideways from 1397e0deaa13 to 2397e0deaa13"))?.is_some()
+    assert push_caution("m x", "o", dry("delete from 1397e0deaa13"))? == .Some("This deletes m x on o.")
+    assert push_caution("m x", "o", dry("shift to 1397e0deaa13"))? is .Some(why) && why.contains("does not say")
+    assert push_caution("m", "o", dry("add to 1397e0deaa13"))? is .Some(other) && other.contains("does not say")
+    assert push_caution("m", "o", "Bookmark m@o already matches m\nNothing changed.\n")? is .None
+    let missing = "Warning: No matching bookmarks for names: m\nNothing changed.\n"
+    let said = try { let _ = push_caution("m", "o", missing)?; "" } catch { jjevolved.model.JjError { message } => message }
+    assert said.starts_with("jj found no bookmark named m to push to o, so nothing was pushed.")
+}
+
+test "reports say what a push or fetch did" {
+    assert push_report("Pushed", "m", "o", "  bookmark: m [move forward from 1397e0deaa13 to 2397e0deaa13]\n")? == "Pushed m to o\nmoved forward 1397e0de → 2397e0de"
+    assert push_report("Pushed", "m", "o", "  bookmark: m [delete from 1397e0deaa13]\n")? == "Pushed m to o\ndeleted (was 1397e0de)"
+    assert push_report("Pushed", "m", "o", "Nothing changed.\n")? == "m is already up to date on o"
+    let output = "Fetching from Git remotes: o\nbookmark: a@o [updated] tracked\nbookmark: \"b c\"@\"o|x\" [new] untracked\nbookmark: d@o [deleted] untracked\nbookmark: e@o [new] untracked\n"
+    assert fetch_report("o", output) == "Fetched o · 4 bookmarks changed\na updated, b c new, d deleted, +1 more"
+    assert fetch_report("o", "Nothing changed.\n") == "Fetched o\nalready up to date"
+    assert fetch_all_report([("o", "bookmark: a@o [updated] tracked\n"), ("p", "Nothing changed.\n")]) == "Fetched 2 remotes · 1 bookmark changed\na@o updated"
+    assert with_conflicts("r", []) == "r" && with_conflicts("r", ["a", "b"]) == "r\nnow conflicted: a, b"
+}
+
+test "secrets in URLs are masked, and nothing else is" {
+    for (text, shown) in [
+        ("https://me:s3cret@host/p.git", "https://me:***@host/p.git"), ("https://token@host/p", "https://***@host/p")
+        ("fatal: 'https://me:a@b@host/p' and http://x:y@h", "fatal: 'https://me:***@host/p' and http://x:***@h")
+        ("ssh://git@host:22/p", "ssh://git@host:22/p"), ("ssh://git:pw@host/p", "ssh://git:***@host/p"), ("git@host:p.git", "git@host:p.git")
+        ("https://host:8080/a@b:c", "https://host:8080/a@b:c"), ("é https://h", "é https://h"), ("", "")
+    ] { assert mask_passwords(text) == shown }
+}

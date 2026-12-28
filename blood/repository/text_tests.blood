@@ -1,0 +1,26 @@
+namespace jjevolved.repository
+
+test "terminal_text removes exactly the control ranges" {
+    for s in ["\u{0000}", "\u{0001}", "\u{0008}", "\u{000b}", "\u{001f}", "\u{007f}", "\u{0080}", "\u{009f}"] {
+        assert terminal_text(s) == ""
+    }
+    for s in ["\u{0009}", "\u{000a}", "\u{0020}", "\u{007e}", "\u{00a0}", "\u{00e9}", "\u{4e2d}", "\u{1f600}"] {
+        let kept: str = s
+        assert terminal_text(kept) == kept
+    }
+    assert terminal_text("\u{0008}a\u{0009}b\u{000a}c\u{000b}d\u{001f}e\u{0020}\u{007f}\u{0080}\u{009f}\u{00a0}") == "a\tb\ncde \u{00a0}"
+}
+
+test "terminal_text leaves clean text unchanged" {
+    let clean: str = "plain text\twith\nwhite space and unicode \u{00e9}\u{4e2d}\u{1f600}"
+    assert terminal_text(clean) == clean
+}
+
+test "terminal_text keeps multi-byte characters next to removed characters" {
+    assert terminal_text("\u{00e9}\u{001b}\u{4e2d}\u{0080}\u{1f600}") == "\u{00e9}\u{4e2d}\u{1f600}"
+    assert terminal_text("\u{00a1}\u{0080}\u{009f}\u{00ff}") == "\u{00a1}\u{00ff}"
+}
+
+test "terminal_text strips an ANSI escape introducer" {
+    assert terminal_text("\u{1b}[31m") == "[31m"
+}

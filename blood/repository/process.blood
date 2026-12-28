@@ -1,0 +1,182 @@
+/// Running jj: the environment, the time limit and what a failure says.
+namespace jjevolved.repository
+
+priv const TIMEOUT_NS: u64 = 30_000_000_000
+priv const STALE_CHECK_NS: u64 = 40_000_000
+
+/// This process's environment with `name` set to `value`, as a `Command` takes it.
+priv fn env_with(changes: [(str, str)]) -> Vec<str> needs { std.sys.Env } {
+    let entries: Vec<str> = []
+    for e in std.sys.Env.vars() {
+        if !changes.any({ c => c.0 == e.0 }) { entries.push("${e.0}=${e.1}") }
+    }
+    for c in changes { entries.push("${c.0}=${c.1}") }
+    entries
+}
+
+/// A jj that never prompts and ends after `timeout_ns`.
+priv fn jj_command(root: str, args: [str], timeout_ns: u64) -> std.sys.Command needs { std.sys.Env } {
+    let cmd = std.sys.command("jj")
+    std.sys.arg(mut cmd, "--no-pager")
+    std.sys.arg(mut cmd, "--color=never")
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.in_dir(mut cmd, root)
+    std.sys.timeout(mut cmd, timeout_ns)
+    cmd.env = .Some(env_with([("JJ_INTERACTIVE", "0"), ("GIT_TERMINAL_PROMPT", "0")]))
+    cmd
+}
+
+/// Runs jj in `root` and answers its stdout.
+priv fn run(root: str, args: [str]) -> str needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    run_until(root, args, TIMEOUT_NS) { => false }?
+}
+
+/// Runs jj, and stops it early once `is_stale` answers true.
+priv fn run_until(root: str, args: [str], timeout_ns: u64, is_stale: () -> bool) -> str needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    output_until(root, args, timeout_ns, is_stale)?.stdout
+}
+
+/// Runs jj in `root` and answers both streams.
+priv fn run_output(root: str, args: [str]) -> std.sys.Output needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    output_until(root, args, TIMEOUT_NS) { => false }?
+}
+
+/// Runs reads side by side and answers what each printed, in order. The first failure stops the rest.
+priv fn run_all(root: str, commands: [Vec<str>]) -> Vec<str> needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    let printed: Vec<str> = []
+    if !std.sys.allows_native_spawn() {
+        for args in commands { printed.push(run(root, args)?) }
+        return printed
+    }
+    let running: Vec<std.sys.IoChild> = Vec.new_linear<std.sys.IoChild>()
+    let failure: Option<jjevolved.model.JjError> = try {
+        for args in commands {
+            let child = start(jj_command(root, args, TIMEOUT_NS)) catch { std.sys.IoError { kind, .. } => fail start_error(root, kind, TIMEOUT_NS) }
+            running.push_linear(move child)
+        }
+        .None
+    } catch { e => .Some(e) }
+    for child in move running {
+        if failure.is_some() {
+            std.sys.IoChild.abort(move child)
+            continue
+        }
+        match (try finish(root, move child, TIMEOUT_NS, { => false })) {
+            .Ok(out) => printed.push(out.stdout.clone())
+            .Err(e) => failure = .Some(e.clone())
+        }
+    }
+    if failure is .Some(e) { fail e.clone() }
+    printed
+}
+
+priv fn output_until(root: str, args: [str], timeout_ns: u64, is_stale: () -> bool) -> std.sys.Output needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    if is_stale() { fail cancelled() }
+    let cmd = jj_command(root, args, timeout_ns)
+    // Only the system's own process layer can stream; a test's layer answers the whole command at once.
+    if !std.sys.allows_native_spawn() {
+        let out = std.sys.Process.run_status(cmd) catch {
+            std.sys.IoError { kind, .. } => fail start_error(root, kind, timeout_ns)
+        }
+        return checked(out)?
+    }
+    let child = start(cmd) catch {
+        std.sys.IoError { kind, .. } => fail start_error(root, kind, timeout_ns)
+    }
+    finish(root, move child, timeout_ns, is_stale)?
+}
+
+/// Every jj leads its own session, so stopping it signals the whole process group and also ends the git and ssh
+/// processes it starts, and nothing it starts can prompt on the app's terminal.
+priv fn start(cmd: std.sys.Command) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true, detached: true
+    })?
+}
+
+/// Waits for `child`, asking `is_stale` between short waits.
+priv fn finish(root: str, move child: std.sys.IoChild, timeout_ns: u64, is_stale: () -> bool) -> std.sys.Output needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    loop {
+        let has_ended = child.wait_within(STALE_CHECK_NS).is_some() catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.IoChild.abort(move child)
+                fail start_error(root, kind, timeout_ns)
+            }
+        }
+        if has_ended { break }
+        if is_stale() {
+            std.sys.IoChild.abort(move child)
+            fail cancelled()
+        }
+    }
+    let out = std.sys.IoChild.close(move child) catch {
+        std.sys.IoError { kind, .. } => fail start_error(root, kind, timeout_ns)
+    }
+    checked(out)?
+}
+
+priv fn cancelled() -> jjevolved.model.JjError { jjevolved.model.JjError { message: "Cancelled." } }
+
+/// `out`, unless jj failed.
+priv fn checked(out: std.sys.Output) -> std.sys.Output fails { jjevolved.model.JjError } {
+    if out.status is .Code { code } && code == 0 { return out.clone() }
+    let said = mask_passwords(terminal_text(out.stderr.trim()))
+    fail jjevolved.model.JjError { message: if said.is_empty() { "jj command failed." } else { said } }
+}
+
+priv fn start_error(root: str, kind: std.sys.IoKind, timeout_ns: u64) -> jjevolved.model.JjError needs { std.sys.Process, std.sys.Env } {
+    let message = match kind {
+        .TimedOut => timeout_message(timeout_ns)
+        // A missing directory and a missing jj fail the same way, so ask for jj where the directory surely exists.
+        .NotFound | .NotDir => if root != "/" && is_installed() {
+            terminal_text("$root is not a directory.")
+        } else {
+            "jj is not installed. Install Jujutsu, then run jj-evolved again."
+        }
+        .Denied => terminal_text("jj could not be started in $root: permission denied.")
+        .Other { code } if code == std.os.EFBIG => "jj wrote more than 128 MiB of output and was stopped."
+        _ => terminal_text("jj could not be started in $root.")
+    }
+    jjevolved.model.JjError { message }
+}
+
+priv fn is_installed() -> bool needs { std.sys.Process, std.sys.Env } {
+    match (try std.sys.Process.run_status(jj_command("/", ["--version"], TIMEOUT_NS))) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+priv fn timeout_message(timeout_ns: u64) -> str {
+    let seconds = timeout_ns / 1_000_000_000
+    let limit = if seconds >= 60 { "${seconds / 60} minutes" } else { "$seconds seconds" }
+    "jj command exceeded $limit and was stopped."
+}
+
+/// The release from `jj 0.47.1-<commit>` or a bare `0.47.1`.
+priv fn jj_release(version: str) -> Option<(u64, u64, u64)> {
+    let text = version.trim()
+    if text.starts_with("jj") { text = text[2..].trim() }
+    let parts = text.split(".")
+    if parts.len() < 3 { return .None }
+    let digits: u64 = 0
+    while digits < parts[2].len() && parts[2].byte(digits) >= '0' && parts[2].byte(digits) <= '9' { digits += 1 }
+    let release = try {
+        (std.num.parse_u64(parts[0])?, std.num.parse_u64(parts[1])?, std.num.parse_u64(parts[2][0..digits])?)
+    } catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    .Some(release)
+}
+
+/// Refuses a jj older than 0.47.0, whose templates spell some things differently. A version it can't read, such as a
+/// custom build's, is let through.
+priv fn require_supported(version: str) fails { jjevolved.model.JjError } {
+    let .Some(r) = jj_release(version) else { return }
+    if r.0 == 0 && r.1 < 47 {
+        fail jjevolved.model.JjError {
+            message: "jj ${r.0}.${r.1}.${r.2} is too old: jj-evolved needs jj 0.47.0 or later. Upgrade jj, then run jj-evolved again."
+        }
+    }
+}

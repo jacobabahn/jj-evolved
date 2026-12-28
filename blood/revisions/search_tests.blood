@@ -1,0 +1,70 @@
+namespace jjevolved.revisions
+
+fn batch_revision(commit: str, change: str, description: str) -> jjevolved.model.Revision {
+    jjevolved.model.Revision {
+        commit_id: commit.clone(), change_id: change.clone(), change_prefix: "", description: description.clone(), author: ""
+        bookmarks: "", tags: "", parents: [], is_working_copy: false, has_conflict: false
+    }
+}
+
+fn batch_bookmark(name: str, remote: str, target: str) -> jjevolved.model.Bookmark {
+    let targets: Vec<str> = [target.clone()]
+    jjevolved.model.Bookmark { name: name.clone(), remote: remote.clone(), targets, has_conflict: false, is_tracked: false }
+}
+
+test "a search matches text, IDs and bookmarks, in the graph's order" {
+    let a = batch_revision("aaa1", "kkkk", "Fix the Parser")
+    let b = batch_revision("bbb2", "llll", "parser tests")
+    let c = batch_revision("ccc3", "mmmm", "docs")
+    let all: Vec<jjevolved.model.Revision> = [a.clone(), b.clone(), c.clone()]
+    let found = matching(all, [], "PARSER", [b.clone()])
+    assert found.len() == 2 && found[0].commit_id == "bbb2" && found[1].commit_id == "aaa1"
+    assert matching(all, [], "mm", []).len() == 1 && matching(all, [], "cc3", []).len() == 0
+    assert matching(all, [batch_bookmark("release", "origin", "ccc3")], "e@or", []).len() == 1
+    assert matching(all, [], "", []).is_empty()
+}
+
+test "stepping through matches goes round" {
+    let all: Vec<jjevolved.model.Revision> = [batch_revision("a", "k", ""), batch_revision("b", "l", "")]
+    assert next_match(all, "b", true) == .Some(0) && next_match(all, "a", false) == .Some(1)
+    assert next_match(all, "x", true) == .Some(0) && next_match(all, "x", false) == .Some(1)
+    assert next_match([], "x", true) is .None
+    assert search_position("q", all, "b") == "2 of 2" && search_position("q", all, "x") == "2 matches"
+    assert search_position("q", [], "x") == "No matches" && search_position("", [], "x") == "Type to search"
+}
+
+priv fn batch_take(text: str, caret: u64, names: Vec<jjevolved.model.Bookmark>) -> (str, u64) {
+    let c = Completions.new("opened", [])
+    c.bookmarks = names.clone()
+    c.refresh(text, caret)
+    c.next(false) ?? ("", 0)
+}
+
+test "a function is completed with the caret between its parentheses" {
+    assert batch_take("ances", 5, []) == ("ancestors()", 10)
+    assert batch_take("mi", 2, []) == ("mine()", 6)
+    assert batch_take("trunk()..ances & x", 14, []) == ("trunk()..ancestors() & x", 19)
+    assert batch_take("ances(x)", 5, []) == ("ancestors(x)", 9)
+}
+
+test "names that need quotes get them" {
+    assert batch_take("fea", 3, [batch_bookmark("feature-x", "", "c")]) == ("\"feature-x\"", 11)
+    assert batch_take("\"feature-", 9, [batch_bookmark("feature-x", "", "c")]) == ("\"feature-x\"", 11)
+    assert batch_take("rel@o", 5, [batch_bookmark("rel", "origin", "c")]) == ("rel@origin", 10)
+}
+
+test "an untouched revset suggests the recent ones, and taking them goes round" {
+    let c = Completions.new("all()", ["mine()", "all()", "@"])
+    assert c.next(false) == .Some(("mine()", 6))
+    c.update("mine()", 6)
+    assert c.is_taken() && c.next(false) == .Some(("@", 1))
+    assert c.next(false) == .Some(("mine()", 6)) && c.next(true) == .Some(("@", 1))
+    c.update("m", 1)
+    assert !c.is_taken() && c.next(false) == .Some(("mine()", 6))
+}
+
+test "recording a revset moves it to the front" {
+    let recent = record_revset(["a", "b"], " b ")
+    assert recent.len() == 2 && recent[0] == "b" && recent[1] == "a"
+    assert record_revset(["a"], " ").len() == 1
+}

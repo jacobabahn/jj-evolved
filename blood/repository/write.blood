@@ -1,0 +1,106 @@
+/// Running a jj that changes the repository or a remote.
+///
+/// Such a run starts once and is never repeated. Once it has started, only jj's own exit says how it went: anything else
+/// leaves the result unknown.
+namespace jjevolved.repository
+
+priv const WRITE_GRACE_NS: u64 = 5_000_000_000
+priv const SIGTERM: i32 = 15
+priv const SIGKILL: i32 = 9
+
+/// Runs a local write once. It can't be cancelled.
+priv fn run_write(root: str, args: [str], timeout_ns: u64, grace_ns: u64) needs { std.sys.Process, std.sys.Env, std.sys.ProcSys } fails { jjevolved.model.ApplyError } {
+    let _ = run_once(root, args, timeout_ns, grace_ns, { => false }) catch {
+        e => fail with_advice(e)
+    }
+}
+
+priv fn with_advice(e: jjevolved.model.ApplyError) -> jjevolved.model.ApplyError {
+    match e {
+        .Unknown { message } => .Unknown { message: "$message\nThe change may have been made. Check the graph before trying again." }
+        _ => e.clone()
+    }
+}
+
+/// Runs jj once and answers what it printed, stdout first and without the passwords in URLs. After `timeout_ns`, or once `is_cancelled` answers true, its
+/// process group gets SIGTERM, and SIGKILL only after another `grace_ns`. `Refused` means that jj was never started.
+priv fn run_once(root: str, args: [str], timeout_ns: u64, grace_ns: u64, is_cancelled: () -> bool) -> str needs { std.sys.Process, std.sys.Env, std.sys.ProcSys } fails { jjevolved.model.ApplyError } {
+    if is_cancelled() { fail .Refused { message: "Cancelled." } }
+    // Without a limit of its own: std's sends SIGKILL at once.
+    let cmd = jj_command(root, args, 0)
+    if !std.sys.allows_native_spawn() {
+        let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { kind, .. } => fail not_started(root, kind) }
+        return result_of(out, "")?
+    }
+    let child = start(cmd) catch { std.sys.IoError { kind, .. } => fail not_started(root, kind) }
+    let began = std.perf.now_ns()
+    // Why jj was asked to stop, and until when it may take.
+    let why = ""
+    let until: u64 = 0
+    let group: i32 = 0
+    loop {
+        // An error here is about reading jj's output, so jj may still be running and gets the same chance to finish.
+        let has_ended = match (try child.wait_within(STALE_CHECK_NS)) {
+            .Ok(exit) => exit.is_some()
+            .Err(_) => {
+                // It can fail at once, every time.
+                pause(STALE_CHECK_NS)
+                (child.try_wait() ?? .None).is_some()
+            }
+        }
+        if has_ended { break }
+        let now = std.perf.now_ns()
+        if why.is_empty() {
+            if now - began >= timeout_ns { why = timeout_message(timeout_ns) } else if is_cancelled() { why = "Cancelled." }
+            if why.is_empty() { continue }
+            until = now + grace_ns
+            // The group is jj's own, and jj hasn't been reaped, so the number can't belong to anyone else.
+            group = child.pid().to_i32()
+            if group > 1 { let _ = std.sys.ProcSys.kill(0 - group, SIGTERM) }
+        } else if now >= until {
+            std.sys.IoChild.abort(move child)
+            fail .Unknown { message: why }
+        }
+    }
+    if group > 1 { end_group(group, until) }
+    let out = std.sys.IoChild.close(move child) catch { std.sys.IoError { .. } => fail .Unknown { message: "jj ended, but its result could not be read." } }
+    result_of(out, why)?
+}
+
+/// Gives what jj started, and left behind when it was asked to stop, until `until` to end too.
+priv fn end_group(group: i32, until: u64) needs { std.sys.ProcSys } {
+    // A group's number isn't used again while anything is left in it.
+    while std.sys.ProcSys.kill(0 - group, 0) == 0 {
+        if std.perf.now_ns() >= until {
+            let _ = std.sys.ProcSys.kill(0 - group, SIGKILL)
+            return
+        }
+        pause(20_000_000)
+    }
+}
+
+priv fn pause(ns: u64) {
+    let flag = std.sync.WaitFlag.new()
+    let _ = flag.wait_timeout(ns)
+    std.sync.WaitFlag.close(move flag)
+}
+
+priv fn not_started(root: str, kind: std.sys.IoKind) -> jjevolved.model.ApplyError needs { std.sys.Process, std.sys.Env } {
+    let e = start_error(root, kind, TIMEOUT_NS)
+    .Refused { message: e.message.clone() }
+}
+
+/// `why` jj was asked to stop, or empty. It may still have finished: only a clean exit says so.
+priv fn result_of(out: std.sys.Output, why: str) -> str fails { jjevolved.model.ApplyError } {
+    let said = mask_passwords(terminal_text(out.stderr.trim()))
+    let reason = match out.status {
+        .Code { code } => {
+            if code == 0 { return mask_passwords("${out.stdout}${out.stderr}") }
+            if why.is_empty() { fail .Failed { message: if said.is_empty() { "jj command failed." } else { said } } }
+            why.clone()
+        }
+        .Signal { number } => if why.is_empty() { "jj was stopped by signal $number." } else { why.clone() }
+        .Unknown => if why.is_empty() { "jj ended without saying how." } else { why.clone() }
+    }
+    fail .Unknown { message: if said.is_empty() { reason } else { "$reason\n$said" } }
+}

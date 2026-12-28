@@ -1,0 +1,249 @@
+/// Searching the whole revset, and showing revisions outside the graph in a temporary view.
+namespace jjevolved.app
+
+/// How long a search waits for the next key.
+priv const SEARCH_WAIT_NS: u64 = 100_000_000
+
+fn State.save_view(s: State) -> SavedView {
+    SavedView { snapshot: s.graph.snapshot.clone(), place: s.graph.place(), outside: s.outside.clone() }
+}
+
+priv fn State.show_view(mut s: State, view: SavedView) {
+    let height = s.rows_inside()
+    s.graph.set_content(view.snapshot.clone(), height)
+    s.graph.set_bookmarks(s.bookmarks.clone())
+    s.graph.restore(view.place, height)
+    s.outside = view.outside.clone()
+    s.mark_matches()
+    s.fit_panes()
+}
+
+/// Shows the matches and the revisions outside the revset in the graph.
+priv fn State.mark_matches(mut s: State) {
+    let matches: Vec<str> = []
+    for r in s.search.matches { matches.push(r.commit_id.clone()) }
+    s.graph.set_navigation(matches, s.outside.clone())
+}
+
+/// What a load that keeps the view has to read for it.
+fn State.kept(s: State) -> Kept {
+    Kept {
+        has_search: !s.search.query.is_empty()
+        around: if s.revset_view.is_some() { s.graph.snapshot.revisions.get_cloned(s.graph.selected) } else { .None }
+    }
+}
+
+/// Shows what a load read. A temporary view stays while its revision exists, and the revset's graph behind it is new too.
+fn State.take_snapshot(mut s: State, move snapshot: jjevolved.model.Snapshot, move found: Found) {
+    let height = s.rows_inside()
+    let base = std.mem.replace(mut s.revset_view, .None)
+    let had_view = base.is_some()
+    let shown: Option<SavedView> = if had_view && s.is_view_kept { .Some(s.save_view()) } else { .None }
+    s.outside = []
+    if s.is_view_kept {
+        if base is .Some(view) {
+            s.graph.set_content(view.snapshot.clone(), height)
+            s.graph.restore(view.place, height)
+        }
+    } else { s.search = Search {} }
+    s.graph.set_content(move snapshot, height)
+    if !s.search.query.is_empty() {
+        let query = s.search.query.clone()
+        s.search.matches = jjevolved.revisions.matching(found.candidates, s.bookmarks, query, s.graph.snapshot.revisions)
+    }
+    if shown is .Some(view) && found.around is .Some(around) {
+        s.revset_view = .Some(s.save_view())
+        s.graph.set_content(view.snapshot.clone(), height)
+        s.graph.restore(view.place, height)
+        s.graph.set_content(around.snapshot.clone(), height)
+        s.outside = around.outside.clone()
+    }
+    s.graph.set_bookmarks(s.bookmarks.clone())
+    s.mark_matches()
+    if had_view != s.revset_view.is_some() { s.fit_panes() }
+}
+
+/// `/`: reads the whole revset, then takes a search.
+fn State.start_search(mut s: State) {
+    if s.is_busy || s.operation.is_empty() { return }
+    s.begin(.Search)
+    s.report("Loading search scope…", false)
+    s.effects.push(.Run(.Candidates { request: s.request, revset: s.revset.clone() }))
+}
+
+fn State.is_reading_candidates(s: State) -> bool { s.is_busy && s.help.is_none() && (s.work == Work.Search || s.work == Work.Destinations) }
+
+/// A key pressed while the revisions to search are read. Without this a q typed early would quit.
+fn State.type_ahead(mut s: State, code: u32, mods: u8, is_held: bool, now: u64) {
+    if code != terminal.KEY_ESCAPE {
+        s.typed_ahead.push((code, mods, is_held))
+        return
+    }
+    s.typed_ahead = []
+    s.request += 1
+    s.is_busy = false
+    s.report(if s.is_browsing() { "Ready." } else { "" }, false)
+    s.refresh_if_wanted(now)
+}
+
+fn State.on_candidates(mut s: State, move revisions: Vec<jjevolved.model.Revision>, now: u64) {
+    if !s.is_busy { return }
+    if s.work == Work.Destinations { s.open_destinations(move revisions) }
+    else if s.work == Work.Search { s.open_search(move revisions) }
+    else { return }
+    for (code, mods, is_held) in std.mem.replace(mut s.typed_ahead, []) {
+        // They were for the field. Once that is closed again they mustn't do something else.
+        if s.mode is .Search | .Destinations { .. } { s.on_key(code, mods, is_held, now) }
+    }
+}
+
+priv fn State.open_search(mut s: State, move revisions: Vec<jjevolved.model.Revision>) {
+    s.is_busy = false
+    s.report("Ready.", false)
+    s.help = .None
+    s.candidates = revisions
+    s.before_search = .Some(BeforeSearch { view: s.save_view(), search: s.search.clone(), revset_view: s.revset_view.clone() })
+    s.field = jjevolved.ui.Field.line(s.search.query)
+    s.mode = .Search
+    s.focus = Pane.Revisions
+    s.fit_panes()
+}
+
+fn State.on_search_key(mut s: State, code: u32, mods: u8, now: u64) {
+    if code == terminal.KEY_ENTER { return s.keep_search(now) }
+    if code == terminal.KEY_ESCAPE { return s.cancel_search(now) }
+    let before = s.field.text()
+    let _ = s.field.key(code, mods)
+    if s.field.text() != before { s.wait_to_search(now) }
+}
+
+/// Searches once no more is typed. A revision that is still being read for what was typed before isn't wanted anymore.
+fn State.wait_to_search(mut s: State, now: u64) {
+    s.request += 1
+    s.reveal_request = .None
+    s.search_at_ns = .Some(now + SEARCH_WAIT_NS)
+}
+
+/// Acts on what was typed once its time has come. True when it did.
+pub fn State.on_search_due(mut s: State, now: u64) -> bool {
+    let .Some(at) = s.search_at_ns else { return false }
+    if now < at { return false }
+    s.search_at_ns = .None
+    if s.mode is .Search { s.find_matches(now) }
+    if s.mode is .Destinations { .. } { s.look_up() }
+    true
+}
+
+/// Finds what matches the search and goes to the first.
+priv fn State.find_matches(mut s: State, now: u64) {
+    s.search_at_ns = .None
+    let query = s.field.text()
+    // The order is that of the revset's graph, so it is the same in and out of a temporary view.
+    let graph = if s.revset_view is .Some(view) { view.snapshot.revisions.clone() } else { s.graph.snapshot.revisions.clone() }
+    s.search = Search { query, matches: jjevolved.revisions.matching(s.candidates, s.bookmarks, query, graph) }
+    s.mark_matches()
+    if s.search.matches.get_cloned(0) is .Some(first) { s.reveal(first, now) }
+}
+
+/// Enter: the search stays, with its matches marked.
+priv fn State.keep_search(mut s: State, now: u64) {
+    if s.search_at_ns.is_some() { s.find_matches(now) }
+    s.before_search = .None
+    s.candidates = []
+    s.mode = .Browse
+    s.fit_panes()
+    if s.reveal_request.is_some() {
+        // Its first match is still being read.
+        s.is_busy = true
+        s.work = Work.Reveal
+        s.announce("Finding revision…")
+    }
+    s.refresh_if_wanted(now)
+}
+
+/// Escape: everything is as it was before the search.
+priv fn State.cancel_search(mut s: State, now: u64) {
+    s.request += 1
+    s.reveal_request = .None
+    s.search_at_ns = .None
+    s.candidates = []
+    s.mode = .Browse
+    if std.mem.replace(mut s.before_search, .None) is .Some(before) {
+        s.search = before.search.clone()
+        s.revset_view = before.revset_view.clone()
+        s.show_view(before.view)
+    }
+    s.return_to_diff()
+    s.refresh_if_wanted(now)
+}
+
+/// `'` and `"`: goes to the next match or the one before, going round.
+fn State.go_to_match(mut s: State, is_forward: bool, now: u64) {
+    if s.is_busy { return }
+    let selected = if s.graph.selection() is .Some(r) { r.commit_id.clone() } else { "" }
+    if jjevolved.revisions.next_match(s.search.matches, selected, is_forward) is .Some(at) {
+        let target = s.search.matches[at].clone()
+        s.reveal(target, now)
+    }
+}
+
+fn State.clear_search(mut s: State) {
+    if s.search.query.is_empty() { return }
+    s.search = Search {}
+    s.mark_matches()
+}
+
+/// Selects `target`. When the graph lacks it, it is read first and shown in a temporary view.
+fn State.reveal(mut s: State, target: jjevolved.model.Revision, now: u64) {
+    if s.graph.snapshot.revisions.any({ r => r.commit_id == target.commit_id }) { return s.go_to(target.commit_id, now) }
+    // While a search is typed the keys go on.
+    if s.mode is .Search { s.request += 1 } else {
+        s.begin(.Reveal)
+        s.announce("Finding revision…")
+    }
+    s.reveal_request = .Some(s.request)
+    s.effects.push(.Run(.Reveal { request: s.request, revision: target.clone(), revset: s.revset.clone() }))
+}
+
+fn State.on_revealed(mut s: State, move around: Around, now: u64) {
+    if s.reveal_request != .Some(s.request) { return }
+    s.reveal_request = .None
+    if s.is_busy {
+        s.is_busy = false
+        s.end_announcement()
+    }
+    let target = around.revision.commit_id.clone()
+    let .Some(at) = around.snapshot.revisions.find_index({ r => r.commit_id == target }) else {
+        s.report("Target no longer exists. Refresh history.", true)
+        return
+    }
+    if s.revset_view.is_none() { s.revset_view = .Some(s.save_view()) }
+    let height = s.rows_inside()
+    s.graph.set_content(around.snapshot.clone(), height)
+    s.graph.set_bookmarks(s.bookmarks.clone())
+    s.graph.scroll = 0
+    s.graph.select(at, height)
+    s.outside = around.outside.clone()
+    s.mark_matches()
+    s.fit_panes()
+    s.follow_move(now)
+    s.refresh_if_wanted(now)
+}
+
+/// ^O: back from a temporary view to where the graph was.
+fn State.leave_reveal(mut s: State, now: u64) {
+    let .Some(view) = std.mem.replace(mut s.revset_view, .None) else { return }
+    // A check under way would bring it back.
+    s.request += 1
+    s.is_checking = false
+    s.show_view(view)
+    s.return_to_diff()
+    s.refresh_if_wanted(now)
+}
+
+/// The search and how many matches it has, for the status row.
+fn State.search_status(s: State) -> str {
+    if s.mode is .Search && s.search_at_ns.is_some() { return "Searching…" }
+    let selected = if s.graph.selection() is .Some(r) { r.commit_id.clone() } else { "" }
+    jjevolved.revisions.search_position(s.search.query, s.search.matches, selected)
+}

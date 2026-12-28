@@ -1,0 +1,354 @@
+namespace jjevolved.repository
+
+priv fn revision(commit_id: str, change_id: str, description: str) -> jjevolved.model.Revision {
+    jjevolved.model.Revision {
+        commit_id: commit_id.clone(), change_id: change_id.clone(), change_prefix: "k", description: description.clone(), author: "", bookmarks: ""
+        tags: "", parents: [], is_working_copy: false, has_conflict: false
+    }
+}
+
+priv fn rebase(target: jjevolved.model.RebaseTarget, descendants: bool) -> jjevolved.model.Mutation {
+    .Rebase { rebase: jjevolved.model.Rebase {
+        revision: revision("x", "kx", "X"), destination: revision("d", "kd", "D"), insert_before: .Some(revision("b", "kb", "B")), descendants, target
+    } }
+}
+
+test "each target builds jj's flags, between with both" {
+    assert mutation_args(rebase(.Onto, false))? == ["rebase", "--revisions", visible("x"), "--onto", visible("d")]
+    assert mutation_args(rebase(.Onto, true))? == ["rebase", "--source", visible("x"), "--onto", visible("d")]
+    assert mutation_args(rebase(.Before, false))? == ["rebase", "--revisions", visible("x"), "--insert-before", visible("d")]
+    assert mutation_args(rebase(.After, false))? == ["rebase", "--revisions", visible("x"), "--insert-after", visible("d")]
+    assert mutation_args(rebase(.Between, false))? == ["rebase", "--revisions", visible("x"), "--insert-after", visible("d"), "--insert-before", visible("b")]
+    let undo = jjevolved.model.Mutation.Undo { operation: jjevolved.model.Operation { id: "0f", description: "", time: "", is_current: true } }
+    assert mutation_args(undo)? == ["op", "revert", "0f", "--what", "repo"]
+}
+
+/// A jj whose current operation is always `op`, whose writes fail, and that logs each command in `/ran`.
+layer FailingJj: std.sys.Process needs { std.sys.Fs } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let line = std.text.join(cmd.args, " ")
+        std.sys.write_text("/ran", "${std.sys.Fs.read_text("/ran") ?? ""}$line\n")?
+        if line.contains(" rebase ") { return std.sys.Output { status: .Code { code: 1 }, stdout: "", stderr: "Error: no\n" } }
+        std.sys.Output { status: .Code { code: 0 }, stdout: "op\n", stderr: "" }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "/app" }
+    fn pid() -> u32 { 1 }
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } { fail std.os.Errno { code: std.os.ESRCH } }
+    fn ignore_sigpipe() { () }
+    fn exit(code: u8) { () }
+}
+
+priv fn apply_outcome(root: str, p: jjevolved.model.PreparedMutation) -> str needs { std.sys.Process, std.sys.Env, std.sys.ProcSys } {
+    try {
+        let _ = apply(root, p, { => false })?
+        "done"
+    } catch {
+        e => match e {
+            .Refused { message } => "refused: $message"
+            .Failed { message } => "failed: $message"
+            .Unknown { message } => "unknown: $message"
+        }
+    }
+}
+
+test "a write that fails isn't run again, and a changed repository gets no write at all" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.ProcSys } {
+        provide { std.sys.Process = FailingJj } {
+            let p = jjevolved.model.PreparedMutation { action: rebase(.Onto, false), operation_id: "op", summary: "", trees: .None }
+            assert apply_outcome("/repo", p).contains("couldn't be checked")
+            let ran = std.sys.Fs.read_text("/ran")?
+            assert ran.starts_with("--no-pager --color=never status
+--no-pager --color=never --ignore-working-copy --at-op=@ op log --no-graph --limit 1 -T id
+--no-pager --color=never --config=jje.write=")
+            assert ran.split(" rebase --revisions ${visible("x")} --onto ${visible("d")}\n").len() == 2
+            std.sys.write_text("/ran", "")?
+            p.operation_id = "older"
+            assert apply_outcome("/repo", p) == "refused: Repository changed since this preview. Review the action again before applying."
+            assert !std.sys.Fs.read_text("/ran")?.contains(" rebase ")
+        }
+    }
+}
+
+test "previewing leaves the repository alone, applying does what was shown, and undo takes it back" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = make_history(dir.path())?
+        // The helper when there is one, and otherwise jj.
+        let h = helper_with(root, real_helper(), IDLE_NS)
+        defer Helper.release(move h)
+        let one = snapshot(root, "subject(right)", false, 1)?.revisions[0].clone()
+        let left = snapshot(root, "subject(left)", true, 1)?.revisions[0].clone()
+        let before = snapshot(root, "all()", true, 200)?
+        let operation = op_id(root)?
+        let operations = jj(root, ["op", "log", "--no-graph", "-T", "id ++ \"\\n\""])?
+
+        let action = jjevolved.model.Mutation.Rebase { rebase: jjevolved.model.Rebase { revision: one, destination: left.clone(), descendants: false } }
+        let p = prepare(h, action)?
+        assert op_id(root)? == operation
+        assert jj(root, ["op", "log", "--no-graph", "-T", "id ++ \"\\n\""])? == operations
+        assert text_of(snapshot(root, "all()", true, 200)?) == text_of(before)
+        assert p.operation_id == operation
+        let .Some(trees) = p.trees else { return }
+        assert trees.before.contains("● ")
+        assert trees.after.contains("● ")
+        assert trees.new_conflicts == 1
+        assert apply_outcome(root, p) == "done"
+        assert snapshot(root, "subject(right)", true, 1)?.revisions[0].parents == [left.commit_id.clone()]
+        // What was reviewed is out of date now, whether applied again or prepared again.
+        assert apply_outcome(root, p).starts_with("refused: Repository changed")
+        let stale = try { prepare(h, action)?; "" } catch { jjevolved.model.JjError { message } => message }
+        assert stale == "The selected revision has changed. Refresh and select it again."
+
+        let latest = latest_operation(root)?
+        assert latest.is_current
+        let undo = prepare(h, .Undo { operation: latest.clone() })?
+        assert undo.trees.is_none()
+        assert disk_text(p.disk) == ""
+        assert disk_text(undo.disk) == "reverted a b.txt"
+        assert undo.summary.starts_with("Undo this exact operation by applying its inverse:\n")
+        assert apply_outcome(root, undo) == "done"
+        assert text_of(snapshot(root, "all()", true, 200)?) == text_of(before)
+        let late = try { prepare(h, .Undo { operation: latest })?; "" } catch { jjevolved.model.JjError { message } => message }
+        assert late == "The latest operation changed. Open operation history again."
+    }
+}
+
+test "a conflicted change described like jj's announcement doesn't hide the conflict" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = make_history(dir.path())?
+        let said = "Operation left uncommitted because --no-integrate-operation was requested: 000000000000"
+        jj(root, ["describe", "-r", "subject(right)", "-m", said])?
+        let h = helper_with(root, real_helper(), IDLE_NS)
+        defer Helper.release(move h)
+        let one = snapshot(root, "subject(glob:'Operation left*')", false, 1)?.revisions[0].clone()
+        let left = snapshot(root, "subject(left)", true, 1)?.revisions[0].clone()
+        let p = prepare(h, .Rebase { rebase: jjevolved.model.Rebase { revision: one, destination: left, descendants: false } })?
+        assert p.trees.is_some()
+        if p.trees is .Some(trees) {
+            assert trees.new_conflicts == 1
+            assert trees.after.contains("● ")
+        }
+    }
+}
+
+test "the everyday actions build jj's commands, and descriptions stay one argument" {
+    let r = revision("x", "kx", "X")
+    assert mutation_args(.New { parent: r.clone() })? == ["new", visible("x")]
+    assert mutation_args(.Edit { revision: r.clone() })? == ["edit", visible("x")]
+    assert mutation_args(.Abandon { revision: r.clone() })? == ["abandon", visible("x")]
+    assert mutation_args(.Describe { revision: r.clone(), description: "- a list\n--quiet" })? == ["describe", visible("x"), "--message=- a list\n--quiet"]
+    assert mutation_args(.Describe { revision: r.clone(), description: "" })? == ["describe", visible("x"), "--message="]
+    let s = jjevolved.model.Squash { revision: r.clone(), destination: revision("d", "kd", "D") }
+    assert mutation_args(.Squash { squash: s.clone() })? == ["squash", "--from", visible("x"), "--into", visible("d"), "--use-destination-message", "--"]
+    s.files = ["a b"]
+    s.description = .Some("D")
+    assert mutation_args(.Squash { squash: s })? == ["squash", "--from", visible("x"), "--into", visible("d"), "--message=D", "--", "root-file:\"a b\""]
+    let said = try { mutation_args(.Describe { revision: r, description: "a\u{0}b" })?; "" } catch { jjevolved.model.JjError { message } => message }
+    assert said == "A description can't contain a NUL character."
+}
+
+/// The only revision `revset` names.
+priv fn the(root: str, revset: str) -> jjevolved.model.Revision needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    snapshot(root, revset, true, 2)?.revisions[0].clone()
+}
+
+/// Prepares `action`, checked to leave everything alone.
+priv fn review(root: str, action: jjevolved.model.Mutation) -> jjevolved.model.PreparedMutation needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError, std.sys.IoError } {
+    let h = helper_with(root, real_helper(), IDLE_NS)
+    defer Helper.release(move h)
+    jj(root, ["status"])?
+    let before = state_of(root)?
+    let p = prepare(h, action)?
+    assert state_of(root)? == before
+    p
+}
+
+test "new, edit and describe do what they say, once" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = make_files(dir.path())?
+        let base = the(root, "subject(base)")?
+        let p = review(root, .New { parent: base.clone() })?
+        assert apply_outcome(root, p) == "done"
+        assert the(root, "@")?.parents == [base.commit_id.clone()]
+        assert apply_outcome(root, p).starts_with("refused: Repository changed")
+
+        let text = "- one\n\n--two \"q\" \\ $\ttab ✓"
+        let child = the(root, "@")?
+        let described = review(root, .Describe { revision: child.clone(), description: text.clone() })?
+        assert apply_outcome(root, described) == "done"
+        assert full_description(root, the(root, "@")?.commit_id)? == "$text\n"
+
+        assert apply_outcome(root, review(root, .Edit { revision: the(root, "subject(work)")? })?) == "done"
+        assert the(root, "@")?.description.trim() == "work"
+        // Describing it made a new commit, so the one selected before is out of date.
+        let h = helper_with(root, "", IDLE_NS)
+        defer Helper.release(move h)
+        let stale = try { prepare(h, .Edit { revision: child })?; "" } catch { jjevolved.model.JjError { message } => message }
+        assert stale == "The selected revision has changed. Refresh and select it again."
+    }
+}
+
+test "abandoning the working copy's change lists the files that go, and one elsewhere lists none" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = make_files(dir.path())?
+        jj(root, ["new", "-m", "side", "subject(base)"])?
+        std.sys.write_text("$root/side", "side\n")?
+        jj(root, ["edit", "subject(work)"])?
+        std.sys.write_text("$root/edited", "two\n")?
+        std.sys.write_text("$root/mine", "mine\n")?
+        jj(root, ["status"])?
+        assert disk_text(review(root, .Abandon { revision: the(root, "subject(side)")? })?.disk) == ""
+        let p = review(root, .Abandon { revision: the(root, "@")? })?
+        assert disk_text(p.disk) == "deleted mine\nreverted edited"
+        assert p.trees.is_none()
+        assert p.summary.starts_with("Abandon ") && p.summary.ends_with("Descendants may be rewritten and conflicts may result.")
+        assert apply_outcome(root, p) == "done"
+        assert !std.sys.Fs.exists("$root/mine")?
+        assert std.sys.Fs.read_text("$root/edited")? == "one\n"
+    }
+}
+
+test "a squash of chosen files moves a rename whole, and keeps the destination's exact description" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = make_files(dir.path())?
+        let text = "base\n\n\tkept \u{1b}[31m exactly\n"
+        jj(root, ["describe", "-r", "subject(base)", "--message=$text"])?
+        std.sys.Fs.rename("$root/old name", "$root/new name")?
+        std.sys.write_text("$root/edited", "two\n")?
+        jj(root, ["status"])?
+        let destination = the(root, "@-")?
+        assert destination.description != text
+        let action = jjevolved.model.Mutation.Squash { squash: jjevolved.model.Squash {
+            revision: the(root, "@")?, destination: destination.clone(), files: ["new name"]
+        } }
+        let p = review(root, action)?
+        // Into the parent: the files on disk stay as they are.
+        assert disk_text(p.disk) == ""
+        assert p.trees.is_some()
+        assert p.summary.contains("\nFiles: new name\nThe source is abandoned if emptied.\nDestination description:\nbase\n")
+        assert apply_outcome(root, p) == "done"
+        assert full_description(root, the(root, "@-")?.commit_id)? == text
+        let h = helper_with(root, "", IDLE_NS)
+        defer Helper.release(move h)
+        let left = h.files(the(root, "@")?.commit_id)?
+        assert left.len() == 1 && left[0].path == "edited"
+    }
+}
+
+test "a squash of a file the change doesn't have is refused, and one that moves nothing isn't called done" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = make_files(dir.path())?
+        std.sys.write_text("$root/mine", "mine\n")?
+        jj(root, ["status"])?
+        let squash = jjevolved.model.Squash { revision: the(root, "@")?, destination: the(root, "@-")?, files: ["mine", "gone"] }
+        let refused = try {
+            let _ = review(root, .Squash { squash: squash.clone() })?
+            ""
+        } catch { jjevolved.model.JjError { message } => message, _ => "another error" }
+        assert refused.starts_with("gone is not among the changed files of ")
+        // Past that check, as if jj saw it differently.
+        squash.files = ["mine"]
+        let p = review(root, .Squash { squash: squash.clone() })?
+        squash.files = ["gone"]
+        p.action = .Squash { squash }
+        assert apply_outcome(root, p) == "failed: Nothing was squashed: jj found nothing to move."
+    }
+}
+
+test "a squash is done whatever the descriptions that jj prints say" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = make_files(dir.path())?
+        std.sys.write_text("$root/mine", "mine\n")?
+        jj(root, ["describe", "-m", "Nothing changed."])?
+        jj(root, ["new", "-m", "x\rNothing changed."])?
+        std.sys.write_text("$root/top", "top\n")?
+        jj(root, ["status"])?
+        let p = review(root, .Squash { squash: jjevolved.model.Squash { revision: the(root, "@-")?, destination: the(root, "@--")?, files: ["mine"] } })?
+        assert apply_outcome(root, p) == "done"
+        assert jj(root, ["file", "list", "-r", "subject(base)"])?.contains("mine")
+    }
+}
+
+test "a squash out of the working copy's line takes the files off the disk, and says so" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = make_files(dir.path())?
+        jj(root, ["new", "-m", "side", "subject(base)"])?
+        jj(root, ["edit", "subject(work)"])?
+        std.sys.write_text("$root/mine", "mine\n")?
+        jj(root, ["status"])?
+        let p = review(root, .Squash { squash: jjevolved.model.Squash { revision: the(root, "@")?, destination: the(root, "subject(side)")?, description: .Some("side, edited") } })?
+        assert disk_text(p.disk) == "deleted mine"
+        assert apply_outcome(root, p) == "done"
+        assert !std.sys.Fs.exists("$root/mine")?
+        assert jj(root, ["file", "list", "-r", "subject(glob:'side*')"])?.contains("mine")
+        assert full_description(root, the(root, "subject(glob:'side*')")?.commit_id)? == "side, edited\n"
+    }
+}
+
+/// Squashes `chosen`, or every file if it is empty, into a change whose description isn't edited, for each of five texts.
+priv fn check_kept_description(chosen: str, is_emptied: bool) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.ProcSys } fails { jjevolved.model.JjError, std.sys.IoError } {
+    for text in ["raw", "raw\n\n  two \u{1b}[31m\t", "raw\r\nlast\r", "raw\n\n", ""] {
+        let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = make_files(dir.path())?
+        std.sys.write_text("$root/message", text)?
+        // jj itself always ends a description with a newline.
+        jj(root, ["util", "exec", "--", "sh", "-c", "set -e; export GIT_AUTHOR_NAME=x GIT_AUTHOR_EMAIL=x@e GIT_COMMITTER_NAME=x GIT_COMMITTER_EMAIL=x@e GIT_DIR=\"$$(jj git root)\"
+            git update-ref refs/heads/raw $$(git commit-tree $$(jj log --no-graph -r @- -T commit_id)^{tree} < message); rm message"])?
+        jj(root, ["git", "import"])?
+        jj(root, ["new", "raw", "-m", "source"])?
+        std.sys.write_text("$root/mine", "mine\n")?
+        std.sys.write_text("$root/other", "other\n")?
+        jj(root, ["status"])?
+        let destination = the(root, "raw")?
+        assert full_description(root, destination.commit_id)? == text
+        let files: Vec<str> = []
+        for file in chosen.split(" ") { if !file.is_empty() { files.push(file.clone()) } }
+        let p = review(root, .Squash { squash: jjevolved.model.Squash { revision: the(root, "@")?, destination, files } })?
+        assert p.summary.contains("\nDestination description:\n${terminal_text(text)}\n\n")
+        assert apply_outcome(root, p) == "done"
+        assert full_description(root, the(root, "raw")?.commit_id)? == text
+        assert jj(root, ["file", "list", "-r", "raw", "root-file:mine"])? == "mine\n"
+        assert jj(root, ["log", "--no-graph", "-r", "subject(source)", "-T", "\"x\""])? == (if is_emptied { "" } else { "x" })
+    }
+}
+
+test "a squash of a whole change whose description wasn't edited keeps every byte of it, also a missing final newline" {
+    provide { std.sys.Host, std.sys.ProcSys } { check_kept_description("", true)? }
+}
+
+test "a squash of all files by name whose description wasn't edited keeps every byte of it, also a missing final newline" {
+    provide { std.sys.Host, std.sys.ProcSys } { check_kept_description("mine other", true)? }
+}
+
+test "a squash of one of two files whose description wasn't edited keeps every byte of it, also a missing final newline" {
+    provide { std.sys.Host, std.sys.ProcSys } { check_kept_description("mine", false)? }
+}
+test "a squash is refused when its destination's description changed by one byte since the review" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = make_files(dir.path())?
+        std.sys.write_text("$root/mine", "mine\n")?
+        jj(root, ["status"])?
+        let p = review(root, .Squash { squash: jjevolved.model.Squash { revision: the(root, "@")?, destination: the(root, "@-")? } })?
+        jj(root, ["describe", "-r", "@-", "--message=base "])?
+        assert apply_outcome(root, p).starts_with("refused: Repository changed since this preview.")
+        assert full_description(root, the(root, "@-")?.commit_id)? == "base \n"
+    }
+}

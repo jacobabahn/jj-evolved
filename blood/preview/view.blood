@@ -1,0 +1,416 @@
+/// The preview pane's content: which part of a diff is on screen, and drawing it.
+namespace jjevolved.preview
+
+/// The row at the top of the pane: a line, and the byte of its cleaned text (sign excluded) where that row starts.
+@derive(Copy, Eq, Show)
+pub struct Top {
+    pub line: u64 = 0
+    pub at: u64 = 0
+}
+
+pub struct PreviewView {
+    pub diff: Diff
+    pub top: Top = Top {}
+    pub width: u16 = 80
+    pub height: u16 = 24
+    /// How the terminal measures text.
+    pub width_method: ui.tokens.WidthMethod = .Unicode
+    /// Whether it draws a scroll bar when there is more than fits. A view that scrolls more than this one draws its own.
+    pub draws_bar: bool = true
+    /// The change IDs whose unique prefix is emphasised in text.
+    pub prefixes: Vec<jjevolved.model.ChangePrefix> = []
+    /// Whether there is more than fits, which takes the last column for the scroll bar.
+    priv has_bar: bool = false
+}
+
+/// Columns a gutter must leave for code, or it shrinks to the sign.
+const MIN_CODE: u64 = 8
+
+/// Bytes of a metadata line's label.
+const LABEL: u64 = 10
+
+/// Going up further than this skips counting the rows on the way.
+const FAR_ROWS: u64 = 10000
+
+/// Lines compared to tell apart the places a reloaded line may have moved to.
+const MATCH_LINES: u64 = 8
+
+pub fn PreviewView.new() -> PreviewView { PreviewView { diff: parse("") } }
+
+/// Shows `diff`. With `keep_scroll`, for a reload of what is already shown, the line at the top stays at the top.
+pub fn PreviewView.set_content(mut p: PreviewView, move diff: Diff, keep_scroll: bool) {
+    if !keep_scroll || diff.lines.is_empty() || p.diff.lines.is_empty() {
+        p.diff = move diff
+        p.top = Top {}
+        p.settle()
+        return
+    }
+    if p.top != (Top {}) && p.diff.text != diff.text { p.top.line = moved_line(p.diff, p.top.line, diff) }
+    p.diff = move diff
+    p.settle()
+}
+
+/// Tells the view the size of the area inside the pane's border. Call it before `draw` whenever it may have changed.
+pub fn PreviewView.resize(mut p: PreviewView, width: u16, height: u16) {
+    if p.width == width && p.height == height { return }
+    p.width = width
+    p.height = height
+    p.settle()
+}
+
+/// Moves by screen rows, down when positive, and stops at either end.
+pub fn PreviewView.scroll_by(mut p: PreviewView, rows: i64) {
+    if rows == 0 || p.diff.lines.is_empty() { return }
+    let n = rows.unsigned_abs()
+    if rows < 0 {
+        let _ = p.scroll_up(n)
+    } else {
+        p.scroll_down(n)
+    }
+}
+
+/// Moves by a page less one row, down when `pages` is positive.
+pub fn PreviewView.page(mut p: PreviewView, pages: i64) {
+    let step = std.num.max(1, p.height.to_i64() - 1)
+    p.scroll_by(pages.saturating_mul(step))
+}
+
+priv fn PreviewView.scroll_down(mut p: PreviewView, rows: u64) {
+    let last = last_top(p)
+    let line = p.top.line
+    let left = most_rows(p.diff.text.len() - p.diff.lines[line].start.to_u64(), p.diff.lines.len() - line)
+    if rows >= left {
+        p.top = last
+        return
+    }
+    let of_line: Vec<Row> = []
+    p.wrap(p.shown(line), line, mut of_line)
+    let target = row_at(of_line, p.top.at) + rows
+    while line < last.line && target >= of_line.len() {
+        target -= of_line.len()
+        line += 1
+        p.wrap(p.shown(line), line, mut of_line)
+    }
+    let row = std.num.min(target, of_line.len() - 1)
+    p.top = earlier(Top { line, at: of_line[row].start }, last)
+}
+
+/// Moves up and returns how many of `rows` were left at the top.
+pub fn PreviewView.scroll_up(mut p: PreviewView, rows: u64) -> u64 {
+    if p.diff.lines.is_empty() { return rows }
+    let line = p.top.line
+    let most = most_rows(p.diff.lines[line].end.to_u64(), line + 1)
+    if rows >= most.saturating_mul(2) && rows > FAR_ROWS {
+        p.top = Top {}
+        return rows - most
+    }
+    let of_line: Vec<Row> = []
+    p.wrap(p.shown(line), line, mut of_line)
+    let left = rows
+    let row = row_at(of_line, p.top.at)
+    while line > 0 && left > row {
+        left -= row + 1
+        line -= 1
+        p.wrap(p.shown(line), line, mut of_line)
+        row = of_line.len() - 1
+    }
+    p.top = Top { line, at: of_line[row.saturating_sub(left)].start }
+    left.saturating_sub(row)
+}
+
+/// The row each line starts on, then how many rows there are.
+pub fn PreviewView.row_starts(p: PreviewView) -> Vec<u64> {
+    let of_line: Vec<Row> = []
+    let out: Vec<u64> = Vec.with_capacity(p.diff.lines.len() + 1)
+    let rows: u64 = 0
+    for i in 0..p.diff.lines.len() {
+        out.push(rows)
+        p.wrap(p.shown(i), i, mut of_line)
+        rows += of_line.len()
+    }
+    out.push(rows)
+    out
+}
+
+/// How many rows of the line at the top are above the pane.
+pub fn PreviewView.rows_into_line(p: PreviewView) -> u64 {
+    if p.top.at == 0 || p.diff.lines.is_empty() { return 0 }
+    let of_line: Vec<Row> = []
+    p.wrap(p.shown(p.top.line), p.top.line, mut of_line)
+    row_at(of_line, p.top.at)
+}
+
+/// How many rows there are, counting no further than `limit`.
+pub fn PreviewView.rows_up_to(p: PreviewView, limit: u64) -> u64 {
+    let of_line: Vec<Row> = []
+    let rows: u64 = 0
+    for i in 0..p.diff.lines.len() {
+        if rows >= limit { break }
+        p.wrap(p.shown(i), i, mut of_line)
+        rows += of_line.len()
+    }
+    std.num.min(rows, limit)
+}
+
+/// Whether the last row is in view.
+pub fn PreviewView.is_at_end(p: PreviewView) -> bool { p.top == last_top(p) }
+
+/// Decides whether there is a scroll bar, then puts the top on a row's start and no further down than the last page.
+priv fn PreviewView.settle(mut p: PreviewView) {
+    p.has_bar = false
+    p.has_bar = p.draws_bar && last_top(p) != (Top {})
+    if p.diff.lines.is_empty() { return }
+    let of_line: Vec<Row> = []
+    p.wrap(p.shown(p.top.line), p.top.line, mut of_line)
+    let at = of_line[row_at(of_line, p.top.at)].start
+    p.top = earlier(Top { line: p.top.line, at }, last_top(p))
+}
+
+/// The top at which the last row is on the last screen row, or the start when everything fits.
+priv fn last_top(p: PreviewView) -> Top {
+    let need = std.num.max(1, p.height.to_u64())
+    let line = p.diff.lines.len()
+    let of_line: Vec<Row> = []
+    while line > 0 {
+        line -= 1
+        p.wrap(p.shown(line), line, mut of_line)
+        if of_line.len() >= need { return Top { line, at: of_line[of_line.len() - need].start } }
+        need -= of_line.len()
+    }
+    Top {}
+}
+
+/// No fewer rows than `bytes` of `lines` lines can take: a tab is the one byte that becomes two characters.
+priv fn most_rows(bytes: u64, lines: u64) -> u64 { bytes * 2 + lines }
+
+priv fn earlier(a: Top, b: Top) -> Top {
+    if a.line < b.line || (a.line == b.line && a.at < b.at) { a } else { b }
+}
+
+/// The row that contains byte `at`.
+priv fn row_at(rows: Vec<Row>, at: u64) -> u64 {
+    let i = rows.len() - 1
+    while i > 0 && rows[i].start > at { i -= 1 }
+    i
+}
+
+priv fn is_code(line: Line) -> bool { line.kind is .Context | .Added | .Removed }
+
+/// Line `i` as it is drawn, without its sign.
+priv fn PreviewView.shown(p: PreviewView, i: u64) -> str {
+    let line = p.diff.lines[i]
+    let text = p.diff.line_text(i)
+    let from: u64 = if is_code(line) && !line.continued && !text.is_empty() { 1 } else { 0 }
+    let code: view str = text[from..]
+    let own = code.to_owned()
+    clean(own)
+}
+
+priv fn PreviewView.text_width(p: PreviewView) -> u64 {
+    let width = p.width.to_u64()
+    if p.has_bar && width > 1 { width - 1 } else { std.num.max(1, width) }
+}
+
+priv fn PreviewView.gutter(p: PreviewView, line: Line) -> u64 {
+    if !is_code(line) { return 0 }
+    let full = p.diff.files[line.file.to_u64()].digits.to_u64() + 4
+    let width = p.text_width()
+    if width >= full + MIN_CODE { full } else { std.num.min(2, width) }
+}
+
+/// Cuts `text`, which is line `i` as shown, into screen rows. There is always at least one.
+priv fn PreviewView.wrap(p: PreviewView, text: str, i: u64, mut rows: Vec<Row>) {
+    let cols = p.text_width() - p.gutter(p.diff.lines[i])
+    let at: u64 = 0
+    rows.clear()
+    loop {
+        let row = next_row(text, at, cols, p.width_method)
+        rows.push(row)
+        if row.next >= text.len() { break }
+        at = row.next
+    }
+}
+
+/// Where the line at `top` of `old` is in `new`, which has at least one line.
+priv fn moved_line(old: Diff, top: u64, new: Diff) -> u64 {
+    let line = old.lines[top]
+    let from: u64 = 0
+    let from_end = file_start(old, 0)
+    let to: u64 = 0
+    let to_end = file_start(new, 0)
+    if line.file != NONE {
+        let file = line.file.to_u64()
+        let .Some(same) = same_file(old, file, new) else { return std.num.min(top, new.lines.len() - 1) }
+        from = file_start(old, file)
+        from_end = file_start(old, file + 1)
+        to = file_start(new, same)
+        to_end = file_start(new, same + 1)
+    }
+    if top >= from_end || to == to_end { return std.num.min(top, new.lines.len() - 1) }
+    let guess = std.num.min(to + (top - from), to_end - 1)
+    // A file's index line changes on every edit, so its headers are not compared.
+    if line.kind is .Header { return guess }
+    let best = guess
+    let best_run: u64 = 0
+    for i in to..to_end {
+        let most = std.num.min(MATCH_LINES, std.num.min(from_end - top, to_end - i))
+        let run: u64 = 0
+        while run < most && old.line_text(top + run) == new.line_text(i + run) { run += 1 }
+        if run > best_run || (run > 0 && run == best_run && distance(i, guess) < distance(best, guess)) {
+            best = i
+            best_run = run
+        }
+    }
+    best
+}
+
+priv fn distance(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
+
+/// The first line of file `i`, or the end of the diff when there is no such file.
+priv fn file_start(d: Diff, i: u64) -> u64 { if i < d.files.len() { d.files[i].first.to_u64() } else { d.lines.len() } }
+
+priv fn same_file(old: Diff, file: u64, new: Diff) -> Option<u64> {
+    let name = old.line_text(old.files[file].first.to_u64())
+    for i in 0..new.files.len() {
+        if new.line_text(new.files[i].first.to_u64()) == name { return .Some(i) }
+    }
+    .None
+}
+
+/// Draws the visible rows and, when there is more than fits, a scroll bar in the last column. It fills
+/// `width` x `height`; the pane's border and title are the caller's.
+pub fn PreviewView.draw<Msg>(p: PreviewView, mut v: tui.View<Msg>, theme: jjevolved.ui.Theme) {
+    if p.width == 0 || p.height == 0 { return }
+    v.row(width: .fixed(p.width), height: .fixed(p.height), background: theme.bg) { mut v =>
+        v.col(width: .fixed(p.text_width().to_u16()), height: .fixed(p.height)) { mut v => p.draw_lines(mut v, theme) }
+        if p.has_bar && p.width > 1 { p.draw_bar(mut v, theme) }
+    }
+}
+
+priv fn PreviewView.draw_lines<Msg>(p: PreviewView, mut v: tui.View<Msg>, theme: jjevolved.ui.Theme) {
+    let left = p.height.to_u64()
+    let of_line: Vec<Row> = []
+    let spans: Vec<syntax.Span> = []
+    let marks: Vec<Mark> = []
+    let sides: Option<Sides> = .None
+    let hunk = NONE
+    for i in p.top.line..p.diff.lines.len() {
+        if left == 0 { return }
+        let line = p.diff.lines[i]
+        let text = p.shown(i)
+        p.wrap(text, i, mut of_line)
+        marks.clear()
+        if is_code(line) {
+            let now = if line.hunk == hunk { sides ?? sides_before(p.diff, i) } else { sides_before(p.diff, i) }
+            now.lex(p.diff, i, text, mut spans)
+            if now.new.language is .WebScript { mark_built_in_types(text, mut spans) }
+            sides = .Some(now)
+            hunk = line.hunk
+            mark_code(line, text, spans, theme, mut marks)
+        } else if line.kind is .Meta && !line.continued {
+            mark_meta(text, p.diff.change_prefix, theme, mut marks)
+        } else if line.kind is .Text && !line.continued {
+            mark_jj_line(text, false, p.prefixes, theme, mut marks)
+        }
+        let first = if i == p.top.line { row_at(of_line, p.top.at) } else { 0 }
+        let mark: u64 = 0
+        for r in first..of_line.len() {
+            if left == 0 { return }
+            p.draw_row(mut v, theme, line, text, of_line[r], marks, mut mark)
+            left -= 1
+        }
+    }
+}
+
+/// `mark` is the first of `marks` that may reach this row, and moves on with the rows.
+priv fn PreviewView.draw_row<Msg>(p: PreviewView, mut v: tui.View<Msg>, theme: jjevolved.ui.Theme, line: Line, text: str, row: Row, marks: Vec<Mark>, mut mark: u64) {
+    let gutter = p.gutter(line)
+    let width = p.text_width() - gutter
+    let background = match line.kind {
+        .Added => theme.added_bg
+        .Removed => theme.removed_bg
+        _ => theme.bg
+    }
+    let foreground = match line.kind {
+        .Hunk => theme.hunk
+        .NoNewline => theme.muted
+        .Header => if p.diff.files[line.file.to_u64()].has_hunks { theme.muted } else { theme.text }
+        _ => theme.text
+    }
+    let whole = v.open_row(height: .fixed(1))
+    if gutter > 0 { draw_gutter(mut v, theme, line, gutter, row.start == 0 && !line.continued) }
+    // Its own leaf, so a mark that combines with what is before it can't join the gutter.
+    let rich = v.open_rich(width: .fixed(width.to_u16()), height: .fixed(1), foreground: foreground, background: background)
+    marked_spans(mut v, text, row.start, row.end, marks, mut mark)
+    v.end_rich(move rich)
+    v.end(move whole)
+}
+
+priv fn draw_gutter<Msg>(mut v: tui.View<Msg>, theme: jjevolved.ui.Theme, line: Line, width: u64, is_first: bool) {
+    let (sign, sign_color, background) = match line.kind {
+        .Added => ("+", theme.added_sign, theme.added_gutter)
+        .Removed => ("-", theme.removed_sign, theme.removed_gutter)
+        _ => (" ", theme.text, theme.bg)
+    }
+    let rich = v.open_rich(width: .fixed(width.to_u16()), height: .fixed(1), foreground: sign_color, background: background)
+    if is_first {
+        if width > 2 {
+            let number = " "
+            std.text.push_u64_pad_start(mut number, line.number.to_u64(), width - 4, std.text.Char(' '))
+            number.push(" ")
+            v.span(number, foreground: theme.muted)
+        }
+        v.span(sign)
+    }
+    v.end_rich(move rich)
+}
+
+priv fn mark_code(line: Line, text: str, spans: Vec<syntax.Span>, theme: jjevolved.ui.Theme, mut marks: Vec<Mark>) {
+    if !line.continued && is_conflict_edge(text) {
+        marks.push(Mark { start: 0, end: text.len(), style: tui.Style { foreground: theme.conflict, bold: true } })
+        return
+    }
+    for s in spans { marks.push(Mark { start: s.start, end: s.end, style: tone_style(s.tone, theme) }) }
+}
+
+/// Whether `text` opens or closes a conflict: 7 or more `<` or `>`, then a space or nothing.
+priv fn is_conflict_edge(text: str) -> bool {
+    let b: [u8] = text
+    if b.is_empty() || (b[0] != '<' && b[0] != '>') { return false }
+    let n: u64 = 0
+    while n < b.len() && b[n] == b[0] { n += 1 }
+    n >= 7 && (n == b.len() || b[n] == ' ')
+}
+
+priv fn mark_meta(text: str, change_prefix: u64, theme: jjevolved.ui.Theme, mut marks: Vec<Mark>) {
+    let len = text.len()
+    if text.starts_with("Working copy") || text.starts_with("! conflict") {
+        let at = text.find("! conflict") ?? len
+        let end = std.num.min(len, at + "! conflict".len())
+        marks.push(Mark { start: at, end, style: tui.Style { foreground: theme.conflict, bold: true } })
+        return
+    }
+    if text.starts_with("Author ") || text == "Parents   none" { return }
+    let value = text.floor_char_boundary(LABEL)
+    marks.push(Mark { start: 0, end: value, style: tui.Style { foreground: theme.muted } })
+    if text.starts_with("Change ") {
+        let rest = text.floor_char_boundary(value + change_prefix)
+        if change_prefix == 0 { rest = len }
+        marks.push(Mark { start: value, end: rest, style: tui.Style { foreground: theme.change_id, bold: change_prefix > 0 } })
+        marks.push(Mark { start: rest, end: len, style: tui.Style { foreground: theme.muted } })
+    } else if text.starts_with("Commit ") || text.starts_with("Parents ") {
+        marks.push(Mark { start: value, end: len, style: tui.Style { foreground: theme.commit } })
+    } else if text.starts_with("Bookmarks ") {
+        marks.push(Mark { start: value, end: len, style: tui.Style { foreground: theme.bookmark } })
+    }
+}
+
+/// The thumb goes by lines, since how many rows there are is never known. Only the last page puts it at the bottom.
+priv fn PreviewView.draw_bar<Msg>(p: PreviewView, mut v: tui.View<Msg>, theme: jjevolved.ui.Theme) {
+    let last = last_top(p)
+    let height = p.height.to_u64()
+    let total = std.num.max(p.diff.lines.len(), height + 1)
+    let end = total - height
+    let offset = if p.top == last { end } else { std.num.min(p.top.line * end / std.num.max(1, last.line), end - 1) }
+    jjevolved.ui.draw_scrollbar(mut v, theme, p.height, total, offset)
+}

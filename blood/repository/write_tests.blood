@@ -1,0 +1,80 @@
+namespace jjevolved.repository
+
+/// How a write running `script` went, in a word and jj's message.
+priv fn outcome(dir: str, script: str, timeout_ns: u64, grace_ns: u64) -> str needs { std.sys.Process, std.sys.Env, std.sys.ProcSys } {
+    try {
+        run_write(dir, ["util", "exec", "--", "sh", "-c", script.clone()], timeout_ns, grace_ns)?
+        "done"
+    } catch {
+        e => match e {
+            .Refused { message } => "refused: $message"
+            .Failed { message } => "failed: $message"
+            .Unknown { message } => "unknown: $message"
+        }
+    }
+}
+
+test "only jj's own exit says how a write went" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        assert outcome("/", "exit 0", TIMEOUT_NS, WRITE_GRACE_NS) == "done"
+        assert outcome("/", "echo no >&2; exit 3", TIMEOUT_NS, WRITE_GRACE_NS).starts_with("failed: no")
+        assert outcome("/", "kill -9 $$PPID", TIMEOUT_NS, WRITE_GRACE_NS).starts_with("unknown: jj was stopped by signal 9.")
+        assert outcome("/no such place", "exit 0", TIMEOUT_NS, WRITE_GRACE_NS) == "refused: /no such place is not a directory."
+    }
+}
+
+test "a slow write is asked to stop, and killed only after the grace period" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        // It leaves a note when asked to stop, then goes on regardless.
+        let stubborn = "trap 'date +%s%N > asked' TERM; echo $$$$ > pid; while :; do sleep 0.05; done"
+        let began = std.perf.now_ns()
+        let said = outcome(dir.path(), stubborn, 400_000_000, 600_000_000)
+        let spent = std.perf.now_ns() - began
+        assert said.starts_with("unknown: jj command exceeded 0 seconds and was stopped.")
+        assert said.ends_with("The change may have been made. Check the graph before trying again.")
+        assert spent >= 1_000_000_000 && spent < 2_000_000_000
+        assert std.sys.Fs.exists("${dir.path()}/asked")?
+        assert !is_running(pid_in("${dir.path()}/pid"))
+    }
+}
+
+test "a write isn't held up by something it leaves running" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let began = std.perf.now_ns()
+        assert outcome("/", "sleep 6 & exit 0", TIMEOUT_NS, WRITE_GRACE_NS) == "done"
+        assert outcome("/", "setsid sleep 6 & exit 0", TIMEOUT_NS, WRITE_GRACE_NS) == "done"
+        assert std.perf.now_ns() - began < 2_000_000_000
+    }
+}
+
+test "full operation IDs are shortened, and other long words aren't" {
+    let id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    assert short_operation_ids("revert operation $id$id.") == "revert operation 0123456789ab."
+    assert short_operation_ids("x$id $id-é") == "x$id 0123456789ab-é"
+    assert short_operation_ids("${id[1..]} é") == "${id[1..]} é"
+}
+
+test "a preview's operation is read from what jj says" {
+    let said = "Rebased 1 commits\nOperation left uncommitted because --no-integrate-operation was requested: abc123\n"
+    assert projected_id("old", said)? == "abc123"
+    assert projected_id("old", "Nothing changed.\n")? == "old"
+    assert (projected_id("old", "Rebased 1 commits\n") catch { jjevolved.model.JjError { message } => message }) == "jj did not return a preview operation ID. Cannot inspect the result."
+}
+
+test "a description can't pass for what jj says about a preview" {
+    let announcement = "Operation left uncommitted because --no-integrate-operation was requested: "
+    let conflict = "New conflicts appeared in 1 commits:\n  kxyz 12ab (conflict) "
+    assert projected_id("old", "$conflict${announcement}000000000000\n${announcement}abc123\n")? == "abc123"
+    assert projected_id("old", "${announcement}000000000000\n${announcement}abc123\n")? == "abc123"
+    for said in ["$conflict${announcement}000000000000\n", "${conflict}Nothing changed.\n", "${announcement}abc123 and more\n", "$announcement\n"] {
+        let error = projected_id("old", said) catch { jjevolved.model.JjError { message } => message }
+        assert error == "jj did not return a preview operation ID. Cannot inspect the result."
+    }
+}
+
+test "only changes that weren't conflicted before count as new conflicts" {
+    assert count_new_conflicts("") == 0
+    assert count_new_conflicts("+a\n-a\n+b\n+c\n-d\n+b\n") == 2
+}

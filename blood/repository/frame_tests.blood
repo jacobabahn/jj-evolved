@@ -1,0 +1,173 @@
+namespace jjevolved.repository
+
+priv fn ok_text(ok: Option<bool>) -> str {
+    match ok {
+        .Some(v) => if v { "true" } else { "false" }
+        .None => "-"
+    }
+}
+
+priv fn num_text(n: Option<u64>) -> str {
+    match n {
+        .Some(v) => "$v"
+        .None => "-"
+    }
+}
+
+priv fn str_text(s: Option<str>) -> str {
+    match s {
+        .Some(v) => v.clone()
+        .None => "-"
+    }
+}
+
+priv fn frame_key(f: Frame) -> str {
+    let h = f.header
+    "len=${h.len} id=${num_text(h.id)} ok=${ok_text(h.ok)} ready=${ok_text(h.ready)} proto=${num_text(h.protocol)} ver=${str_text(h.jj_version)} payload=${f.payload}"
+}
+
+priv fn expected_key(id: Option<u64>, ok: Option<bool>, len: u64, payload: str) -> str {
+    "len=$len id=${num_text(id)} ok=${ok_text(ok)} ready=- proto=- ver=- payload=$payload"
+}
+
+priv fn frame_text(id: u64, ok: bool, payload: str) -> str {
+    let flag = if ok { "true" } else { "false" }
+    let extra = if ok { "" } else { ",\"error\":\"boom\"" }
+    "{\"id\":$id,\"ok\":$flag$extra,\"len\":${payload.len()}}\n$payload"
+}
+
+priv fn make_wire() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    let payload = "naïve\n✓ line\n"
+    b.push_str(frame_text(1, true, payload))
+    b.push_str(frame_text(2, true, ""))
+    b.push_str(frame_text(3, false, ""))
+    // Two frames back to back.
+    b.push_str(frame_text(4, true, "first"))
+    b.push_str(frame_text(5, true, "second✓\n"))
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn short_wire() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str(frame_text(1, true, "é"))
+    b.push_str(frame_text(2, true, ""))
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn expected_full() -> Vec<str> {
+    let p1 = "naïve\n✓ line\n"
+    [
+        expected_key(.Some(1), .Some(true), p1.len(), p1),
+        expected_key(.Some(2), .Some(true), 0, ""),
+        expected_key(.Some(3), .Some(false), 0, ""),
+        expected_key(.Some(4), .Some(true), 5, "first"),
+        expected_key(.Some(5), .Some(true), "second✓\n".len(), "second✓\n")
+    ]
+}
+
+priv fn expected_short() -> Vec<str> {
+    [
+        expected_key(.Some(1), .Some(true), "é".len(), "é"),
+        expected_key(.Some(2), .Some(true), 0, "")
+    ]
+}
+
+/// Parses `wire`, feeding the bytes up to each cut before draining what is complete.
+priv fn parse_cuts(wire: [u8], cuts: [u64]) -> Vec<str> fails { BadFrame } {
+    let out: Vec<str> = []
+    let p = FrameParser {}
+    let at: u64 = 0
+    for cut in cuts {
+        if cut > at {
+            p.bytes.push_bytes(wire[at..cut])
+            at = cut
+        }
+        loop {
+            match next_frame(mut p)? {
+                .Some(f) => out.push(frame_key(f))
+                .None => break
+            }
+        }
+    }
+    if at < wire.len() {
+        p.bytes.push_bytes(wire[at..wire.len()])
+    }
+    loop {
+        match next_frame(mut p)? {
+            .Some(f) => out.push(frame_key(f))
+            .None => break
+        }
+    }
+    out
+}
+
+priv fn all_cuts(count: u64) -> Vec<u64> {
+    let cuts: Vec<u64> = []
+    for i in 1..=count { cuts.push(i) }
+    cuts
+}
+
+test "next_frame parses every cut of several frames to the same list" {
+    let wire = make_wire()
+    let expected = expected_full()
+    let bytes = wire.view_of()
+    let n = bytes.len()
+    assert parse_cuts(bytes, [n])? == expected
+    assert parse_cuts(bytes, [])? == expected
+    // Every single cut position.
+    for cut in 0..=n {
+        assert parse_cuts(bytes, [cut])? == expected
+    }
+    // One byte at a time.
+    assert parse_cuts(bytes, all_cuts(n))? == expected
+    // Every pair of cuts for a short stream.
+    let short = short_wire()
+    let sbytes = short.view_of()
+    let sn = sbytes.len()
+    let short_expected = expected_short()
+    assert parse_cuts(sbytes, [sn])? == short_expected
+    for i in 0..=sn {
+        for j in i..=sn {
+            assert parse_cuts(sbytes, [i, j])? == short_expected
+        }
+    }
+}
+
+priv fn check_bad(wire: [u8]) -> bool {
+    let p = FrameParser {}
+    p.bytes.push_bytes(wire)
+    try {
+        let _ = next_frame(mut p)?
+        false
+    } catch {
+        BadFrame { .. } => true
+    }
+}
+
+priv fn incomplete(wire: [u8]) -> bool {
+    let p = FrameParser {}
+    p.bytes.push_bytes(wire)
+    try {
+        next_frame(mut p)? is .None
+    } catch {
+        BadFrame { .. } => false
+    }
+}
+
+test "next_frame rejects bad headers and waits for incomplete frames" {
+    for bad in [
+        "nope\n", "[]\n", "null\n", "{\"id\":1}\n", "{\"len\":-1}\n", "{\"len\":1.5}\n"
+    ] {
+        assert check_bad(std.bytes.of_str(bad))
+    }
+    let big = std.bytes.Bytes.with_capacity(1_100_000)
+    let chunk = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    for _ in 0..17_000 { big.push_str(chunk) }
+    assert big.len() > 1_048_576
+    assert check_bad(big.view_of())
+
+    assert incomplete(std.bytes.of_str("{\"id\":1"))
+    assert incomplete(std.bytes.of_str("{\"id\":1,\"ok\":true,\"len\":5}\nabc"))
+    assert incomplete(std.bytes.of_str("{\"id\":1,\"ok\":true,\"len\":5}\nab"))
+}

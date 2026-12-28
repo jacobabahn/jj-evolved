@@ -1,0 +1,130 @@
+namespace jjevolved.repository
+
+/// The JSON object jj prints for one revision. Parent entries stay untyped so a bad one
+/// can get its own error message.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct RawRevision {
+    commit_id: str
+    change_id: str
+    change_prefix: str
+    description: str
+    author: str
+    bookmarks: str
+    tags: str
+    parents: Vec<std.json.Value>
+    working_copy: bool
+    conflict: bool
+}
+
+/// Byte for byte the --template jj runs for a logged revision.
+priv const LOG_TEMPLATE: str = "'{'\n  ++ '\"commitId\":' ++ json(commit_id)\n  ++ ',\"changeId\":' ++ json(change_id)\n  ++ ',\"changePrefix\":' ++ json(change_id.shortest().prefix())\n  ++ ',\"description\":' ++ json(description)\n  ++ ',\"author\":' ++ json(author.name())\n  ++ ',\"bookmarks\":' ++ json(stringify(bookmarks))\n  ++ ',\"tags\":' ++ json(stringify(tags))\n  ++ ',\"parents\":' ++ json(parents.map(|p| p.commit_id()))\n  ++ ',\"workingCopy\":' ++ json(current_working_copy)\n  ++ ',\"conflict\":' ++ json(conflict)\n  ++ '}\n' ++ '::jj-evolved-description::\n'"
+
+/// [[LOG_TEMPLATE]] without the marked second line, for a log that draws no graph.
+priv fn revision_template() -> str {
+    let end = " ++ '::jj-evolved-description::\n'"
+    LOG_TEMPLATE[0..LOG_TEMPLATE.len() - end.len()].clone()
+}
+
+/// Parses the output of a jj log run with [[LOG_TEMPLATE]]. `has_more` is always false.
+priv fn parse_log(root: str, output: str) -> jjevolved.model.Snapshot fails { jjevolved.model.JjError } {
+    let revisions: Vec<jjevolved.model.Revision> = []
+    let graph: Vec<jjevolved.model.GraphRow> = []
+    for line in output.split("\n") {
+        if !line.is_empty() {
+            let record_start = find_opt(line, "{\"commitId\":")
+            if record_start is .Some(start) {
+                let raw = decode_raw(line[start..].clone())?
+                let revision = parse_revision(raw)?
+                let prefix = terminal_text(line[0..start].clone())
+                let rev = revisions.len()
+                revisions.push(revision)
+                graph.push(.Revision { rev, prefix })
+            } else {
+                let description_start = find_opt(line, "::jj-evolved-description::")
+                if description_start is .Some(start) && revisions.len() > 0 {
+                    let prefix = terminal_text(line[0..start].clone())
+                    graph.push(.Description { rev: revisions.len() - 1, prefix })
+                } else {
+                    graph.push(.Edge { text: terminal_text(line) })
+                }
+            }
+        }
+    }
+    jjevolved.model.Snapshot { root: root.clone(), revisions, graph, has_more: false }
+}
+
+priv fn find_opt(text: str, needle: str) -> Option<u64> {
+    try {
+        .Some(text.find(needle)?)
+    } catch {
+        NotFound {} => .None
+    }
+}
+
+priv fn decode_raw(text: str) -> RawRevision fails { jjevolved.model.JjError } {
+    std.json.decode<RawRevision>(text) catch {
+        std.json.Bad { .. } => fail log_error()
+    }
+}
+
+priv fn parse_revision(raw: RawRevision) -> jjevolved.model.Revision fails { jjevolved.model.JjError } {
+    if !valid_commit_id(raw.commit_id) { fail log_error() }
+    if !valid_change_id(raw.change_id) { fail log_error() }
+    if !valid_change_id(raw.change_prefix) { fail log_error() }
+    if !raw.change_id.starts_with(raw.change_prefix) { fail log_error() }
+    let parents: Vec<str> = []
+    for parent in raw.parents {
+        match parent {
+            .Str { value } => {
+                if !valid_commit_id(value) { fail parent_error() }
+                parents.push(value.clone())
+            }
+            _ => fail parent_error(),
+        }
+    }
+    let description = terminal_text(raw.description)
+    jjevolved.model.Revision {
+        commit_id: raw.commit_id.clone(),
+        change_id: raw.change_id.clone(),
+        change_prefix: raw.change_prefix.clone(),
+        raw_description: if description == raw.description { .None } else { .Some(raw.description.clone()) },
+        description,
+        author: terminal_text(raw.author),
+        bookmarks: terminal_text(raw.bookmarks),
+        tags: terminal_text(raw.tags),
+        parents,
+        is_working_copy: raw.working_copy,
+        has_conflict: raw.conflict,
+    }
+}
+
+priv fn valid_commit_id(s: str) -> bool {
+    let n = s.len()
+    if n < 40 || n > 64 { return false }
+    let bytes: [u8] = s
+    for i in 0..n {
+        let b = bytes[i]
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
+priv fn valid_change_id(s: str) -> bool {
+    let n = s.len()
+    if n == 0 { return false }
+    let bytes: [u8] = s
+    for i in 0..n {
+        let b = bytes[i]
+        if b < 'k' || b > 'z' { return false }
+    }
+    true
+}
+
+priv fn log_error() -> jjevolved.model.JjError {
+    jjevolved.model.JjError { message: "Unexpected jj log output. This version was tested with jj 0.47.1." }
+}
+
+priv fn parent_error() -> jjevolved.model.JjError {
+    jjevolved.model.JjError { message: "Unexpected parent commit ID in jj log output." }
+}

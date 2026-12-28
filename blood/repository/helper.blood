@@ -1,0 +1,430 @@
+/// Reads through jj-evolved-helper, a long-lived process that answers what `jj` would print without starting a new jj.
+///
+/// Every failure of the helper falls back to the jj command without a word, so errors the user sees are always jj's.
+namespace jjevolved.repository
+
+priv const PROTOCOL: u64 = 1
+/// The helper exits with this when config it read has changed; the next process picks up the new config.
+priv const CONFIG_CHANGED: u8 = 75
+priv const CRASH_LIMIT: u64 = 3
+priv const IDLE_NS: u64 = 60_000_000_000
+/// How long a helper that closed stdout gets to exit, so its status can be read, before it counts as a crash.
+priv const EXIT_GRACE_NS: u64 = 1_000_000_000
+
+/// A running helper, and what it has said so far.
+priv struct Connection {
+    child: std.sys.IoChild
+    parser: FrameParser
+    is_ready: bool
+    last_id: u64
+    used_ns: u64
+}
+
+/// A lane's helper while nobody uses it.
+priv enum Slot {
+    Empty
+    Idle { connection: Connection }
+}
+
+/// Reads one repository, through the helper when there is one. Open it once and share it by reference with every task.
+/// Its channels make it linear. Declared `linear`, it couldn't be shared with a task.
+pub struct Helper {
+    pub root: str
+    /// The helper to run, or empty for the jj command only.
+    priv binary: str
+    /// Each lane is one process and holds one item: whoever takes it out has the helper to itself.
+    priv fast: std.sync.Channel<Slot>
+    /// Scans of whole histories get their own process, so a slow one can't hold up the others.
+    priv bulk: std.sync.Channel<Slot>
+    priv crashes: std.sync.Atomic<u64>
+    priv is_disabled: std.sync.Atomic<bool>
+    priv is_closing: std.sync.Atomic<bool>
+    /// The installed jj's release packed into a number, or 0 until it has been asked.
+    priv installed: std.sync.Atomic<u64>
+    /// Counts calls of `stop`, so a read under way notices one.
+    priv stops: std.sync.Atomic<u64>
+    priv idle_ns: u64
+}
+
+/// What became of a request.
+priv enum Answer {
+    Text { text: str }
+    /// `ok: false`: the jj command must answer instead, and the helper is fine.
+    Refused
+    /// Built for another jj, so it must not read this repository.
+    Mismatched
+    /// The helper broke or left. `is_config` when it left because of changed config.
+    Lost { is_config: bool }
+    TimedOut
+    /// Nobody wants the answer. A request already `sent` stops only with its helper.
+    Stale { is_sent: bool }
+}
+
+/// What came of waiting for one frame.
+priv enum Heard {
+    Frame { frame: Frame }
+    Ended
+    Garbage
+    TimedOut
+    Stale
+}
+
+/// Reads the workspace at `root`. Finds the helper through JJ_EVOLVED_HELPER (a path, or "off"), else beside this
+/// program, and starts it with the first read.
+pub fn Helper.open(root: str) -> Helper needs { std.sys.Process, std.sys.Env } {
+    helper_with(root, helper_binary(), IDLE_NS)
+}
+
+priv fn helper_with(root: str, binary: str, idle_ns: u64) -> Helper needs { std.sys.Process } {
+    let fast: std.sync.Channel<Slot> = std.sync.Channel.new(1)
+    let bulk: std.sync.Channel<Slot> = std.sync.Channel.new(1)
+    put_back(fast, .Empty)
+    put_back(bulk, .Empty)
+    Helper {
+        root: root.clone(), binary: binary.clone(), fast, bulk, idle_ns
+        crashes: std.sync.Atomic.new(0u64), is_disabled: std.sync.Atomic.new(binary.is_empty())
+        is_closing: std.sync.Atomic.new(false), installed: std.sync.Atomic.new(0u64)
+        stops: std.sync.Atomic.new(0u64)
+    }
+}
+
+priv fn helper_binary() -> str needs { std.sys.Process, std.sys.Env } {
+    let configured = std.sys.Env.var("JJ_EVOLVED_HELPER") ?? ""
+    if configured == "off" { return "" }
+    // The helper starts in this directory's place, so a bare name must not be looked up on PATH.
+    if !configured.is_empty() { return if configured.contains("/") { configured } else { "./$configured" } }
+    let own = std.sys.Process.self_path() ?? return ""
+    let dir = std.path.parent(own) ?? return ""
+    std.path.join(dir, "jj-evolved-helper")
+}
+
+/// Stops both processes: idle ones now, one being read within about 40 ms, whose read then runs jj instead. The next
+/// read starts another.
+pub fn Helper.stop(h: Helper) needs { std.sys.Process } {
+    let _ = h.stops.fetch_add(1, .AcqRel)
+    stop_idle_lane(h.fast, .None)
+    stop_idle_lane(h.bulk, .None)
+}
+
+/// Stops what has been idle for a minute. `now_ns` is `std.perf.now_ns()`.
+pub fn Helper.stop_if_idle(h: Helper, now_ns: u64) needs { std.sys.Process } {
+    stop_idle_lane(h.fast, .Some(now_ns.saturating_sub(h.idle_ns)))
+    stop_idle_lane(h.bulk, .Some(now_ns.saturating_sub(h.idle_ns)))
+}
+
+/// Stops both processes for good, and waits up to 0.2 s for a read under way to stop its own. Reads fail with
+/// "Cancelled." from now on.
+pub fn Helper.close(h: Helper) needs { std.sys.Process } {
+    h.is_closing.store(true, .Release)
+    let until = std.perf.now_ns() + 200_000_000
+    close_lane(h.fast, until)
+    close_lane(h.bulk, until)
+}
+
+/// Frees a closed helper nothing uses anymore.
+pub fn Helper.release(move h: Helper) needs { std.sys.Process } {
+    h.close()
+    let Helper { fast, bulk, .. } = move h
+    release_lane(move fast)
+    release_lane(move bulk)
+}
+
+priv fn release_lane(move lane: std.sync.Channel<Slot>) needs { std.sys.Process } {
+    for slot in move std.sync.Channel.into_vec(move lane) { discard(move slot) }
+}
+
+priv fn close_lane(lane: std.sync.Channel<Slot>, until: u64) needs { std.sys.Process } {
+    match move lane.recv_timeout(until.saturating_sub(std.perf.now_ns())) {
+        .Ok(slot) => {
+            discard(move slot)
+            put_back(lane, .Empty)
+        }
+        .Err(_) => ()
+    }
+}
+
+/// Stops the lane's helper unless a read has it, or it was used after `since`.
+priv fn stop_idle_lane(lane: std.sync.Channel<Slot>, since: Option<u64>) needs { std.sys.Process } {
+    match move lane.try_recv() {
+        .Ok(slot) => {
+            let is_kept = slot is .Idle { connection } && since is .Some(at) && connection.used_ns > at
+            if is_kept { put_back(lane, move slot) } else {
+                discard(move slot)
+                put_back(lane, .Empty)
+            }
+        }
+        .Err(_) => ()
+    }
+}
+
+priv fn discard(move slot: Slot) needs { std.sys.Process } {
+    match move slot {
+        .Empty => ()
+        .Idle { connection } => kill(move connection)
+    }
+}
+
+priv fn kill(move c: Connection) needs { std.sys.Process } {
+    let Connection { child, .. } = move c
+    std.sys.IoChild.abort(move child)
+}
+
+priv fn put_back(lane: std.sync.Channel<Slot>, move slot: Slot) needs { std.sys.Process } {
+    // The one place is free, because whoever puts a slot back took it out. So this can't fail while the lane lives.
+    match move lane.try_send(move slot) {
+        .Ok(_) => ()
+        .Err(refused) => match move refused {
+            .Full { item } => discard(move item)
+            .Closed { item } => discard(move item)
+        }
+    }
+}
+
+/// The helper's answer to `request`, or none when the jj command must answer. Only a timeout or cancellation fails.
+/// `request` is the JSON of the request's fields, without the braces and the ID.
+priv fn ask(h: Helper, lane: std.sync.Channel<Slot>, request: str, timeout_ns: u64, is_stale: () -> bool) -> Option<str> needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    let .Some(taken) = move h.take(lane, is_stale)? else { return .None }
+    let slot = move taken
+    // The clock starts here, so waiting behind a slow read doesn't count against this one.
+    let deadline = std.perf.now_ns() + timeout_ns
+    let stops = h.stops.load(.Acquire)
+    let has_retried = false
+    loop {
+        let (left, answer) = move h.attempt(move slot, request, deadline, stops, is_stale)
+        if answer is .Lost { is_config } && is_config && !has_retried {
+            has_retried = true
+            slot = move left
+            continue
+        }
+        put_back(lane, move left)
+        match answer {
+            .Text { text } => return .Some(text.clone())
+            .Refused => return .None
+            .Lost { is_config } => {
+                if !is_config { h.crashed() }
+                return .None
+            }
+            .Mismatched => {
+                h.give_up()
+                return .None
+            }
+            .TimedOut => fail jjevolved.model.JjError { message: timeout_message(timeout_ns) }
+            .Stale { .. } => {
+                if h.is_closing.load(.Acquire) || is_stale() { fail cancelled() }
+                return .None
+            }
+        }
+    }
+}
+
+/// Waits for the lane to be free. None when the helper isn't used.
+priv fn Helper.take(h: Helper, lane: std.sync.Channel<Slot>, is_stale: () -> bool) -> Option<Slot> needs { std.sys.Process } fails { jjevolved.model.JjError } {
+    loop {
+        if h.is_closing.load(.Acquire) || is_stale() { fail cancelled() }
+        if h.is_disabled.load(.Acquire) { return .None }
+        match move lane.recv_timeout(10_000_000) {
+            .Ok(slot) => {
+                // It may have been given up while this read waited.
+                if !h.is_disabled.load(.Acquire) { return .Some(move slot) }
+                put_back(lane, move slot)
+                return .None
+            }
+            .Err(_) => ()
+        }
+    }
+}
+
+/// Sends the request once, starting a helper first when the slot has none, and answers what is left for the lane.
+priv fn Helper.attempt(h: Helper, move slot: Slot, request: str, deadline: u64, stops: u64, is_stale: () -> bool) -> (Slot, Answer) needs { std.sys.Process, std.sys.Env } {
+    let connection: Option<Connection> = match move slot {
+        .Empty => connect(h.root, h.binary)
+        .Idle { connection } => {
+            // One that left while nobody was asking is replaced.
+            let c = move connection
+            match c.child.try_wait() ?? .Some(.Unknown) {
+                .None => .Some(move c)
+                .Some(exit) => {
+                    kill(move c)
+                    if !(exit is .Code { code } && code == CONFIG_CHANGED) { h.crashed() }
+                    if h.is_disabled.load(.Acquire) { return (Slot.Empty, Answer.Refused) }
+                    connect(h.root, h.binary)
+                }
+            }
+        }
+    }
+    match move connection {
+        .None => (Slot.Empty, Answer.Lost { is_config: false })
+        .Some(started) => {
+            let c = move started
+            let answer = h.exchange(mut c, request, deadline, { => h.is_closing.load(.Acquire) || h.stops.load(.Acquire) != stops || is_stale() })
+            let is_stopped = h.is_closing.load(.Acquire) || h.stops.load(.Acquire) != stops
+            // Bytes nobody asked for mean the next answer can't be trusted.
+            let is_kept = !is_stopped && c.parser.bytes.is_empty() && (answer is .Text { .. } | .Refused || answer is .Stale { is_sent } && !is_sent)
+            if is_kept {
+                c.used_ns = std.perf.now_ns()
+                (Slot.Idle { connection: move c }, answer)
+            } else {
+                kill(move c)
+                (Slot.Empty, answer)
+            }
+        }
+    }
+}
+
+/// A helper that has just been started, or none when it can't be. It leads its own process group, so a Ctrl+C typed in
+/// the description editor doesn't reach it. It ends by itself once this process is gone, because its stdin then ends.
+priv fn connect(root: str, binary: str) -> Option<Connection> needs { std.sys.Process, std.sys.Env } {
+    let cmd = std.sys.command(binary)
+    for a in ["--repository", root.clone(), "--ignore-working-copy", "--at-op=@", "--no-pager", "--color=never", "--config", "ui.log-word-wrap=false", "serve"] {
+        std.sys.arg(mut cmd, a)
+    }
+    // A relative path is relative to where the app was started.
+    if binary.starts_with("/") { std.sys.in_dir(mut cmd, root) }
+    cmd.env = .Some(env_with([("JJ_INTERACTIVE", "0"), ("GIT_TERMINAL_PROMPT", "0")]))
+    try {
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true, detached: false
+        })?
+        .Some(Connection { child: move child, parser: FrameParser {}, is_ready: false, last_id: 0, used_ns: 0 })
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+priv fn Helper.exchange(h: Helper, mut c: Connection, request: str, deadline: u64, is_stale: () -> bool) -> Answer needs { std.sys.Process, std.sys.Env } {
+    if !c.is_ready {
+        // Asked while the helper starts, which takes longer.
+        let installed = h.installed_release()
+        match hear(mut c, deadline, is_stale) {
+            .Frame { frame } => {
+                if frame.header.ready != .Some(true) { return .Lost { is_config: false } }
+                let its = packed_release(frame.header.jj_version ?? "")
+                if frame.header.protocol != .Some(PROTOCOL) || installed == 0 || its != installed { return .Mismatched }
+                c.is_ready = true
+            }
+            .Ended => return .Lost { is_config: is_config_exit(mut c) }
+            .Stale => return .Stale { is_sent: false }
+            // A helper that never became ready is broken, not slow, and jj may well answer.
+            .Garbage | .TimedOut => return .Lost { is_config: false }
+        }
+    }
+    if is_stale() { return .Stale { is_sent: false } }
+    c.last_id += 1
+    // When this fails the process is gone, and the end of its stdout reports that.
+    c.child.write_all("{\"id\":${c.last_id},$request}\n") ?? ()
+    match hear(mut c, deadline, is_stale) {
+        .Frame { frame } => {
+            if frame.header.id != .Some(c.last_id) { return .Lost { is_config: false } }
+            match frame.header.ok {
+                .Some(is_ok) => if is_ok { .Text { text: frame.payload.clone() } } else { .Refused }
+                .None => .Lost { is_config: false }
+            }
+        }
+        .Ended => .Lost { is_config: is_config_exit(mut c) }
+        .Garbage => .Lost { is_config: false }
+        .TimedOut => .TimedOut
+        .Stale => .Stale { is_sent: true }
+    }
+}
+
+/// Waits for the next frame.
+priv fn hear(mut c: Connection, deadline: u64, is_stale: () -> bool) -> Heard {
+    loop {
+        let next = next_frame(mut c.parser) catch { BadFrame { .. } => return .Garbage }
+        if next is .Some(frame) { return .Frame { frame: frame.clone() } }
+        if is_stale() { return .Stale }
+        let now = std.perf.now_ns()
+        if now >= deadline { return .TimedOut }
+        let count = c.child.read_stdout_within(mut c.parser.bytes, std.num.min(STALE_CHECK_NS, deadline - now)) catch {
+            std.sys.IoError { kind, .. } => if kind is .TimedOut { continue } else { return .Garbage }
+        }
+        if count == 0 { return .Ended }
+    }
+}
+
+/// Whether the fast lane has an idle, ready process. For tests.
+priv fn has_idle_process(h: Helper) -> bool needs { std.sys.Process } {
+    match move h.fast.try_recv() {
+        .Ok(slot) => {
+            let is_running = slot is .Idle { connection } && connection.is_ready
+            put_back(h.fast, move slot)
+            is_running
+        }
+        .Err(_) => false
+    }
+}
+
+priv fn is_config_exit(mut c: Connection) -> bool {
+    let exit = c.child.wait_within(EXIT_GRACE_NS) ?? .None
+    exit is .Some(.Code { code }) && code == CONFIG_CHANGED
+}
+
+priv fn Helper.crashed(h: Helper) needs { std.sys.Process } {
+    if h.crashes.fetch_add(1, .AcqRel) + 1 >= CRASH_LIMIT { h.give_up() }
+}
+
+/// Runs jj for everything from now on.
+priv fn Helper.give_up(h: Helper) needs { std.sys.Process } {
+    h.is_disabled.store(true, .Release)
+    h.stop()
+}
+
+/// The installed jj's release, asked once. 0 when it can't be read, and then no helper matches it.
+priv fn Helper.installed_release(h: Helper) -> u64 needs { std.sys.Process, std.sys.Env } {
+    let known = h.installed.load(.Acquire)
+    if known != 0 { return known }
+    let release = packed_release(run("/", ["--version"]) ?? "")
+    h.installed.store(release, .Release)
+    release
+}
+
+priv fn packed_release(version: str) -> u64 {
+    let .Some(r) = jj_release(version) else { return 0 }
+    // More digits than any release has would run into each other.
+    if r.0 >= 1_000_000 || r.1 >= 1_000_000 || r.2 >= 1_000_000 { return 0 }
+    r.0 * 1_000_000_000_000 + r.1 * 1_000_000 + r.2
+}
+
+/// The current operation, without snapshotting the working copy.
+pub fn Helper.op_id(h: Helper) -> str needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    match ask(h, h.fast, "\"kind\":\"opId\"", TIMEOUT_NS, { => false })? {
+        .Some(text) => text.trim()
+        .None => op_id(h.root)?
+    }
+}
+
+/// What `commit_id` changes, as a git-format diff safe to show. Fails with "Cancelled." soon after `is_stale` answers true.
+pub fn Helper.diff(h: Helper, commit_id: str, is_stale: () -> bool) -> str needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    h.diff_files(commit_id, [], is_stale)?
+}
+
+/// Like `diff`, limited to exactly `paths`. None means every file.
+pub fn Helper.diff_files(h: Helper, commit_id: str, paths: [str], is_stale: () -> bool) -> str needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    let filesets: Vec<str> = []
+    for path in paths { filesets.push(literal_path(path)) }
+    let request = "\"kind\":\"diff\",\"commitId\":${std.json.encode<str>(commit_id)},\"paths\":${std.json.encode<Vec<str>>(filesets)}"
+    match ask(h, h.fast, request, TIMEOUT_NS, is_stale)? {
+        .Some(text) => terminal_text(text)
+        .None => jj_diff(h.root, commit_id, paths, is_stale)?
+    }
+}
+
+/// Like the function `snapshot` with `read_only`.
+pub fn Helper.snapshot(h: Helper, revset: str, limit: u64) -> jjevolved.model.Snapshot needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    if limit == 0 { return snapshot(h.root, revset, true, limit)? }
+    let log = log_request(revset, LOG_TEMPLATE, .Some(limit), true, "@")
+    let .Some(text) = ask(h, h.fast, log, TIMEOUT_NS, { => false })? else { return snapshot(h.root, revset, true, limit)? }
+    let s = parse_log(h.root, text)?
+    if s.revisions.len() < limit { return s }
+    let probe = log_request(revset, "\"x\"", .Some(limit + 1), false, "@")
+    let found = match ask(h, h.fast, probe, TIMEOUT_NS, { => false })? {
+        .Some(xs) => xs
+        .None => run(h.root, probe_args(revset, limit))?
+    }
+    s.has_more = found.len() > limit
+    s
+}
+
+priv fn log_request(revset: str, template: str, limit: Option<u64>, has_graph: bool, operation_id: str) -> str {
+    let most = match limit { .Some(n) => ",\"limit\":$n", .None => "" }
+    let op = if operation_id == "@" { "" } else { ",\"op\":${std.json.encode<str>(operation_id)}" }
+    "\"kind\":\"log\",\"revset\":${std.json.encode<str>(revset)},\"template\":${std.json.encode<str>(template)}$most,\"graph\":$has_graph$op"
+}

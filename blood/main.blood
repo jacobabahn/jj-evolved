@@ -1,0 +1,30 @@
+namespace jjevolved
+
+const VERSION: str = "0.0.1"
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.SystemProcess, std.sys.ProcSys, std.sys.SystemFs, std.sys.Random.Live, std.sys.Env.Snapshot, std.sys.Signals.Live, std.sys.SystemStdio, std.tasks.PoolTasks
+        std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys
+    } {
+        match jjevolved.app.parse_args(std.os.args()) {
+            .Help => print_line(jjevolved.app.usage())
+            .Version => print_line("jj-evolved-blood $VERSION")
+            .Bad { message } => complain(message)
+            .Run { path } => {
+                let root = try { jjevolved.repository.open(path)? } catch { jjevolved.model.JjError { message } => return complain(message) }
+                if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) { return complain("this needs a terminal") }
+                jjevolved.app.run(root)
+            }
+        }
+    }
+}
+
+priv fn print_line(text: str) -> u8 needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out("${text}\n")?; 0 } catch { std.sys.IoError { .. } => 1 }
+}
+
+priv fn complain(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("jj-evolved-blood: $message")
+    1
+}

@@ -1,0 +1,253 @@
+namespace jjevolved.repository
+
+/// Runs a shell script in `dir`, with jj's test user. Every remote in these tests is a bare repository beside the repository.
+priv fn sh(dir: str, script: str) -> str needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    run(dir, ["util", "exec", "--", "sh", "-c", "set -e; export JJ_USER=T JJ_EMAIL=t@example.com GIT_AUTHOR_NAME=x GIT_AUTHOR_EMAIL=x@example.com GIT_COMMITTER_NAME=x GIT_COMMITTER_EMAIL=x@example.com; $script"])?
+}
+
+/// A repository `r` with the remotes `one` and `two`, and main pushed to `one`. The working copy, "top", has the file t and sits on
+/// "base2", which has z and only the bookmark gone@one. That bookmark is deleted on the remote, so a fetch removes the commit.
+/// During a fetch from `one`, one.git/during runs in the repository.
+priv fn make_remotes(dir: str) -> str needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    sh(dir, "
+        git init -q -b main --bare one.git; git init -q -b main --bare two.git; jj git init r; cd r
+        jj git remote add one ../one.git; jj git remote add two ../two.git
+        echo a > a; jj describe -m a; jj bookmark create main -r @; jj bookmark track main --remote one; jj git push --remote one --bookmark main
+        jj new main -m base2; echo z > z; jj bookmark create gone -r @; jj bookmark track gone --remote one; jj git push --remote one --bookmark gone
+        jj new gone -m top; echo t > t; jj status; git -C ../one.git update-ref -d refs/heads/gone
+        : > ../one.git/during
+        printf '#!/bin/sh\\ncd $dir/r && . $dir/one.git/during\\nexec git-upload-pack \"$$@\"\\n' > ../one.git/serve; chmod +x ../one.git/serve
+        git --git-dir \"$$(jj git root)\" config remote.one.uploadpack $dir/one.git/serve")?
+    "$dir/r"
+}
+
+/// Prepares and applies `action`. The report, or how it failed.
+priv fn act(root: str, action: jjevolved.model.Mutation, is_cancelled: () -> bool) -> jjevolved.model.Applied needs { std.sys.Process, std.sys.Env, std.sys.ProcSys } fails { jjevolved.model.JjError } {
+    let h = helper_with(root, "", IDLE_NS)
+    defer Helper.release(move h)
+    let p = prepare(h, action)?
+    apply(root, p, is_cancelled) catch {
+        e => match e {
+            .Refused { message } => jjevolved.model.Applied { report: "refused: $message" }
+            .Failed { message } => jjevolved.model.Applied { report: "failed: $message" }
+            .Unknown { message } => jjevolved.model.Applied { report: "unknown: $message" }
+        }
+    }
+}
+
+priv fn remotes_of(root: str) -> Vec<jjevolved.model.Remote> needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    parse_remotes(run(root, ["git", "remote", "list"])?)?
+}
+
+test "a fetch that rewrites the working copy's change updates the folder, and loses no edit made before or while it runs" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        for (is_all, before, during) in [
+            (false, "", ""), (true, "", ""), (false, "echo EDITED > z", ""), (true, "echo EDITED > z", "")
+            (false, "", "echo EDITED > z; echo NEW > n"), (true, "", "echo EDITED > z; echo NEW > n"), (false, "", "echo EDITED > t")
+        ] {
+            let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let root = make_remotes(dir.path())?
+            std.sys.write_text("${dir.path()}/one.git/during", during)?
+            let _ = sh(root, "$before\n:")?
+            let action: jjevolved.model.Mutation = if is_all { .FetchAll { remotes: remotes_of(root)? } } else { .Fetch { remote: "one" } }
+            let done = act(root, action, { => false })?
+            assert done.report.starts_with(if is_all { "Fetched 2 remotes · 1 bookmark changed\ngone@one deleted\n" } else { "Fetched one · 1 bookmark changed\ngone deleted\n" })
+            assert done.report.contains("The fetch rewrote the change you are on, and the files in the folder were updated.")
+            // Not stale any more, and base2 is gone from under it.
+            let _ = run(root, ["status"])?
+            assert run(root, ["log", "--no-graph", "-r", "@-", "-T", "description.first_line()"])? == "a"
+            if during.is_empty() {
+                assert done.kept_edit is .None
+                assert std.sys.Fs.exists("$root/z")? == !before.is_empty()
+                if !before.is_empty() { assert std.sys.Fs.read_text("$root/z")?.contains("EDITED") }
+                continue
+            }
+            let id = done.kept_edit ?? ""
+            assert id.len() == 40 && done.report.contains("An edit made during the fetch was kept, but is not in the folder now.") && done.report.contains("jj edit $id")
+            let file = if during.contains("> z") { "z" } else { "t" }
+            assert run(root, ["file", "show", "-r", id.clone(), "root-file:$file"])?.contains("EDITED")
+            // Going there is all it takes, and nothing was abandoned.
+            let _ = run(root, ["edit", id])?
+            assert std.sys.Fs.read_text("$root/$file")?.contains("EDITED")
+            assert run(root, ["log", "--no-graph", "-r", "subject(top)", "-T", "commit_id ++ \"\\n\""])?.trim().split("\n").len() == 2
+        }
+    }
+}
+
+test "a fetch that doesn't touch the working copy's change leaves an edit made meanwhile in the folder" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = make_remotes(dir.path())?
+        let _ = sh(root, "git -C ../one.git update-ref refs/heads/gone $$(jj log --no-graph -r @- -T commit_id); git -C ../one.git update-ref refs/heads/extra refs/heads/main; echo 'echo EDITED > t' > ../one.git/during")?
+        let done = act(root, .Fetch { remote: "one" }, { => false })?
+        assert done.report == "Fetched one · 1 bookmark changed\nextra new" && done.kept_edit is .None
+        assert std.sys.Fs.read_text("$root/t")? == "EDITED\n"
+        // jj made no operation for this one.
+        assert act(root, .Fetch { remote: "one" }, { => false })?.report == "Fetched one\nalready up to date"
+    }
+}
+
+test "a fetch from several says which were fetched when one fails, is cancelled or is joined by another command" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = make_remotes(dir.path())?
+        let _ = sh(root, "jj git remote add zed ../two.git; mv ../two.git ../away")?
+        let all = remotes_of(root)?
+        assert all.len() == 3 && all[0].name == "one"
+        let failed = act(root, .FetchAll { remotes: all.clone() }, { => false })?.report
+        assert failed.starts_with("failed: Error: ") && failed.contains("Fetched one. Failed on two; not fetched: zed.")
+        assert failed.contains("the files in the folder were updated") && !std.sys.Fs.exists("$root/z")?
+        let _ = sh(root, "mv ../away ../two.git; git -C ../one.git update-ref refs/heads/new refs/heads/main; echo 'touch ${dir.path()}/started; sleep 30' > ../one.git/during")?
+        let started = "${dir.path()}/started"
+        let stopped = act(root, .FetchAll { remotes: all.clone() }, { => std.sys.Fs.exists(started) ?? false })?.report
+        assert stopped.starts_with("unknown: Cancelled.") && stopped.contains("Nothing was fetched before it. Stopped during one; not fetched: two, zed.")
+        let _ = run(root, ["status"])?
+        let _ = sh(root, "echo 'jj describe -r main+ -m other --ignore-working-copy' > ../one.git/during")?
+        let joined_by = act(root, .FetchAll { remotes: all.clone() }, { => false })?.report
+        assert joined_by.contains("Another jj command changed the repository during this fetch. Fetched one; not fetched: two, zed.")
+        let _ = run(root, ["status"])?
+        assert act(root, .FetchAll { remotes: all.clone() }, { => true })?.report == "refused: Cancelled. Nothing was fetched."
+        all.truncate(2)
+        let h = helper_with(root, "", IDLE_NS)
+        defer Helper.release(move h)
+        let said = try { let _ = prepare(h, .FetchAll { remotes: all })?; "" } catch { jjevolved.model.JjError { message } => message }
+        assert said.starts_with("Remote configuration changed")
+    }
+}
+
+test "publishing sets, tracks and pushes, and says what is left when the push is refused or cancelled" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = make_remotes(dir.path())?
+        let top = the(root, "@")?
+        let done = act(root, .Publish { remote: "two", name: "feat", revision: top.clone() }, { => false })?
+        assert done.report == "Published feat to two\nadded at ${top.commit_id[0..8]}"
+        assert sh(dir.path(), "git -C two.git rev-parse feat")?.trim() == top.commit_id
+        assert act(root, .Push { remote: "two", name: "feat" }, { => false })?.report == "feat is already up to date on two"
+
+        let _ = sh(root, "printf '#!/bin/sh\\nexit 1\\n' > ../two.git/hooks/pre-receive; chmod +x ../two.git/hooks/pre-receive")?
+        let refused = act(root, .Publish { remote: "two", name: "more", revision: top.clone() }, { => false })?.report
+        assert refused.starts_with("failed: ") && refused.contains("The local bookmark more is set and tracks two; only the push failed. Publish again to retry.")
+
+        let started = "${dir.path()}/started"
+        let _ = sh(root, "printf '#!/bin/sh\\ntouch $started\\nsleep 30\\n' > ../two.git/hooks/pre-receive")?
+        let began = std.perf.now_ns()
+        let stopped = act(root, .Push { remote: "two", name: "more" }, { => std.sys.Fs.exists(started) ?? false })?.report
+        assert stopped.starts_with("unknown: Cancelled.") && stopped.contains("more@two may already have the new target; fetch to check before pushing again.")
+        assert std.perf.now_ns() - began < 15_000_000_000
+        assert sh(dir.path(), "git -C two.git for-each-ref --format='%(refname:short)'")?.trim() == "feat"
+        assert act(root, .Push { remote: "two", name: "more" }, { => true })?.report == "refused: Cancelled. Nothing was sent to two."
+    }
+}
+
+test "a deletion goes to each remote in turn and says where the bookmark is left" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = make_remotes(dir.path())?
+        let top = the(root, "@")?
+        for name in ["x", "y"] {
+            for remote in ["one", "two"] { let _ = act(root, .Publish { remote: remote.clone(), name: name.clone(), revision: top.clone() }, { => false })? }
+        }
+        let both = act(root, .BookmarkDelete { name: "x", remotes: ["one", "two"], push: true }, { => false })?.report
+        assert both.starts_with("Deleted x here and on one, two\nwas ")
+        let _ = sh(root, "printf '#!/bin/sh\\nexit 1\\n' > ../two.git/hooks/pre-receive; chmod +x ../two.git/hooks/pre-receive")?
+        let half = act(root, .BookmarkDelete { name: "y", remotes: ["one", "two"], push: true }, { => false })?.report
+        assert half.starts_with("failed: ") && half.contains("The local bookmark y was deleted, and so was y@one, but y@two still exists; only the push to two failed.")
+        assert sh(dir.path(), "git -C one.git for-each-ref --format='%(refname:short)'; echo; git -C two.git for-each-ref --format='%(refname:short)'")?.trim() == "main\n\ny"
+    }
+}
+
+test "a push that takes commits off the remote asks for a review, and a changed remote refuses it" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = make_remotes(dir.path())?
+        let _ = act(root, .Publish { remote: "two", name: "b", revision: the(root, "@")? }, { => false })?
+        let _ = act(root, .BookmarkMove { name: "b", revision: the(root, "main")? }, { => false })?
+        let h = helper_with(root, "", IDLE_NS)
+        defer Helper.release(move h)
+        let p = prepare(h, .Push { remote: "two", name: "b" })?
+        assert p.caution is .Some(why) && why.starts_with("This moves b@two backward;")
+        assert prepare(h, .Publish { remote: "two", name: "b", revision: the(root, "main")? })?.caution is .Some(other) && other.starts_with("This moves b@two backward;")
+        let _ = sh(root, "jj git remote set-url two https://me:s3cret@127.0.0.1:1/p")?
+        assert apply_outcome(root, p) == "refused: Remote configuration changed since this preview. Review the action again."
+        let shown = prepare(h, .Fetch { remote: "two" })?
+        assert shown.summary.contains("https://me:***@127.0.0.1:1/p") && !shown.summary.contains("s3cret")
+        let failed = apply_outcome(root, shown)
+        assert failed.starts_with("failed: ") && !failed.contains("s3cret")
+        let _ = run(root, ["status"])?
+    }
+}
+
+test "a publish sends only what was reviewed when another command moves the bookmark just before" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = make_remotes(dir.path())?
+        let old = the(root, "@-")?
+        let top = the(root, "@")?
+        let _ = act(root, .Publish { remote: "two", name: "feat", revision: old.clone() }, { => false })?
+        // The bookmark is on the old commit at the reviewed operation, and on the published one right after.
+        let h = helper_with(root, "", IDLE_NS)
+        defer Helper.release(move h)
+        let p = prepare(h, .Publish { remote: "two", name: "feat", revision: top.clone() })?
+        let _ = run(root, ["bookmark", "set", "feat", "-r", "@"])?
+        let said = try { apply_remote(root, p, { => false })?.report } catch {
+            jjevolved.model.ApplyError.Failed { message } => message
+            jjevolved.model.ApplyError.Refused { .. } => "refused"
+            jjevolved.model.ApplyError.Unknown { .. } => "unknown"
+        }
+        assert said.starts_with("Another jj command changed the repository during this publish, so nothing was pushed to two.")
+        assert sh(dir.path(), "git -C two.git rev-parse feat")?.trim() == old.commit_id
+
+        // Already placed when reviewed: moving it away afterwards doesn't change what is sent.
+        let _ = act(root, .Publish { remote: "one", name: "feat", revision: top.clone() }, { => false })?
+        let placed = prepare(h, .Publish { remote: "two", name: "feat", revision: top.clone() })?
+        let _ = run(root, ["bookmark", "set", "feat", "-r", "@-", "--allow-backwards"])?
+        assert apply_remote(root, placed, { => false })?.report.starts_with("Published feat to two\n")
+        assert sh(dir.path(), "git -C two.git rev-parse feat")?.trim() == top.commit_id
+    }
+}
+
+test "a folder another command made stale is reported and left alone" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        // An unrelated command beside a fetch that rewrites the change; then one beside a fetch that is stopped before it lands.
+        for (during, is_stopped) in [
+            ("jj new --no-edit 'root()' -m other --ignore-working-copy; echo EDITED > t", false)
+            ("jj new main -m elsewhere --ignore-working-copy; echo EDITED > t; touch ../started; sleep 30", true)
+        ] {
+            let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let root = make_remotes(dir.path())?
+            std.sys.write_text("${dir.path()}/one.git/during", during)?
+            let started = "${dir.path()}/started"
+            let done = act(root, .Fetch { remote: "one" }, { => std.sys.Fs.exists(started) ?? false })?
+            assert done.report.starts_with(if is_stopped { "unknown: Cancelled." } else { "Fetched one" })
+            assert done.report.contains("they were left as they are. Run `jj workspace update-stale` in a terminal.")
+            assert !done.report.contains("An edit made during the fetch") && done.kept_edit is .None
+            assert std.sys.Fs.read_text("$root/t")? == "EDITED\n" && std.sys.Fs.exists("$root/z")?
+            let status = try { run(root, ["status"])? } catch { jjevolved.model.JjError { message } => message }
+            assert status.contains("working copy is stale")
+        }
+    }
+}
+
+test "undoing a new remote doesn't show its password, and file contents are never masked" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = make_remotes(dir.path())?
+        let _ = run(root, ["git", "remote", "add", "x", "https://me:s3cret@127.0.0.1:1/p"])?
+        let h = helper_with(root, "", IDLE_NS)
+        defer Helper.release(move h)
+        let summary = prepare(h, .Undo { operation: latest_operation(root)? })?.summary
+        assert summary.contains("https://me:***@127.0.0.1:1/p") && !summary.contains("s3cret")
+        let shown = masked_before_diff("args: https://a:b@h\ndiff --git a/f b/f\n+https://a:b@h\n")
+        assert shown == "args: https://a:***@h\ndiff --git a/f b/f\n+https://a:b@h\n"
+    }
+}

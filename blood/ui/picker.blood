@@ -1,0 +1,135 @@
+/// The list a menu or a choice is made from.
+namespace jjevolved.ui
+
+/// One entry of two lines, its name and its description, or a header naming the group below it.
+pub struct PickRow {
+    /// What `Picker.selection` gives for it. A header's isn't used.
+    pub id: u64 = 0
+    /// The key shown before the name.
+    pub key: str = ""
+    pub name: str
+    pub description: str = ""
+    pub is_header: bool = false
+    /// Whether pressing `key` in the menu chooses the row.
+    pub is_hotkey: bool = false
+}
+
+/// Rows with one of them selected, never a header.
+pub struct Picker {
+    pub title: str
+    priv all: Vec<PickRow> = []
+    /// Indexes into `all` of the rows the filter leaves.
+    priv shown: Vec<u64> = []
+    /// An index into `shown`.
+    priv at: u64 = 0
+}
+
+pub fn Picker.new(title: str, move rows: Vec<PickRow>) -> Picker {
+    let p = Picker { title: title.clone() }
+    p.set_rows(move rows)
+    p
+}
+
+/// Replaces the rows, drops the filter and selects the first row.
+pub fn Picker.set_rows(mut p: Picker, move rows: Vec<PickRow>) {
+    p.all = move rows
+    p.filter("")
+}
+
+/// Shows only the rows whose name contains `text`, whatever the case, without the headers of empty groups. Selects the
+/// first.
+pub fn Picker.filter(mut p: Picker, text: str) {
+    let needle = lower(text)
+    let shown: Vec<u64> = []
+    let ends_in_header = false
+    for i in 0..p.all.len() {
+        let is_header = p.all[i].is_header
+        if !is_header && !lower(p.all[i].name).contains(needle) { continue }
+        if is_header && ends_in_header { shown.truncate(shown.len() - 1) }
+        shown.push(i)
+        ends_in_header = is_header
+    }
+    if ends_in_header { shown.truncate(shown.len() - 1) }
+    p.shown = shown
+    p.at = if !p.shown.is_empty() && p.all[p.shown[0]].is_header { 1 } else { 0 }
+}
+
+/// Whether the filter leaves nothing to choose.
+pub fn Picker.is_empty(p: Picker) -> bool { p.shown.is_empty() }
+
+/// The selected row's id.
+pub fn Picker.selection(p: Picker) -> Option<u64> {
+    if p.at < p.shown.len() { .Some(p.all[p.shown[p.at]].id) } else { .None }
+}
+
+/// Selects the row with this id, if it is shown.
+pub fn Picker.select(mut p: Picker, id: u64) {
+    for i in 0..p.shown.len() {
+        if !p.all[p.shown[i]].is_header && p.all[p.shown[i]].id == id { p.at = i }
+    }
+}
+
+/// Moves to the next row, or the one before, passing over headers and stopping at either end.
+pub fn Picker.step(mut p: Picker, is_down: bool) {
+    let i = p.at
+    loop {
+        if is_down { i += 1 } else if i == 0 { return } else { i -= 1 }
+        if i >= p.shown.len() { return }
+        if !p.all[p.shown[i]].is_header {
+            p.at = i
+            return
+        }
+    }
+}
+
+/// The id of the shown row this key chooses.
+pub fn Picker.hotkey(p: Picker, code: u32) -> Option<u64> {
+    let typed = std.text.from_scalar(code)
+    for i in p.shown { if p.all[i].is_hotkey && p.all[i].key == typed { return .Some(p.all[i].id) } }
+    .None
+}
+
+/// The first of the `rows` shown at a time. The selection is kept in the middle, and a header isn't the last one shown,
+/// away from its group.
+priv fn picker_first(p: Picker, rows: u64) -> u64 {
+    let count = p.shown.len()
+    if rows == 0 || count <= rows { return 0 }
+    let first = std.num.min(std.u64.saturating_sub(p.at, rows / 2), count - rows)
+    let last = first + rows - 1
+    if rows < 3 || last >= count - 1 || !p.all[p.shown[last]].is_header { return first }
+    if first > 0 { first - 1 } else if p.at > 0 { 1 } else { 0 }
+}
+
+/// Draws the list, two lines to a row.
+pub fn Picker.draw<Msg>(p: Picker, mut v: tui.View<Msg>, theme: Theme, width: u16, height: u16) {
+    let method = v.width_method
+    let count = height.to_u64() / 2
+    let first = picker_first(p, count)
+    // A column of padding and the marker come before the text.
+    let room = std.u64.saturating_sub(width.to_u64(), 3)
+    // As wide as the widest key of all, so that filtering doesn't move the names.
+    let key_cols: u64 = 0
+    for row in p.all { key_cols = std.num.max(key_cols, ui.tokens.str_width_with(clean(row.key), method)) }
+    v.col(tui.Box.fixed(width, height)) { mut v =>
+        for i in first..std.num.min(p.shown.len(), first + count) {
+            let row = p.all[p.shown[i]]
+            if row.is_header {
+                picker_line(mut v, "", " ", theme.text, theme.panel, width)
+                picker_line(mut v, ui.tokens.fit("── ${clean(row.name)} ──", room, ui.tokens.Cut.Right), " ", theme.muted, theme.panel, width)
+                continue
+            }
+            let is_selected = i == p.at
+            let back = if is_selected { theme.menu } else { theme.panel }
+            let name = if key_cols > 0 { "${pad_to(clean(row.key), key_cols, method)}  ${clean(row.name)}" } else { clean(row.name) }
+            let indent = if key_cols > 0 { std.text.repeat(" ", key_cols + 2) } else { "" }
+            picker_line(mut v, ui.tokens.fit(name, room, ui.tokens.Cut.Right), if is_selected { "▶" } else { " " }
+                if is_selected { theme.menu_text } else { theme.text }, back, width)
+            picker_line(mut v, ui.tokens.fit("$indent${clean(row.description)}", room, ui.tokens.Cut.Right), " "
+                if is_selected { theme.menu_text } else { theme.muted }, back, width)
+        }
+    }
+}
+
+priv fn picker_line<Msg>(mut v: tui.View<Msg>, text: str, mark: str, color: tui.Color, back: tui.Color, width: u16) {
+    v.text(" $mark $text", width: .fixed(width), height: .fixed(1), foreground: color, background: back)
+}

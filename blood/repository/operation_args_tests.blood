@@ -1,0 +1,41 @@
+namespace jjevolved.repository
+
+test "undo shows readable arguments without rewriting the user's description or the stored operation" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = make_history(dir.path())?
+        let r = the(root, "@")?
+        let fake = "args: jj --no-pager '--color=never' '--config=jje.write=123' new '${visible(r.commit_id)}'"
+        let p = review(root, .Describe { revision: r.clone(), description: "title\n$fake" })?
+        assert apply(root, p, { => false })?.report.is_empty()
+        let op = latest_operation(root)?
+        let undo = review(root, .Undo { operation: op.clone() })?
+        assert undo.summary.contains("args: jj --no-pager '--color=never' describe ${r.commit_id} '--message=title")
+        assert undo.summary.contains("+$fake")
+        let record = run(root, ["--ignore-working-copy", "--at-op", op.id.clone(), "op", "log", "-n1", "--no-graph", "-T", "self.attributes()"])?
+        assert record.contains("'--config=jje.write=") && record.contains("describe '${visible(r.commit_id)}'")
+    }
+}
+
+test "only the numeric marker and complete guarded revision arguments are hidden" {
+    let id = "0123456789abcdef0123456789abcdef01234567"
+    let guard = "'${visible(id)}'"
+    let plain = "args: jj --no-pager "
+    let marker = "'--config=jje.write=123' "
+    let prefix = "$plain'--color=never' "
+    let msg = "'--message=hello $guard\n$prefix$marker new $guard'"
+    let files = "-- 'root-file:args: $prefix$marker new $guard'"
+    assert readable_args("$prefix${marker}new $guard") == "${prefix}new $id"
+    assert readable_args("$plain${marker}describe --editor $guard") == "${plain}describe --editor $id"
+    assert readable_args("$prefix${marker}squash --from $guard --into $guard $msg $files") == "${prefix}squash --from $id --into $id $msg $files"
+    assert readable_args("$prefix${marker}rebase --source $guard --insert-after $guard --insert-before $guard") == "${prefix}rebase --source $id --insert-after $id --insert-before $id"
+    let bookmark = "--ignore-working-copy --at-op op bookmark create -- $guard"
+    assert readable_args("$prefix$marker$bookmark") == "$prefix$bookmark"
+    for other in ["${prefix}new $guard", "$prefix'--config=jje.write=x' new $guard", "title\n$prefix${marker}new $guard"] {
+        assert readable_args(other) == other
+    }
+    for other in ["'${visible("123")}'", "'exactly($id & ::visible_heads(), 2)'", "${guard}x"] {
+        assert readable_args("$prefix${marker}new $other") == "${prefix}new $other"
+    }
+}

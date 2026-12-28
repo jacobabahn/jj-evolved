@@ -1,0 +1,531 @@
+/// What stands between the terminal's input and the toolkit's decoder, which tells by time what is a key: the rest of a paste
+/// after 5 seconds, of the terminal's answer to a question after 250 ms, and of anything else that starts with ESC after 25 ms.
+/// On a slow connection those rests would run commands. So this gives it such sequences only whole, and takes pastes out,
+/// which it would also drop for a ^C in them or for being longer than 1 MiB.
+///
+/// Once a paste has begun, nothing is a key until its end marker has come or the user has ended it. No time ends it.
+namespace jjevolved.app
+
+priv const PASTE_START: [u8; 6] = [27, '[', '2', '0', '0', '~']
+priv const PASTE_END: [u8; 6] = [27, '[', '2', '0', '1', '~']
+/// How long an ESC may be the start of something longer. After that it is the Esc key: the one thing here that time decides.
+/// Twice the decoder's own wait, and still too short to feel.
+priv const ESCAPE_NS: u64 = 50_000_000
+/// The same inside an answer of the terminal, where an ESC is most likely the start of its end.
+priv const REPLY_ESCAPE_NS: u64 = 1_000_000_000
+priv const SEQUENCE_MAX: u64 = 4096
+/// How long a paste takes before the screen says so, and Esc can stop it.
+priv const PASTE_SLOW_NS: u64 = 2_000_000_000
+/// An Esc in a paste is the user's only if nothing came for this long before and after it.
+priv const PASTE_QUIET_NS: u64 = 100_000_000
+/// After Esc has stopped a paste or an answer, its rest may still come. Until its end marker, or for this long, keys are
+/// taken only as someone types them: one at a time, this far apart, and not within a pause after the Esc or after such a rest.
+priv const GUARD_NS: u64 = 600_000_000_000
+priv const TYPED_NS: u64 = 20_000_000
+priv const GUARD_PAUSE_NS: u64 = 1_000_000_000
+priv const PASTE_MAX: u64 = 64 * 1024 * 1024
+
+pub const PASTE_NOTE: str = "Receiving a paste… Esc stops it"
+pub const STOPPED_NOTE: str = "Stopped. Keys work again in a second. If the rest still comes, it is left out."
+pub const REST_NOTE: str = "Left out text that came in after Esc. To type, wait a second."
+pub const REPLY_NOTE: str = "Waiting for the rest of the terminal's answer. Esc stops that"
+pub const PASTE_LONG_NOTE: str = "Nothing was pasted: the text is over 64 MB."
+
+/// What is in the input, in order.
+enum Input {
+    /// For the decoder.
+    Keys { bytes: Vec<u8> }
+    /// The decoder shall not wait for more of a key: what it has is all of it.
+    KeysEnd
+    BeforeEscape
+    Paste { text: str, after_escape: bool }
+    Say { message: str, is_error: bool }
+}
+
+@derive(Copy)
+priv enum PasteStage {
+    Keys
+    /// In an answer of the terminal's, which ends with BEL or ESC \.
+    Reply
+    Receiving
+}
+
+struct PasteReader {
+    priv stage: PasteStage = PasteStage.Keys
+    /// An unfinished sequence, including its ESC even if that byte was already taken for the Esc key.
+    priv pending: Vec<u8> = []
+    priv character: Vec<u8> = []
+    priv alt_character: bool = false
+    priv gave_escape: bool = false
+    /// This marker's ESC was actually sent to the app on its own.
+    priv sent_escape: bool = false
+    /// Whether the last byte of an answer was an ESC.
+    priv is_reply_escape: bool = false
+    /// What the user stopped and may still come: '[' for a paste, for an answer the byte after its ESC. 0 for nothing.
+    priv guard: u8 = 0
+    priv guard_until: u64 = 0
+    /// Until when nothing typed counts.
+    priv pause_until: u64 = 0
+    /// What may be typed, or the first of a rest: held back until it is clear, and when its last byte came.
+    priv suspects: Vec<u8> = []
+    priv suspect_at: u64 = 0
+    priv is_rest: bool = false
+    /// Whether the terminal has said that it reports every key as a sequence. Then nothing else is typed.
+    priv reports_keys: bool = false
+    priv is_rest_told: bool = false
+    /// How many bytes of a paste's end marker have come.
+    priv matched: u64 = 0
+    priv keys: Vec<u8> = []
+    priv body: std.bytes.Bytes
+    priv is_too_long: bool = false
+    priv began: u64 = 0
+    /// When input last came.
+    priv last: u64 = 0
+    /// When the Esc came that ends the paste if nothing follows it. 0 for none.
+    priv esc_at: u64 = 0
+    /// The time of the call being handled.
+    priv now: u64 = 0
+    inputs: Vec<Input> = []
+}
+
+fn PasteReader.new() -> PasteReader { PasteReader { body: std.bytes.Bytes.new() } }
+
+fn PasteReader.is_open(p: PasteReader) -> bool { p.stage is .Receiving }
+
+/// What the screen has to say about the paste now. Empty for nothing.
+fn PasteReader.note(p: PasteReader, now: u64) -> str {
+    match p.stage {
+        .Keys => if p.gave_escape && p.pending.len() >= 2 && !p.reports_keys { "Waiting for the rest of a terminal sequence. Esc clears it." } else { "" }
+        .Reply => if now >= p.began + PASTE_SLOW_NS { REPLY_NOTE.clone() } else { "" }
+        .Receiving => if now >= p.began + PASTE_SLOW_NS { PASTE_NOTE.clone() } else { "" }
+    }
+}
+
+/// When `on_quiet` has something to do if nothing comes. 0 for never.
+fn PasteReader.deadline(p: PasteReader, now: u64) -> u64 {
+    match p.stage {
+        .Keys => {
+            // Only a lone ESC can be a key by time alone.
+            let n = p.pending.len()
+            let escape: u64 = if n == 1 && !p.gave_escape { p.last + ESCAPE_NS } else { 0 }
+            let typed: u64 = if p.suspects.is_empty() { 0 } else { p.suspect_at + TYPED_NS }
+            if escape == 0 || typed == 0 { escape + typed } else { std.num.min(escape, typed) }
+        }
+        .Reply => if p.is_reply_escape { p.last + REPLY_ESCAPE_NS } else if now < p.began + PASTE_SLOW_NS { p.began + PASTE_SLOW_NS } else { 0 }
+        _ => if p.esc_at > 0 { p.esc_at + PASTE_QUIET_NS } else if now < p.began + PASTE_SLOW_NS { p.began + PASTE_SLOW_NS } else { 0 }
+    }
+}
+
+/// Takes what one read gave. The results are in `inputs`.
+fn PasteReader.read(mut p: PasteReader, bytes: [u8], now: u64) {
+    if bytes.is_empty() { return }
+    p.now = now
+    if p.guard != 0 && now >= p.guard_until { p.guard = 0 }
+    if !p.suspects.is_empty() && now >= p.suspect_at + TYPED_NS { p.settle() }
+    let esc = escape_key(bytes)
+    if p.is_open() {
+        // Holding the key and letting go of it are reported too, by some terminals.
+        if !(esc is .Later) || p.esc_at == 0 {
+            p.esc_at = if esc is .Pressed && now >= p.began + PASTE_SLOW_NS && p.esc_at == 0 && now >= p.last + PASTE_QUIET_NS { now } else { 0 }
+        }
+    } else if !(esc is .No) && bytes.len() > 1 {
+        if p.stage is .Reply && esc is .Pressed {
+            p.last = now
+            return p.stop_reply()
+        }
+        if p.is_paused() {
+            p.pause()
+            p.last = now
+            return
+        }
+    }
+    for b in bytes {
+        match p.stage {
+            .Keys => p.take_key(b, now)
+            .Reply => p.take_reply(b, now)
+            _ => p.take_text(b)
+        }
+    }
+    p.last = now
+    p.push_keys()
+}
+
+/// Call it when `deadline` has passed and there is nothing to read.
+fn PasteReader.on_quiet(mut p: PasteReader, now: u64) {
+    let due = p.deadline(now)
+    if due == 0 || now < due { return }
+    p.now = now
+    match p.stage {
+        .Keys => {
+            if !p.suspects.is_empty() && now >= p.suspect_at + TYPED_NS { p.settle() }
+            let n = p.pending.len()
+            if n == 1 && !p.gave_escape && now >= p.last + ESCAPE_NS {
+                p.gave_escape = true
+                if p.reports_keys {
+                    // A bare ESC can only introduce a sequence in this protocol.
+                    if p.guard != 0 { p.pause() }
+                } else if p.guard != 0 && p.last < p.pause_until { p.pause() } else {
+                    p.settle()
+                    p.push_keys()
+                    p.sent_escape = true
+                    p.inputs.push(.BeforeEscape)
+                    p.keys.push(27)
+                }
+                p.push_keys()
+                p.inputs.push(.KeysEnd)
+            }
+            p.push_keys()
+        }
+        .Reply => if p.is_reply_escape {
+            p.stop_reply()
+            // Its end may have been cut in two there.
+            p.pending.push(27)
+            p.gave_escape = true
+        }
+        .Receiving => {
+            p.finish()
+            p.stage = .Keys
+            p.stand_guard('[')
+            // That Esc may have been the first byte of its end marker.
+            if p.matched == 1 {
+                p.pending.push(27)
+                p.gave_escape = true
+            }
+            p.matched = 0
+        }
+    }
+    p.esc_at = 0
+}
+
+/// The decoder times out on a partial character. Keep a valid prefix here until it is
+/// complete, including an Alt prefix, and reconsider a non-continuation as fresh input.
+priv fn PasteReader.take_key(mut p: PasteReader, b: u8, now: u64) {
+    if !p.character.is_empty() {
+        if b >= 0x80 && b <= 0xbf {
+            let first = p.character[0]
+            // Exclude overlong encodings, surrogate code points and values above U+10FFFF.
+            if p.character.len() == 1 && ((first == 0xe0 && b < 0xa0) || (first == 0xed && b > 0x9f)
+                || (first == 0xf0 && b < 0x90) || (first == 0xf4 && b > 0x8f)) {
+                p.character.clear()
+                return
+            }
+            p.character.push(b)
+            let width: u64 = if first < 0xe0 { 2 } else if first < 0xf0 { 3 } else { 4 }
+            if p.character.len() == width {
+                if p.alt_character {
+                    if p.guard == 0 { p.settle() }
+                    p.take_plain(27)
+                }
+                for i in 0..width { p.take_plain(p.character[i]) }
+                p.character.clear()
+            }
+            return
+        }
+        p.character.clear()
+    }
+    if b >= 0x80 && p.pending.len() <= 1 {
+        p.alt_character = !p.pending.is_empty() && !p.gave_escape
+        p.pending.clear()
+        if b >= 0xc2 && b <= 0xf4 {
+            if p.is_paused() || (p.guard != 0 && p.reports_keys) { return p.leave_out() }
+            p.character.push(b)
+        }
+        return
+    }
+
+    if p.pending.is_empty() {
+        if b != 27 { return p.take_plain(b) }
+        p.pending.push(b)
+        p.gave_escape = false
+        p.sent_escape = false
+        return
+    }
+    if p.pending.len() == 1 {
+        if b == '\\' && p.guard != 0 && p.guard != '[' { return p.end_guard() }
+        if b == '[' || b == ']' || b == 'O' || b == 'P' || b == '_' { return p.pending.push(b) }
+        let is_alt = !p.gave_escape
+        p.pending.clear()
+        if is_alt && p.guard != 0 && (p.reports_keys || p.is_paused()) {
+            p.pause()
+        } else if is_alt && b != 27 && p.guard != 0 {
+            // An Alt key, or in the middle of a rest.
+            if !p.suspects.is_empty() { p.is_rest = true }
+            p.suspects.push(27)
+            p.suspects.push(b)
+            p.suspect_at = now
+            return
+        } else if is_alt {
+            p.settle()
+            p.keys.push(27)
+            if b != 27 { return p.keys.push(b) }
+        }
+        return p.take_key(b, now)
+    }
+    let kind = p.pending[1]
+    let n = p.pending.len()
+    if kind == '[' || kind == 'O' {
+        // ESC [ [ A is a function key of the Linux console.
+        if (b >= 0x20 && b <= 0x3F) || (n == 2 && kind == '[' && b == '[') {
+            if n < SEQUENCE_MAX { p.pending.push(b) }
+            return
+        }
+        if b < 0x40 || b > 0x7E {
+            p.pending.clear()
+            return p.take_key(b, now)
+        }
+        p.pending.push(b)
+        if n == 5 && is_start_of(p.pending, PASTE_START) { return p.begin_paste(now) }
+        // The end of a paste that isn't one any more means nothing.
+        if n == 5 && is_start_of(p.pending, PASTE_END) {
+            if p.guard == '[' { p.end_guard() } else { p.pending.clear() }
+            return
+        }
+        if keyboard_flags(p.pending) is .Some(flags) { p.reports_keys = (flags & 8) != 0 }
+        if n < SEQUENCE_MAX { p.give_pending() }
+        p.pending.clear()
+        return
+    }
+    let is_reply = if kind == ']' { b >= '0' && b <= '9' } else if kind == 'P' { (b >= '0' && b <= '9') || b == '>' || b == '!' || b == '+' || b == '$' } else { b == 'G' }
+    if is_reply {
+        p.pending.push(b)
+        return p.begin_reply(now)
+    }
+    p.pending.clear()
+    p.take_key(b, now)
+}
+
+priv fn PasteReader.take_reply(mut p: PasteReader, b: u8, now: u64) {
+    if p.is_reply_escape {
+        p.is_reply_escape = false
+        p.stage = .Keys
+        if b == '\\' {
+            if p.pending.len() < SEQUENCE_MAX {
+                p.pending.push(27)
+                p.pending.push(b)
+                p.give_pending()
+            }
+            p.pending.clear()
+            return
+        }
+        p.stop_reply()
+        p.pending.push(27)
+        p.gave_escape = false
+        return p.take_key(b, now)
+    }
+    if b == 27 {
+        p.is_reply_escape = true
+        return
+    }
+    // ^C is never in an answer, and has to work.
+    if b == 3 || b == 7 {
+        if b == 3 {
+            p.stop_reply()
+            return p.keys.push(b)
+        }
+        if p.pending.len() < SEQUENCE_MAX {
+            p.pending.push(b)
+            p.give_pending()
+        }
+        p.stage = .Keys
+        p.pending.clear()
+        return
+    }
+    if p.pending.len() < SEQUENCE_MAX { p.pending.push(b) }
+}
+
+/// Gives up waiting for the rest of an answer.
+priv fn PasteReader.stop_reply(mut p: PasteReader) {
+    p.stand_guard(p.pending[1])
+    p.pending.clear()
+    p.stage = .Keys
+    p.is_reply_escape = false
+}
+
+priv fn PasteReader.stand_guard(mut p: PasteReader, against: u8) {
+    p.sent_escape = false
+    p.guard = against
+    p.guard_until = p.now + GUARD_NS
+    p.is_rest_told = false
+    p.pause()
+    p.inputs.push(.Say { message: STOPPED_NOTE, is_error: false })
+}
+
+/// The end of what was stopped has come, so what is held back was the last of it.
+priv fn PasteReader.end_guard(mut p: PasteReader) {
+    p.pending.clear()
+    if !p.suspects.is_empty() { p.leave_out() }
+    p.guard = 0
+    p.pause_until = 0
+}
+
+priv fn PasteReader.is_paused(p: PasteReader) -> bool { p.guard != 0 && p.now < p.pause_until }
+
+priv fn PasteReader.pause(mut p: PasteReader) { p.pause_until = p.now + GUARD_PAUSE_NS }
+
+/// A byte that isn't in any sequence: a key, or on guard maybe the rest of what was stopped.
+priv fn PasteReader.take_plain(mut p: PasteReader, b: u8) {
+    if p.guard == 0 { return p.keys.push(b) }
+    if b == 7 && p.guard != '[' { return p.end_guard() }
+    let is_more = b >= 0x80 && b < 0xC0
+    // The same key again is one held down, if it comes by itself.
+    if !p.suspects.is_empty() && !is_more && (p.suspect_at == p.now || p.suspects[0] != b) { p.is_rest = true }
+    p.suspects.push(b)
+    p.suspect_at = p.now
+    if p.reports_keys || p.is_paused() { p.leave_out() }
+}
+
+/// Decides about what was held back: nothing has followed it.
+priv fn PasteReader.settle(mut p: PasteReader) {
+    if p.is_rest { return p.leave_out() }
+    if p.suspects.is_empty() { return }
+    for b in p.suspects { p.keys.push(b) }
+    p.suspects.clear()
+    p.is_rest_told = false
+}
+
+priv fn PasteReader.leave_out(mut p: PasteReader) {
+    p.suspects.clear()
+    p.is_rest = false
+    p.pause()
+    if !p.is_rest_told { p.inputs.push(.Say { message: REST_NOTE, is_error: true }) }
+    p.is_rest_told = true
+}
+
+priv fn PasteReader.begin_reply(mut p: PasteReader, now: u64) {
+    p.settle()
+    p.stage = .Reply
+    if p.guard != '[' { p.guard = 0 }
+    p.began = now
+    p.is_reply_escape = false
+}
+
+priv fn PasteReader.begin_paste(mut p: PasteReader, now: u64) {
+    // What was held back came before it.
+    p.settle()
+    p.guard = 0
+    p.pending.clear()
+    p.matched = 0
+    p.push_keys()
+    p.inputs.push(.KeysEnd)
+    p.stage = .Receiving
+    p.began = now
+    p.esc_at = 0
+}
+
+/// Gives the decoder the whole sequence.
+priv fn PasteReader.give_pending(mut p: PasteReader) {
+    p.settle()
+    for b in p.pending { p.keys.push(b) }
+}
+
+/// The flags in the terminal's answer about Kitty's keyboard protocol, `ESC [ ? flags u`. The host asks for them right after it
+/// has set them.
+priv fn keyboard_flags(bytes: [u8]) -> Option<u64> {
+    let n = bytes.len()
+    if n < 5 || n > 8 || bytes[1] != '[' || bytes[2] != '?' || bytes[n - 1] != 'u' { return .None }
+    let out: u64 = 0
+    for b in bytes[3..n - 1] {
+        if b < '0' || b > '9' { return .None }
+        out = out * 10 + (b - '0').to_u64()
+    }
+    .Some(out)
+}
+
+priv fn is_start_of(bytes: [u8], of: [u8]) -> bool {
+    if bytes.len() > of.len() { return false }
+    for i in 0..bytes.len() { if bytes[i] != of[i] { return false } }
+    true
+}
+
+priv fn PasteReader.take_text(mut p: PasteReader, b: u8) {
+    if b != PASTE_END[p.matched] {
+        for i in 0..p.matched { p.add(PASTE_END[i]) }
+        p.matched = 0
+        if b != 27 { return p.add(b) }
+    }
+    p.matched += 1
+    if p.matched < 6 { return }
+    p.matched = 0
+    p.esc_at = 0
+    p.finish()
+    p.stage = .Keys
+}
+
+priv fn PasteReader.add(mut p: PasteReader, b: u8) {
+    if p.body.len() == PASTE_MAX {
+        p.is_too_long = true
+        p.body = std.bytes.Bytes.new()
+    }
+    if !p.is_too_long { p.body.push_byte(b) }
+}
+
+priv fn PasteReader.finish(mut p: PasteReader) {
+    let body = std.mem.replace(mut p.body, std.bytes.Bytes.new())
+    if p.is_too_long {
+        p.inputs.push(.Say { message: PASTE_LONG_NOTE, is_error: true })
+    } else if !body.is_empty() {
+        p.inputs.push(.Paste { text: without_sequences(body.view_of()).into_str_lossy(), after_escape: p.sent_escape })
+    }
+    p.sent_escape = false
+    p.is_too_long = false
+}
+
+priv fn PasteReader.push_keys(mut p: PasteReader) {
+    if p.keys.is_empty() { return }
+    p.inputs.push(.Keys { bytes: std.mem.replace(mut p.keys, []) })
+}
+
+/// Where the sequence `ESC [ … letter` starting at `at` ends, or `at` when there is none.
+priv fn sequence_end(bytes: [u8], at: u64) -> u64 {
+    if at + 2 >= bytes.len() || bytes[at] != 27 || bytes[at + 1] != '[' { return at }
+    let i = at + 2
+    while i < bytes.len() && bytes[i] >= 0x20 && bytes[i] <= 0x3F { i += 1 }
+    if i < bytes.len() && bytes[i] >= 0x40 && bytes[i] <= 0x7E { i + 1 } else { at }
+}
+
+/// A pasted OSC (title, hyperlink, etc.) ends at BEL or ESC \. Stop looking
+/// at the next ESC even if malformed, so adjacent sequences stay independent.
+priv fn pasted_end(bytes: [u8], at: u64) -> u64 {
+    if at + 1 >= bytes.len() || bytes[at + 1] != ']' { return sequence_end(bytes, at) }
+    let i = at + 2
+    while i < bytes.len() {
+        if bytes[i] == 7 { return i + 1 }
+        if bytes[i] == 27 {
+            return if i + 1 < bytes.len() && bytes[i + 1] == '\\' { i + 2 } else { at }
+        }
+        i += 1
+    }
+    at
+}
+
+/// `bytes` with only the ESC left of each sequence, which the fields drop like any control character. Colors have them, and
+/// the terminal's reports of keys and the mouse, which can come in the middle of a slow paste. The original drops them too.
+priv fn without_sequences(bytes: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let i: u64 = 0
+    while i < bytes.len() {
+        out.push_byte(bytes[i])
+        i = std.num.max(i + 1, if bytes[i] == 27 { pasted_end(bytes, i) } else { 0 })
+    }
+    out
+}
+
+@derive(Copy)
+priv enum EscapeKey { No, Pressed, Later }
+
+/// Whether `bytes` are the Esc key and nothing else, pressed or only repeating or let go: the bare byte, or as Kitty's protocol has it, `ESC [ 27 ; mods : kind u`.
+priv fn escape_key(bytes: [u8]) -> EscapeKey {
+    if bytes.len() == 1 && bytes[0] == 27 { return .Pressed }
+    let out = EscapeKey.No
+    let i: u64 = 0
+    while i < bytes.len() {
+        let end = sequence_end(bytes, i)
+        if end < i + 5 || bytes[end - 1] != 'u' || bytes[i + 2] != '2' || bytes[i + 3] != '7' { return .No }
+        let rest = bytes[i + 4..end - 1]
+        if rest.len() > 0 && rest[0] != ';' { return .No }
+        let is_later = rest.len() >= 2 && rest[rest.len() - 2] == ':' && (rest[rest.len() - 1] == '2' || rest[rest.len() - 1] == '3')
+        out = if out is .Pressed || !is_later { .Pressed } else { .Later }
+        i = end
+    }
+    out
+}

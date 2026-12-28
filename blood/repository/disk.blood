@@ -1,0 +1,154 @@
+/// What a mutation would do to the files on disk.
+namespace jjevolved.repository
+
+/// The files that differ between the working copy at `operation_id`, the current operation, and at `result`, the operation a
+/// mutation would make. A list must never be short by accident, so anything unexpected fails.
+priv fn disk_changes(root: str, operation_id: str, result: str) -> jjevolved.model.DiskChanges needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    let out = run_all(root, disk_commands(operation_id, result))?
+    parse_disk_changes(root, operation_id, result, out[0], out[1].split("\n"))?
+}
+
+/// Like `disk_changes` for an undo of `operation_id`, and says whether that takes back a snapshot.
+priv fn undo_changes(root: str, operation_id: str, result: str) -> jjevolved.model.DiskChanges needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    let commands = disk_commands(operation_id, result)
+    // jj records both itself. The description says "snapshot" too, but it's text.
+    commands.push(["--ignore-working-copy", "--at-op", operation_id.clone(), "op", "log", "--no-graph", "--limit", "1"
+        "-T", "\"[\" ++ json(self.id()) ++ \",\" ++ json(stringify(self.snapshot())) ++ \",\" ++ json(self.workspace_name()) ++ \"]\""])
+    commands.push(["--ignore-working-copy", "--at-op", operation_id.clone(), "workspace", "list"
+        "-T", "if(self.current_workspace(), json(stringify(self.name() ++ \"@\")))"])
+    let out = run_all(root, commands)?
+    let changes = parse_disk_changes(root, operation_id, result, out[0], out[1].split("\n"))?
+    record_snapshot(mut changes, operation_id, out[2], out[3])?
+    changes
+}
+
+priv fn disk_commands(operation_id: str, result: str) -> Vec<Vec<str>> {
+    [
+        ["--ignore-working-copy", "--at-op", result.clone(), "diff", "--from", "at_operation($operation_id, @)", "--to", "@"
+            "-T", "\"[\" ++ json(self.status()) ++ \",\" ++ json(self.source().path()) ++ \",\" ++ json(self.path()) ++ \"]\\n\""]
+        ["--ignore-working-copy", "sparse", "list"]
+    ]
+}
+
+/// `record` is `[operation ID, is a snapshot, its workspace]`, and `current` this workspace.
+priv fn record_snapshot(mut changes: jjevolved.model.DiskChanges, operation_id: str, record: str, current: str) fails { jjevolved.model.JjError } {
+    let row = std.json.decode<Vec<str>>(record) catch { std.json.Bad { .. } => fail unknown_record() }
+    let here = std.json.decode<str>(current) catch { std.json.Bad { .. } => fail unknown_record() }
+    if row.len() != 3 || row[0] != operation_id || here.is_empty() { fail unknown_record() }
+    if row[1] == "false" { return }
+    if row[1] != "true" { fail unknown_record() }
+    changes.is_snapshot = true
+    // Operations of an older jj don't name their workspace. A snapshot whose undo changes no file here wasn't of this one.
+    if row[2] == here || row[2].is_empty() && changes.count() > 0 { return }
+    changes.other_workspace = .Some(terminal_text(row[2]))
+}
+
+priv fn unknown_record() -> jjevolved.model.JjError { jj_error("Unexpected jj operation record. Cannot tell what this undo does to files.") }
+
+/// jj can report a copy or rename over a conflict. Check both ends in the two working-copy commits, including
+/// conflicted paths. Only those paths need looking up, and ordinary diffs need no extra commands.
+priv fn parse_disk_changes(root: str, operation_id: str, result: str, output: str, sparse: [str]) -> jjevolved.model.DiskChanges needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    let rows: Vec<Vec<str>> = []
+    let paths: Set<str> = Set.new()
+    for line in output.split("\n") {
+        if line.is_empty() { continue }
+        let row = std.json.decode<Vec<str>>(line) catch { std.json.Bad { .. } => fail jj_error("Unexpected jj file record.") }
+        if row.len() != 3 || row[2].is_empty() { fail jj_error("Unexpected jj file record.") }
+        match row[0] {
+            "modified" | "added" | "removed" => {}
+            "copied" | "renamed" => {
+                if row[1].is_empty() { fail jj_error("Unexpected jj file record.") }
+                let _ = paths.insert(row[1].clone())
+                let _ = paths.insert(row[2].clone())
+            }
+            _ => fail jj_error("Unexpected jj file status.")
+        }
+        rows.push(row)
+    }
+    let before: Set<str> = Set.new()
+    let after: Set<str> = Set.new()
+    if !paths.is_empty() {
+        let out = run_all(root, [path_query(operation_id, paths), path_query(result, paths)])?
+        before = listed_paths(out[0], paths)?
+        after = listed_paths(out[1], paths)?
+    }
+    let changes = jjevolved.model.DiskChanges {}
+    let seen: Set<str> = Set.new()
+    for row in rows {
+        let path = row[2].clone()
+        if row[0] == "copied" || row[0] == "renamed" {
+            let source = row[1].clone()
+            if !before.contains(source) || !after.contains(path) { fail jj_error("Unexpected jj file list for a copy or rename.") }
+            if (row[0] == "renamed" || !after.contains(source)) && is_on_disk(source, sparse) && seen.insert(source.clone()) {
+                if after.contains(source) { changes.reverted.push(shown_path(source)) } else { changes.deleted.push(shown_path(source)) }
+            }
+        }
+        if !is_on_disk(path, sparse) || !seen.insert(path.clone()) { continue }
+        if row[0] == "removed" {
+            changes.deleted.push(shown_path(path))
+        } else if row[0] == "modified" || before.contains(path) {
+            changes.reverted.push(shown_path(path))
+        } else {
+            changes.restored.push(shown_path(path))
+        }
+    }
+    changes
+}
+
+priv fn path_query(operation_id: str, paths: Set<str>) -> Vec<str> {
+    let args: Vec<str> = ["--ignore-working-copy", "--at-op", operation_id.clone(), "file", "list", "-r", "@", "-T", "json(path) ++ \"\\n\"", "--"]
+    for path in paths.items_view() { args.push(literal_path(path)) }
+    args
+}
+
+priv fn listed_paths(output: str, paths: Set<str>) -> Set<str> fails { jjevolved.model.JjError } {
+    let found: Set<str> = Set.new()
+    if !output.ends_with("\n") { fail jj_error("Unexpected jj file list.") }
+    for line in output[0..output.len() - 1].clone().split("\n") {
+        let path = std.json.decode<str>(line) catch { std.json.Bad { .. } => fail jj_error("Unexpected jj file list.") }
+        if !paths.contains(path) || !found.insert(path) { fail jj_error("Unexpected jj file list.") }
+    }
+    found
+}
+
+/// Whether one of the `sparse` patterns, each a file or folder or `.` for everything, holds `path`.
+priv fn is_on_disk(path: str, sparse: [str]) -> bool {
+    // jj prints a pattern a line, so one with a newline can't be recognised. Its files are listed to be safe.
+    if path.contains("\n") { return true }
+    for pattern in sparse {
+        if pattern == "." || path == pattern || !pattern.is_empty() && path.starts_with("$pattern/") { return true }
+    }
+    false
+}
+
+/// `path` on one line. One with control characters is quoted and shows them escaped, so it can't pass for another file
+/// or for more lines.
+pub fn shown_path(path: str) -> str {
+    let bytes: [u8] = path
+    let is_plain = !path.starts_with("\"")
+    let out = std.bytes.Bytes.new()
+    out.push_str("\"")
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        let is_c1 = b == 0xC2 && i + 1 < bytes.len() && bytes[i + 1] >= 0x80 && bytes[i + 1] <= 0x9F
+        if b == '\n' {
+            is_plain = false
+            out.push_str("\\n")
+        } else if b < 0x20 || b == 0x7F || is_c1 {
+            is_plain = false
+            if is_c1 { i += 1 }
+            let code = bytes[i]
+            let digits: [u8] = "0123456789abcdef"
+            out.push_str("\\u00")
+            out.push_bytes([digits[(code / 16).to_u64()], digits[(code % 16).to_u64()]])
+        } else {
+            if b == '"' || b == '\\' { out.push_str("\\") }
+            out.push_bytes([b])
+        }
+        i += 1
+    }
+    if is_plain { return path.clone() }
+    out.push_str("\"")
+    out.into_str_lossy()
+}

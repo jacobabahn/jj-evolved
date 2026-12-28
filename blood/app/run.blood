@@ -1,0 +1,534 @@
+/// The run loop: the terminal, the background tasks, and handing the terminal to the description editor.
+namespace jjevolved.app
+
+/// How long to wait before drawing again when a render didn't settle.
+priv const RETRY_NS: u64 = 16_000_000
+/// How long a diff nobody wants anymore may still run, so passing over a revision quickly can finish loading it.
+priv const STALE_NS: u64 = 150_000_000
+
+/// What the loop and the background tasks share.
+priv struct Tasks {
+    inbox: std.sync.Channel<Reply>
+    history: std.sync.Channel<Job>
+    diffs: std.sync.Channel<Job>
+    /// The newest diff request asked for.
+    newest: std.sync.Atomic<u64>
+    /// How many diffs are being read right now.
+    reading: std.sync.Atomic<u64>
+    is_quitting: std.sync.Atomic<bool>
+    writes: std.sync.Channel<jjevolved.model.PreparedMutation>
+    /// From asking for a write until its reply is in the inbox. The app doesn't exit in between.
+    is_writing: std.sync.Atomic<bool>
+    /// Whether that write contacts a remote, and whether the user asked it to stop.
+    is_network: std.sync.Atomic<bool>
+    is_cancelled: std.sync.Atomic<bool>
+}
+
+/// Why the app's screen was closed.
+priv enum Closed {
+    Quit { status: u8 }
+    Edit { revision: jjevolved.model.Revision, reviewed: str }
+}
+
+/// Shows the repository at `root` until the user quits. Returns the exit status.
+pub fn run(root: str) -> u8 needs {
+    std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Signals, std.sys.ProcSys, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, std.os.ExitCleanup
+    terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys
+} {
+    // Ctrl+C typed in the editor reaches this process too. Threads inherit the block, so this comes before any fork.
+    // All of them end the app the same way, so a write that is running is waited for whichever it was.
+    let signals = std.sys.Signals.open([.Int, .Quit, .Term, .Hup]) ?? return 1
+    let wake = terminal.WakeChannel.open()
+    let waker = wake.waker()
+    let tasks = Tasks {
+        inbox: std.sync.Channel.unbounded<Reply>(), history: std.sync.Channel.unbounded<Job>(), diffs: std.sync.Channel.unbounded<Job>()
+        newest: std.sync.Atomic.new(0u64), reading: std.sync.Atomic.new(0u64), is_quitting: std.sync.Atomic.new(false)
+        writes: std.sync.Channel.unbounded<jjevolved.model.PreparedMutation>(), is_writing: std.sync.Atomic.new(false)
+        is_network: std.sync.Atomic.new(false), is_cancelled: std.sync.Atomic.new(false)
+    }
+    let helper = jjevolved.repository.Helper.open(root)
+    let status = scope {
+        let history = fork { history_task(root, helper, tasks, waker) }
+        let diff = fork { diff_task(helper, tasks, waker) }
+        let other_diff = fork { diff_task(helper, tasks, waker) }
+        let write = fork { write_task(root, tasks, waker) }
+        let status = run_screens(root, helper, tasks, wake, signals)
+        // A diff notices within 40 ms and stops its jj. Anything else is left behind instead of waited for.
+        tasks.is_quitting.store(true, .Release)
+        helper.close()
+        for _ in 0..10 {
+            if tasks.reading.load(.Acquire) == 0 { break }
+            std.tasks.sleep(std.time.Duration { ns: 10_000_000 }) ?? ()
+        }
+        status = finish_write(tasks, status)
+        std.sys.Process.exit(status)
+        // Only a test's process gets here.
+        tasks.history.close()
+        tasks.diffs.close()
+        tasks.writes.close()
+        std.tasks.Task.join_ok(move history)
+        std.tasks.Task.join_ok(move diff)
+        std.tasks.Task.join_ok(move other_diff)
+        std.tasks.Task.join_ok(move write)
+        status
+    }
+    jjevolved.repository.Helper.release(move helper)
+    let Tasks { inbox, history, diffs, writes, .. } = move tasks
+    std.sync.Channel.release(move inbox)
+    std.sync.Channel.release(move history)
+    std.sync.Channel.release(move diffs)
+    std.sync.Channel.release(move writes)
+    terminal.WakeChannel.close(move wake)
+    std.sys.SignalWatcher.close(move signals) ?? ()
+    status
+}
+
+/// Waits for a write that is still running, however the app was ended, and says on the user's terminal how it went if it
+/// failed. The write itself has a time limit, so this ends.
+priv fn finish_write(tasks: Tasks, status: u8) -> u8 needs { std.sys.Stdio, std.tasks.Tasks } {
+    if tasks.is_writing.load(.Acquire) {
+        std.sys.Stdio.eprintln(if tasks.is_network.load(.Acquire) {
+            "Waiting for the fetch or push to finish. This can take minutes; Esc in the app would have cancelled it."
+        } else { "Waiting for jj to finish the operation. This can take up to two minutes…" })
+        while tasks.is_writing.load(.Acquire) { std.tasks.sleep(std.time.Duration { ns: 10_000_000 }) ?? () }
+    }
+    let out = status
+    while tasks.inbox.try_recv() is .Ok(reply) {
+        if reply is .Written { failure: .None, applied } && applied.kept_edit.is_some() { std.sys.Stdio.eprintln("jj-evolved-blood: ${applied.report}") }
+        if reply is .Written { failure: .Some(failure), .. } {
+            std.sys.Stdio.eprintln("jj-evolved-blood: ${write_failure(failure)}")
+            if out == 0 { out = 1 }
+        }
+    }
+    out
+}
+
+/// Shows the screen, and between two screens the description editor, until the app is done.
+priv fn run_screens(root: str, helper: jjevolved.repository.Helper, tasks: Tasks, wake: terminal.WakeChannel, signals: std.sys.SignalWatcher) -> u8 needs {
+    std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys
+} {
+    let s = State.new(from_home(root, std.sys.Env.var("HOME") ?? ""), 80, 24, std.perf.now_ns())
+    s.recent = jjevolved.repository.recent_revsets(root)
+    s.start()
+    loop {
+        match run_screen(mut s, helper, tasks, wake, signals) {
+            .Quit { status } => {
+                if s.unseen_failure.is_empty() { return status }
+                std.sys.Stdio.eprintln("jj-evolved-blood: ${s.unseen_failure}")
+                return if status == 0 { 1 } else { status }
+            }
+            .Edit { revision, reviewed } => {
+                // It would only wait, and the editor may be open for long.
+                helper.stop()
+                let failure: Option<str> = try {
+                    let report = jjevolved.repository.edit_description(root, revision, reviewed)?
+                    if report.is_empty() { .None } else { .Some(report) }
+                } catch { jjevolved.model.JjError { message } => .Some(message) }
+                // Those were typed at the editor.
+                let ended = ending_signal(signals, true)
+                if ended is .Some(status) { return status }
+                s.on_edited(failure, std.perf.now_ns())
+            }
+        }
+    }
+}
+
+/// `path`, written from `~` when it is inside the home directory.
+priv fn from_home(path: str, home: str) -> str {
+    if home.is_empty() || !(path == home || path.starts_with("$home/")) { return path.clone() }
+    "~${path[home.len()..]}"
+}
+
+/// One terminal session, from taking the terminal to giving it back.
+priv fn run_screen(
+    mut s: State, helper: jjevolved.repository.Helper, tasks: Tasks, wake: terminal.WakeChannel, signals: std.sys.SignalWatcher,
+) -> Closed needs {
+    std.sys.Process, std.sys.Env, std.sys.Signals, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys
+} {
+    let config = tui.RunConfig { title: "jj-evolved" }
+    let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let h = tui.open_host(config)
+    let ws = h.size()
+    if ws.ws_col > 0 && ws.ws_row > 0 {
+        rt.resize(ws.ws_col, ws.ws_row)
+        rt.note_host_size(ws)
+    }
+    let _ = h.write(jjevolved.ui.COLOR_QUERY)
+    let closed = use_screen(mut s, mut rt, mut h, helper, tasks, wake, signals)
+    let _ = terminal.Host.close(move h)
+    closed
+}
+
+priv fn use_screen(
+    mut s: State, mut rt: tui.Runtime<Msg>, mut h: terminal.Host, helper: jjevolved.repository.Helper, tasks: Tasks
+    wake: terminal.WakeChannel, signals: std.sys.SignalWatcher,
+) -> Closed needs { std.sys.Process, std.sys.Signals, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+    let failed = Closed.Quit { status: 1 }
+    let signal_fd: i32 = match std.sys.Signals.poll_fd(signals) { .Some(fd) => fd.raw_fd(), .None => -1 }
+    let scratch: [u8; 4096] = [0; 4096]
+    let events: Vec<terminal.Event> = []
+    let pastes = PasteReader.new()
+    let field = PasteField.None
+    let depth = rt.caps.color
+    rt.set_theme(s.theme.to_tui(depth))
+    let next_tick = h.now() + CHECK_NS
+    while h.is_tty() {
+        if ending_signal(signals, false) is .Some(status) { return .Quit { status } }
+        while tasks.inbox.try_recv() is .Ok(reply) { take_reply(mut s, mut rt, move reply, h.now()) }
+        if h.now() >= next_tick {
+            let before = s.message.clone()
+            s.on_tick(h.now())
+            if s.message != before { rt.mark_dirty() }
+            helper.stop_if_idle(std.perf.now_ns())
+            next_tick = h.now() + CHECK_NS
+        }
+        s.on_due(h.now())
+        if s.on_search_due(h.now()) { rt.mark_dirty() }
+        fit(mut s, mut rt, h.now())
+        // Also when the new selection's diff is still waiting or was read before: the one being read is unwanted either way.
+        tasks.newest.store(s.diff_request, .Release)
+        while !(pastes.is_open() && s.effects.len() > 0 && s.effects[0] is .Edit { .. }) && (try s.effects.remove(0)).ok() is .Some(effect) {
+            match move effect {
+                .Run { job } => send_job(tasks, move job)
+                .Edit { revision, reviewed } => return .Edit { revision, reviewed }
+                .Write { prepared } => {
+                    tasks.is_cancelled.store(false, .Release)
+                    tasks.is_network.store(jjevolved.model.is_network(prepared.action), .Release)
+                    tasks.is_writing.store(true, .Release)
+                    let _ = tasks.writes.send(move prepared)
+                }
+                .Cancel => tasks.is_cancelled.store(true, .Release)
+                .Quit => return .Quit { status: 0 }
+            }
+        }
+        if rt.modes.want != 0 && !h.apply(mut rt.modes) { return failed }
+        if rt.is_dirty() {
+            if !render(s, mut rt, mut h) { return failed }
+            s.on_drawn(h.now())
+        }
+
+        let until = if rt.is_dirty() { std.num.min(next_tick, h.now() + RETRY_NS) } else { next_tick }
+        if s.waiting_diff.is_some() { until = std.num.min(until, s.diff_at_ns) }
+        if s.search_at_ns is .Some(at) { until = std.num.min(until, at) }
+        let paste_due = pastes.deadline(h.now())
+        if paste_due > 0 { until = std.num.min(until, paste_due) }
+        rt.compact_rx()
+        let .Some(n) = wait(mut rt, mut h, wake, signal_fd, rt.keys.wait_deadline(until), mut scratch) else { return failed }
+        if n > 0 && h.last_read_was_report() {
+            // The host's own report of the size. It isn't in the terminal's input, so it can't be in a paste.
+            events.clear()
+            rt.step_host_bytes(scratch[0..n], true, h.now(), mut events)
+            if !take_events(mut s, mut rt, mut h, events, mut depth) { return failed }
+        } else if n > 0 { pastes.read(scratch[0..n], h.now()) } else { pastes.on_quiet(h.now()) }
+        while (try pastes.inputs.remove(0)).ok() is .Some(input) {
+            match move input {
+                .Keys { bytes } => {
+                    events.clear()
+                    rt.step_bytes(bytes, h.now(), mut events)
+                    if !take_events(mut s, mut rt, mut h, events, mut depth) { return failed }
+                }
+                .KeysEnd => if rt.keys.cursor.mode is .Key && rt.keys.deadline != 0 {
+                    events.clear()
+                    rt.step_bytes(b"", std.num.max(h.now(), rt.keys.deadline), mut events)
+                    if !take_events(mut s, mut rt, mut h, events, mut depth) { return failed }
+                }
+                .BeforeEscape => field = s.paste_field()
+                .Paste { text, after_escape } => {
+                    let _ = s.tell_paste("")
+                    if after_escape {
+                        let previous = std.mem.replace(mut field, .None)
+                        s.late_paste(previous, text, h.now())
+                    } else { s.on_paste(text, h.now()) }
+                    rt.mark_dirty()
+                }
+                .Say { message, is_error } => {
+                    let _ = s.tell_paste("")
+                    s.report(message, is_error)
+                    rt.mark_dirty()
+                }
+            }
+        }
+        events.clear()
+        rt.step_bytes(b"", h.now(), mut events)
+        if !take_events(mut s, mut rt, mut h, events, mut depth) { return failed }
+        h.sync_input_deadline(rt.keys.deadline)
+        if s.tell_paste(pastes.note(h.now())) { rt.mark_dirty() }
+    }
+    failed
+}
+
+/// False when the terminal is gone.
+priv fn take_events(
+    mut s: State, mut rt: tui.Runtime<Msg>, mut h: terminal.Host, events: [terminal.Event], mut depth: terminal.ColorDepth,
+) -> bool needs { std.os.Libc, std.os.ExitCleanup, terminal.HostSys } {
+    for ev in events {
+        // A press lands on what is on screen by now; other input can share one render.
+        if ev is .Mouse { kind, .. } && kind == terminal.MOUSE_PRESS && rt.is_dirty() {
+            fit(mut s, mut rt, h.now())
+            if !render(s, mut rt, mut h) { return false }
+            s.on_drawn(h.now())
+        }
+        take_event(mut s, mut rt, ev, h.now())
+        if ev is .Background { .. } | .Foreground { .. } | .Palette { .. } || rt.caps.color != depth {
+            depth = rt.caps.color
+            rt.set_theme(s.theme.to_tui(depth))
+        }
+    }
+    true
+}
+
+priv fn take_reply(mut s: State, mut rt: tui.Runtime<Msg>, move reply: Reply, now: u64) {
+    let is_quiet = reply is .Unchanged { .. }
+    let before = if is_quiet { s.message.clone() } else { "" }
+    s.on_reply(move reply, now)
+    if !is_quiet || s.message != before { rt.mark_dirty() }
+}
+
+priv fn take_event(mut s: State, mut rt: tui.Runtime<Msg>, ev: terminal.Event, now: u64) {
+    match rt.route_event(ev) {
+        .Some(at) => if rt.msg_at(at) is .Some(msg) { s.on_msg(msg, now) }
+        // `fit` passes sizes on, once, as the runtime has them.
+        .None => match ev {
+            .Resize { .. } => {}
+            // `PasteReader` has taken them out.
+            .Paste { .. } => {}
+            _ => s.on_event(ev, now)
+        }
+    }
+    if !(ev is .Mouse { kind, .. } && kind == terminal.MOUSE_MOVE) { rt.mark_dirty() }
+}
+
+/// Tells the state the runtime's size if it has another one, and how the terminal counts wide characters.
+priv fn fit(mut s: State, mut rt: tui.Runtime<Msg>, now: u64) {
+    s.preview.width_method = rt.caps.width_method
+    s.review_view.width_method = rt.caps.width_method
+    s.pick_view.width_method = rt.caps.width_method
+    s.editor.width_method = rt.caps.width_method
+    s.form.width_method = rt.caps.width_method
+    if s.cols == rt.cols && s.rows == rt.rows { return }
+    s.on_event(.Resize { cols: rt.cols.to_u32(), rows: rt.rows.to_u32(), width: 0, height: 0, inband: false }, now)
+    rt.mark_dirty()
+}
+
+/// False when the terminal is gone.
+priv fn render(s: State, mut rt: tui.Runtime<Msg>, mut h: terminal.Host) -> bool needs { std.os.Libc, std.os.ExitCleanup, terminal.HostSys } {
+    rt.render(h.now()) { mut v => draw(s, mut v) }
+    rt.flush(mut h)
+}
+
+/// Waits for input, a new size, a reply, a signal or `deadline`, and reads what there is into `scratch`. Returns how many bytes
+/// that is, or `None` when the terminal is gone.
+priv fn wait(
+    mut rt: tui.Runtime<Msg>, mut h: terminal.Host, wake: terminal.WakeChannel, signal_fd: i32, deadline: u64, mut scratch: [u8],
+) -> Option<u64> needs { std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+    // Not `poll_host`: it can't watch the signals, and gives the decoder what it reads.
+    h.sync_input_deadline(rt.keys.deadline)
+    let ready = wake.wait_host(mut h, signal_fd, deadline.saturating_sub(h.now()).to_i64())
+    if ready < 0 { return .None }
+    if (ready & (terminal.WAIT_RESIZE | terminal.WAIT_RESUMED)) != 0 {
+        let ws = h.size()
+        if ws.ws_col > 0 && ws.ws_row > 0 {
+            rt.resize(ws.ws_col, ws.ws_row)
+            rt.note_host_size(ws)
+        }
+    }
+    if (ready & terminal.WAIT_INPUT) == 0 { return .Some(0) }
+    let n = h.read(std.num.max(1, h.now()), mut scratch)
+    if n < 0 { .None } else { .Some(n.to_u64()) }
+}
+
+/// The exit status a signal received since the last look asks for. After the editor closed, the keys typed there don't count.
+priv fn ending_signal(signals: std.sys.SignalWatcher, ignore_keys: bool) -> Option<u8> needs { std.sys.Signals } {
+    let out: Option<u8> = .None
+    while (std.sys.Signals.try_recv(signals) ?? .None) is .Some(signal) {
+        match signal {
+            .Term => out = .Some(143)
+            .Hup => out = .Some(129)
+            _ => if !ignore_keys && out.is_none() { out = .Some(0) }
+        }
+    }
+    out
+}
+
+priv fn send_job(tasks: Tasks, move job: Job) {
+    if job is .Diff { .. } {
+        let _ = tasks.diffs.send(move job)
+    } else {
+        let _ = tasks.history.send(move job)
+    }
+}
+
+/// Does the history jobs one after another.
+priv fn history_task(root: str, helper: jjevolved.repository.Helper, tasks: Tasks, waker: terminal.Waker) needs { std.sys.Process, std.sys.Env, terminal.TermWakeSys } {
+    while (try tasks.history.recv()).ok() is .Some(job) {
+        let request: u64 = match job {
+            .Load { request, .. } => request
+            .Check { request, .. } => request
+            .Confirm { request, .. } => request
+            .Diff { request, .. } => request
+            .Scope { request, .. } => request
+            .Prepare { request, .. } => request
+            .PrepareUndo { request } => request
+            .Files { request, .. } => request
+            .Candidates { request, .. } => request
+            .Reveal { request, .. } => request
+            .Resolve { request, .. } => request
+            .Symbols => 0
+            .Status { request } => request
+            .Navigate { request, .. } => request
+            .Form { .. } => 0
+        }
+        let reply: Reply = try { answer(root, helper, job)? } catch {
+            jjevolved.model.JjError { message } => match job {
+                .Files { .. } => .FilesFailed { request, message }
+                .Symbols => .SymbolsRead { symbols: .None }
+                .Status { .. } => .StatusRead { request, text: message, is_error: true }
+                _ => .Failed { request, message }
+            }
+        }
+        let wants_bookmarks = reply is .Loaded { bookmarks: .None, .. }
+        let _ = tasks.inbox.send(move reply)
+        let _ = waker.wake()
+        if wants_bookmarks {
+            // Without them the labels are jj's own.
+            let bookmarks = (try helper.bookmarks()).ok() ?? []
+            let _ = tasks.inbox.send(.Bookmarked { request, bookmarks })
+            let _ = waker.wake()
+        }
+    }
+}
+
+priv fn answer(root: str, helper: jjevolved.repository.Helper, job: Job) -> Reply needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    match job {
+        .Load { request, revset, limit, keep } => {
+            let asked = match revset { .Some(given) => given.clone(), .None => jjevolved.repository.log_revset(root) }
+            // Read before the view, so a change in between costs another load and is never missed.
+            let operation = jjevolved.repository.snapshot_op_id(root)?
+            load(helper, request, asked, limit, operation, keep, revset.is_none())?
+        }
+        .Check { request, revset, limit, seen, snapshot, keep } => {
+            if !snapshot && helper.op_id()? == seen { return .Unchanged { request } }
+            let operation = jjevolved.repository.snapshot_op_id(root)?
+            if operation == seen { return .Unchanged { request } }
+            load(helper, request, revset, limit, operation, keep, false)?
+        }
+        .Confirm { request, revision } => {
+            let reviewed = jjevolved.repository.check_current(root, revision)?
+            .Confirmed { request, revision: revision.clone(), reviewed }
+        }
+        .Scope { request, revision } => .Scoped { request, scope: jjevolved.repository.rebase_scope(helper, revision)? }
+        .Prepare { request, action } => .Prepared { request, prepared: jjevolved.repository.prepare(helper, action)? }
+        .PrepareUndo { request } => {
+            let operation = jjevolved.repository.latest_operation(root)?
+            // Files edited a moment ago make a new operation. Undoing that would take the edits away, unasked.
+            if jjevolved.repository.snapshot_op_id(root)? != operation.id {
+                fail jjevolved.model.JjError { message: "Files were just edited. Press u again to review undoing that." }
+            }
+            .Prepared { request, prepared: jjevolved.repository.prepare(helper, .Undo { operation })? }
+        }
+        .Candidates { request, revset } => .CandidatesRead { request, revisions: helper.revisions(revset, .None)? }
+        .Reveal { request, revision, revset } => .Revealed { request, around: read_around(helper, revision, revset)? }
+        .Resolve { request, query } => .Resolved { request, resolution: helper.resolve(query, RESOLVE_LIMIT) }
+        .Symbols => .SymbolsRead { symbols: .Some(helper.revset_symbols()?) }
+        .Status { request } => .StatusRead { request, text: jjevolved.repository.status(root)?, is_error: false }
+        .Navigate { request, expression, revset } => {
+            let targets = helper.revisions(expression, .Some(200))?
+            let included: Vec<str> = []
+            if targets.len() > 1 { for r in helper.revisions("($expression) & ($revset)", .Some(200))? { included.push(r.commit_id.clone()) } }
+            .Navigated { request, targets, included }
+        }
+        .Files { request, revision } => .Filed { request, revision: revision.clone(), files: helper.files(revision.commit_id)? }
+        .Form { form, ask } => answer_form(helper, form, ask)
+        .Diff { .. } => fail jjevolved.model.JjError { message: "A diff isn't a history job." }
+    }
+}
+
+priv fn diff_of(revision: jjevolved.model.Revision, path: Option<str>, move text: str) -> jjevolved.preview.Diff {
+    let .Some(p) = path else { return jjevolved.preview.of_revision(revision, text) }
+    jjevolved.preview.parse(if text.trim().is_empty() { "No differences in ${jjevolved.repository.shown_path(p)}." } else { move text })
+}
+
+priv fn load(helper: jjevolved.repository.Helper, request: u64, revset: str, limit: u64, operation: str, keep: Kept, is_first: bool) -> Reply needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    let snapshot = helper.snapshot(revset, limit)?
+    let bookmarks: Option<Vec<jjevolved.model.Bookmark>> = if is_first { .None } else { .Some((try helper.bookmarks()).ok() ?? []) }
+    let found = Found {}
+    if keep.has_search { found.candidates = helper.revisions(revset, .None)? }
+    if keep.around is .Some(revision) && latest_commit(helper, revision) is .Some(now) { found.around = .Some(read_around(helper, now, revset)?) }
+    .Loaded { request, revset: revset.clone(), limit, operation: operation.clone(), snapshot, bookmarks, found }
+}
+
+/// The revision with its nearest parents and children, and which of them `revset` lacks.
+priv fn read_around(helper: jjevolved.repository.Helper, revision: jjevolved.model.Revision, revset: str) -> Around needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    let near = jjevolved.revisions.context_revset(revision.commit_id)
+    let snapshot = helper.snapshot(near, PAGE)?
+    let included = helper.revisions("($near) & ($revset)", .Some(PAGE))?
+    let outside = jjevolved.revisions.outside_revset(snapshot.revisions, included)
+    Around { revision: revision.clone(), snapshot, outside }
+}
+
+/// The commit that the change of `revision` has now, if it is still one.
+priv fn latest_commit(helper: jjevolved.repository.Helper, revision: jjevolved.model.Revision) -> Option<jjevolved.model.Revision> needs { std.sys.Process, std.sys.Env } {
+    let found = (try helper.revisions("present(${revision.change_id})", .Some(PAGE))).ok() ?? []
+    for r in found { if r.commit_id == revision.commit_id { return .Some(r.clone()) } }
+    if found.len() == 1 { .Some(found[0].clone()) } else { .None }
+}
+
+/// Applies what was reviewed, once each. Nothing stops this task: not quitting, not another selection, not a refresh.
+priv fn write_task(root: str, tasks: Tasks, waker: terminal.Waker) needs { std.sys.Process, std.sys.Env, std.sys.ProcSys, terminal.TermWakeSys } {
+    while (try tasks.writes.recv()).ok() is .Some(prepared) {
+        let reply: Reply = match try jjevolved.repository.apply(root, prepared, { => tasks.is_cancelled.load(.Acquire) }) {
+            .Ok(applied) => .Written { failure: .None, applied }
+            .Err(e) => .Written { failure: .Some(e) }
+        }
+        let _ = tasks.inbox.send(move reply)
+        tasks.is_writing.store(false, .Release)
+        let _ = waker.wake()
+    }
+}
+
+/// Reads the newest diff asked for, and skips the older ones still waiting.
+priv fn diff_task(helper: jjevolved.repository.Helper, tasks: Tasks, waker: terminal.Waker) needs { std.sys.Process, std.sys.Env, terminal.TermWakeSys } {
+    while (try tasks.diffs.recv()).ok() is .Some(job) {
+        let .Diff { request, revision, path, is_plain } = job else { continue }
+        if tasks.newest.load(.Acquire) != request { continue }
+        let _ = tasks.reading.fetch_add(1, .AcqRel)
+        let began = std.perf.now_ns()
+        let reply: Reply = try {
+            let paths: Vec<str> = if path is .Some(p) { [p.clone()] } else { [] }
+            let text = helper.diff_files(revision.commit_id, paths, { =>
+                tasks.is_quitting.load(.Acquire) || tasks.newest.load(.Acquire) != request && std.perf.now_ns() - began >= STALE_NS
+            })?
+            .Diffed { request, commit_id: revision.commit_id.clone(), diff: if is_plain { jjevolved.preview.parse("${revision.description}\n\n$text") } else { diff_of(revision, path, move text) } }
+        } catch { jjevolved.model.JjError { message } => .DiffFailed { request, message } }
+        let _ = tasks.reading.fetch_sub(1, .AcqRel)
+        let _ = tasks.inbox.send(move reply)
+        let _ = waker.wake()
+    }
+}
+
+test "only what can change the screen draws it again" {
+    let s = State.new("/repo", 80, 24, 0)
+    let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_for("xterm-256color", "", .None, .None), tui.RunConfig {})
+    rt.render(1) { mut v => draw(s, mut v) }
+    assert !rt.is_dirty()
+    take_event(mut s, mut rt, .Mouse { kind: terminal.MOUSE_MOVE, button: 0, col: 3, row: 3, mods: 0 }, 2)
+    take_reply(mut s, mut rt, .Unchanged { request: 0 }, 2)
+    fit(mut s, mut rt, 2)
+    assert !rt.is_dirty()
+    take_event(mut s, mut rt, .Key { code: 'j', mods: 0, kind: terminal.KEY_PRESS }, 3)
+    assert rt.is_dirty()
+}
+
+test "the state gets the size the runtime has" {
+    let s = State.new("/repo", 80, 24, 0)
+    let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_for("xterm-256color", "", .None, .None), tui.RunConfig {})
+    rt.resize(100, 30)
+    fit(mut s, mut rt, 1)
+    assert s.cols == 100 && s.rows == 30
+}
+
+test "the header writes the home directory as ~" {
+    assert from_home("/home/ann/src", "/home/ann") == "~/src"
+    assert from_home("/home/anna", "/home/ann") == "/home/anna"
+    assert from_home("/srv", "") == "/srv"
+}

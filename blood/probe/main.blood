@@ -1,0 +1,309 @@
+/// A second program for tests: the repository functions the app uses, driven by one JSON object a line.
+namespace jjevolved.probe
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Request {
+    op: str
+    path: str = ""
+    revset: str = "all()"
+    limit: u64 = 1000
+    read_only: bool = false
+    kind: str = ""
+    revision: Option<str> = .None
+    destination: Option<str> = .None
+    target: str = "onto"
+    insert_before: Option<str> = .None
+    descendants: bool = false
+    /// None keeps the destination's description when squashing.
+    description: Option<str> = .None
+    files: Vec<str> = []
+    /// A bookmark.
+    name: str = ""
+    new_name: str = ""
+    remote: str = ""
+    remotes: Vec<str> = []
+    push: bool = false
+    /// Cancels an apply this long after it began.
+    cancel_after_ms: Option<u64> = .None
+}
+
+@derive(std.Json)
+priv struct Opened { root: str }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct ShownRevision {
+    commit_id: str
+    change_id: str
+    change_prefix: str
+    description: str
+    bookmarks: str
+    parents: Vec<str>
+    working_copy: bool
+    conflict: bool
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct ShownSnapshot { operation_id: str, revisions: Vec<ShownRevision> }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Scope { commit_ids: Vec<str> }
+
+@derive(std.Json)
+priv struct Text { text: str }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Trees {
+    before: str
+    after: str
+    before_prefixes: Map<str, str>
+    after_prefixes: Map<str, str>
+    new_conflicts: u64
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Prepared { operation_id: str, summary: str, args: Vec<str>, trees: Option<Trees>, caution: Option<str>, remote_urls: Vec<str> }
+
+@derive(std.Json)
+priv struct DiskFile { change: str, path: str }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Disk { snapshot: bool, other_workspace: Option<str>, files: Vec<DiskFile> }
+
+@derive(std.Json)
+priv struct NoDisk { disk: Option<str> }
+
+@derive(std.Json)
+priv struct ShownFile { path: str, status: str, source: Option<str> }
+
+@derive(std.Json)
+priv struct Files { files: Vec<ShownFile> }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct ShownBookmark { name: str, remote: str, targets: Vec<str>, conflict: bool, tracked: bool, ahead: u64, behind: u64, local_only: bool }
+
+@derive(std.Json)
+priv struct Bookmarks { bookmarks: Vec<ShownBookmark> }
+
+@derive(std.Json)
+priv struct ShownAlias { name: str, definition: str }
+
+@derive(std.Json)
+priv struct Recent { revsets: Vec<str> }
+
+@derive(std.Json)
+priv struct Symbols { tags: Vec<str>, aliases: Vec<ShownAlias> }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Done { ok: bool, report: str, kept_edit: Option<str> }
+
+@derive(std.Json)
+priv struct Failure { error: str }
+
+@derive(std.Json)
+priv struct UnknownResult { error: str, unknown: bool }
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemProcess, std.sys.Env.Snapshot, std.sys.SystemStdio, std.sys.SystemFs, std.sys.ProcSys } {
+        try { serve()? } catch {
+            std.sys.IoError { .. } => return 1
+        }
+        0
+    }
+}
+
+/// Answers requests until the input ends. Every revision a snapshot showed is remembered as it was, and never read again.
+priv fn serve() needs { std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.ProcSys } fails { std.sys.IoError } {
+    let input = std.bytes.Bytes.new()
+    let helper = jjevolved.repository.Helper.open("/")
+    defer jjevolved.repository.Helper.release(move helper)
+    let seen: Map<str, jjevolved.model.Revision> = Map.new()
+    let prepared: Option<jjevolved.model.PreparedMutation> = .None
+    loop {
+        while !has_line(input) {
+            if std.sys.Stdio.read_in(mut input)? == 0 { return }
+        }
+        let all = input.view_of()
+        let end: u64 = 0
+        while all[end] != '\n' { end += 1 }
+        let line = std.text.from_utf8_lossy(all[0..end])
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(all[end + 1..])
+        input = move rest
+        if line.is_empty() { continue }
+
+        let reply = try {
+            let r = std.json.decode<Request>(line)?
+            if r.op == "open" {
+                let root = jjevolved.repository.open(r.path)?
+                jjevolved.repository.Helper.release(move helper)
+                helper = jjevolved.repository.Helper.open(root)
+                std.json.encode<Opened>(Opened { root })
+            } else { answer(helper, r, mut seen, mut prepared)? }
+        } catch {
+            jjevolved.model.JjError { message } => std.json.encode<Failure>(Failure { error: message.clone() })
+            std.json.Bad { .. } => std.json.encode<Failure>(Failure { error: "probe: unreadable request" })
+        }
+        std.sys.Stdio.write_out("$reply\n")?
+    }
+}
+
+priv fn has_line(input: std.bytes.Bytes) -> bool {
+    for b in input.view_of() { if b == '\n' { return true } }
+    false
+}
+
+priv fn answer(
+    helper: jjevolved.repository.Helper, r: Request, mut seen: Map<str, jjevolved.model.Revision>, mut prepared: Option<jjevolved.model.PreparedMutation>,
+) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.ProcSys } fails { jjevolved.model.JjError } {
+    if r.op == "snapshot" {
+        let s = if r.read_only { helper.snapshot(r.revset, r.limit)? } else { jjevolved.repository.snapshot(helper.root, r.revset, false, r.limit)? }
+        let shown = ShownSnapshot { operation_id: helper.op_id()?, revisions: [] }
+        for v in s.revisions {
+            seen.insert(v.commit_id.clone(), v.clone())
+            shown.revisions.push(ShownRevision {
+                commit_id: v.commit_id.clone(), change_id: v.change_id.clone(), change_prefix: v.change_prefix.clone()
+                description: v.description.clone(), bookmarks: v.bookmarks.clone(), parents: v.parents.clone()
+                working_copy: v.is_working_copy, conflict: v.has_conflict
+            })
+        }
+        return std.json.encode<ShownSnapshot>(shown)
+    }
+    if r.op == "scope" {
+        let scope = Scope { commit_ids: [] }
+        for v in jjevolved.repository.rebase_scope(helper, find(seen, r.revision)?)? { scope.commit_ids.push(v.commit_id.clone()) }
+        return std.json.encode<Scope>(scope)
+    }
+    if r.op == "diff" { return std.json.encode<Text>(Text { text: helper.diff_files(find(seen, r.revision)?.commit_id, r.files, { => false })? }) }
+    if r.op == "files" {
+        let shown = Files { files: [] }
+        for f in helper.files(find(seen, r.revision)?.commit_id)? {
+            let status = match f.status { .Added => "added", .Modified => "modified", .Removed => "removed", .Renamed => "renamed", .Copied => "copied" }
+            shown.files.push(ShownFile { path: f.path.clone(), status, source: f.source.clone() })
+        }
+        return std.json.encode<Files>(shown)
+    }
+    if r.op == "revisions" {
+        let ids = Scope { commit_ids: [] }
+        for v in helper.revisions(r.revset, .None)? {
+            seen.insert(v.commit_id.clone(), v.clone())
+            ids.commit_ids.push(v.commit_id.clone())
+        }
+        return std.json.encode<Scope>(ids)
+    }
+    if r.op == "bookmarks" {
+        let shown = Bookmarks { bookmarks: [] }
+        for b in helper.bookmarks()? {
+            shown.bookmarks.push(ShownBookmark {
+                name: b.name.clone(), remote: b.remote.clone(), targets: b.targets.clone(), conflict: b.has_conflict, tracked: b.is_tracked
+                ahead: b.ahead, behind: b.behind, local_only: b.is_local_only
+            })
+        }
+        return std.json.encode<Bookmarks>(shown)
+    }
+    if r.op == "status" { return std.json.encode<Text>(Text { text: jjevolved.repository.status(helper.root)? }) }
+    if r.op == "recent" { return std.json.encode<Recent>(Recent { revsets: jjevolved.repository.recent_revsets(helper.root) }) }
+    if r.op == "symbols" {
+        let symbols = helper.revset_symbols()?
+        let shown = Symbols { tags: symbols.tags.clone(), aliases: [] }
+        for a in symbols.aliases { shown.aliases.push(ShownAlias { name: a.name.clone(), definition: a.definition.clone() }) }
+        return std.json.encode<Symbols>(shown)
+    }
+    if r.op == "prepare" {
+        prepared = .None
+        let p = jjevolved.repository.prepare(helper, if r.kind == "git-fetch-all" { .FetchAll { remotes: helper.remotes()? } } else { mutation(helper.root, r, seen)? })?
+        let shown = Prepared {
+            operation_id: p.operation_id.clone(), summary: p.summary.clone(), // Several commands for a fetch from every remote.
+            args: if p.action is .FetchAll { .. } { [] } else { jjevolved.repository.mutation_args(p.action)? }
+            caution: p.caution.clone(), remote_urls: []
+            trees: match p.trees {
+                .Some(t) => .Some(Trees {
+                    before: t.before.clone(), after: t.after.clone(), new_conflicts: t.new_conflicts
+                    before_prefixes: by_id(t.before_prefixes), after_prefixes: by_id(t.after_prefixes)
+                })
+                .None => .None
+            }
+        }
+        for at in p.remotes { shown.remote_urls.push(at.url.clone()) }
+        prepared = .Some(p)
+        return std.json.encode<Prepared>(shown)
+    }
+    if r.op == "disk" {
+        // The others' changes aren't known.
+        let .Some(p) = prepared else { return std.json.encode<NoDisk>(NoDisk { disk: .None }) }
+        if !(p.action is .Undo { .. } | .Abandon { .. } | .Squash { .. }) { return std.json.encode<NoDisk>(NoDisk { disk: .None }) }
+        let shown = Disk { snapshot: p.disk.is_snapshot, other_workspace: p.disk.other_workspace.clone(), files: [] }
+        for path in p.disk.deleted { shown.files.push(DiskFile { change: "deleted", path: path.clone() }) }
+        for path in p.disk.reverted { shown.files.push(DiskFile { change: "reverted", path: path.clone() }) }
+        for path in p.disk.restored { shown.files.push(DiskFile { change: "restored", path: path.clone() }) }
+        return std.json.encode<Disk>(shown)
+    }
+    if r.op == "apply" {
+        let .Some(p) = prepared else { fail jjevolved.model.JjError { message: "probe: nothing is prepared" } }
+        let began = std.perf.now_ns()
+        let limit = r.cancel_after_ms
+        let done = jjevolved.repository.apply(helper.root, p, { => limit is .Some(ms) && std.perf.now_ns() - began >= ms * 1_000_000 }) catch {
+            e => match e {
+                .Refused { message } => fail jjevolved.model.JjError { message: message.clone() }
+                .Failed { message } => fail jjevolved.model.JjError { message: message.clone() }
+                .Unknown { message } => return std.json.encode<UnknownResult>(UnknownResult { error: message.clone(), unknown: true })
+            }
+        }
+        return std.json.encode<Done>(Done { ok: true, report: done.report.clone(), kept_edit: done.kept_edit.clone() })
+    }
+    fail jjevolved.model.JjError { message: "probe: unknown request" }
+}
+
+priv fn mutation(root: str, r: Request, seen: Map<str, jjevolved.model.Revision>) -> jjevolved.model.Mutation needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    if r.kind == "undo" { return .Undo { operation: jjevolved.repository.latest_operation(root)? } }
+    let name = r.name.clone()
+    let remote = r.remote.clone()
+    if r.kind == "bookmark-create" { return .BookmarkCreate { name, revision: find(seen, r.revision)? } }
+    if r.kind == "bookmark-move" { return .BookmarkMove { name, revision: find(seen, r.revision)? } }
+    if r.kind == "bookmark-rename" { return .BookmarkRename { name, new_name: r.new_name.clone() } }
+    if r.kind == "bookmark-delete" { return .BookmarkDelete { name, remotes: r.remotes.clone(), push: r.push } }
+    if r.kind == "bookmark-track" { return .Track { remote, name } }
+    if r.kind == "bookmark-untrack" { return .Untrack { remote, name } }
+    if r.kind == "git-fetch" { return .Fetch { remote } }
+    if r.kind == "git-push" { return .Push { remote, name } }
+    if r.kind == "git-publish" { return .Publish { remote, name, revision: find(seen, r.revision)? } }
+    if r.kind == "new" { return .New { parent: find(seen, r.revision)? } }
+    if r.kind == "edit" { return .Edit { revision: find(seen, r.revision)? } }
+    if r.kind == "describe" { return .Describe { revision: find(seen, r.revision)?, description: (r.description ?? "").clone() } }
+    if r.kind == "abandon" { return .Abandon { revision: find(seen, r.revision)? } }
+    if r.kind == "squash" {
+        return .Squash { squash: jjevolved.model.Squash {
+            revision: find(seen, r.revision)?, destination: find(seen, r.destination)?, files: r.files.clone(), description: r.description.clone()
+        } }
+    }
+    if r.kind != "rebase" { fail jjevolved.model.JjError { message: "probe: unknown mutation" } }
+    let target: jjevolved.model.RebaseTarget = match r.target {
+        "onto" => .Onto
+        "before" => .Before
+        "after" => .After
+        "between" => .Between
+        _ => fail jjevolved.model.JjError { message: "probe: unknown target" }
+    }
+    .Rebase { rebase: jjevolved.model.Rebase {
+        revision: find(seen, r.revision)?, destination: find(seen, r.destination)?, descendants: r.descendants, target
+        insert_before: if r.insert_before.is_some() { .Some(find(seen, r.insert_before)?) } else { .None }
+    } }
+}
+
+priv fn find(seen: Map<str, jjevolved.model.Revision>, id: Option<str>) -> jjevolved.model.Revision fails { jjevolved.model.JjError } {
+    seen.lookup(id ?? "") ?? fail jjevolved.model.JjError { message: "probe: unknown revision ID" }
+}
+
+priv fn by_id(prefixes: [jjevolved.model.ChangePrefix]) -> Map<str, str> {
+    let map: Map<str, str> = Map.new()
+    for p in prefixes { map.insert(p.change_id.clone(), p.prefix.clone()) }
+    map
+}

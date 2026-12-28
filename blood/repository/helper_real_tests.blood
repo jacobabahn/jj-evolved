@@ -1,0 +1,70 @@
+namespace jjevolved.repository
+
+/// The helper built from native/, named by JJ_EVOLVED_HELPER_BIN. Its tests pass without checking anything when it's unset.
+priv fn real_helper() -> str needs { std.sys.Env } { std.sys.Env.var("JJ_EVOLVED_HELPER_BIN") ?? "" }
+
+/// Everything in a snapshot, as text two of them can be compared by.
+priv fn text_of(s: jjevolved.model.Snapshot) -> str {
+    let lines: Vec<str> = ["${s.root} ${s.has_more}"]
+    for r in s.revisions {
+        lines.push("${r.commit_id} ${r.change_id} ${r.change_prefix} ${r.description} ${r.author} ${r.bookmarks} ${r.tags} ${std.text.join(r.parents, ",")} ${r.is_working_copy} ${r.has_conflict}")
+    }
+    for g in s.graph {
+        lines.push(match g {
+            .Revision { rev, prefix } => "revision $rev $prefix"
+            .Description { rev, prefix } => "description $rev $prefix"
+            .Edge { text } => "edge $text"
+        })
+    }
+    std.text.join(lines, "\n")
+}
+
+/// A merge, a conflict, a two-parent working copy, and text that needs care.
+priv fn make_history(dir: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { jjevolved.model.JjError, std.sys.IoError } {
+    jj(dir, ["git", "init", "repo"])?
+    let root = "$dir/repo"
+    std.sys.write_text("$root/a b.txt", "first\n")?
+    std.sys.Fs.write("$root/latin1.txt", b"caf\xe9\n")?
+    jj(root, ["describe", "-m", "base \"quoted\" ünï ✓\n\nbody"])?
+    jj(root, ["bookmark", "create", "base"])?
+    jj(root, ["new", "-m", "left"])?
+    std.sys.write_text("$root/a b.txt", "left \u{1b}[31m\n")?
+    jj(root, ["new", "-m", "right", "base"])?
+    std.sys.write_text("$root/a b.txt", "right ✓\n")?
+    jj(root, ["new", "-m", "merge", "subject(left)", "subject(right)"])?
+    root
+}
+
+test "the real helper answers exactly what jj does, and follows changes" {
+    provide { std.sys.Host } {
+        if real_helper().is_empty() { return }
+        let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = make_history(dir.path())?
+        let h = helper_with(root, real_helper(), IDLE_NS)
+        defer Helper.release(move h)
+        for limit in [2u64, 5, 200] {
+            let ours = h.snapshot("all()", limit)?
+            let theirs = snapshot(root, "all()", true, limit)?
+            assert text_of(ours) == text_of(theirs)
+            assert ours.revisions.len() > 0
+        }
+        assert h.op_id()? == op_id(root)?
+        for r in snapshot(root, "all() ~ root()", true, 200)?.revisions {
+            assert h.diff(r.commit_id, { => false })? == jj_diff(root, r.commit_id, [], { => false })?
+        }
+        let before = h.op_id()?
+        jj(root, ["describe", "-m", "changed elsewhere"])?
+        assert h.op_id()? != before
+        assert h.op_id()? == op_id(root)?
+        // Nothing above fell back: one process answered everything.
+        assert h.crashes.load(.Acquire) == 0
+        assert has_idle_process(h)
+        // jj words the errors.
+        let bad = try { h.snapshot("nope(", 5)?; "" } catch { jjevolved.model.JjError { message } => message }
+        assert bad.starts_with("Error: Failed to parse revset")
+        h.stop()
+        assert !has_idle_process(h)
+        assert h.op_id()? == op_id(root)?
+    }
+}

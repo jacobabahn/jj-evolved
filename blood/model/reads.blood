@@ -1,0 +1,103 @@
+/// What the app reads besides the graph.
+namespace jjevolved.model
+
+@derive(Copy, Eq)
+pub enum FileStatus { Added, Modified, Removed, Renamed, Copied }
+
+/// The letter the files list shows.
+pub fn status_letter(s: FileStatus) -> str {
+    match s {
+        .Added => "A"
+        .Modified => "M"
+        .Removed => "D"
+        .Renamed => "R"
+        .Copied => "C"
+    }
+}
+
+/// A file a revision changes. Paths are exact, for actions; show them with `jjevolved.repository.shown_path`.
+pub struct ChangedFile {
+    pub path: str
+    pub status: FileStatus
+    /// A renamed file's old path.
+    pub source: Option<str> = .None
+}
+
+/// `remote` is empty for a local bookmark, and "git" for the made-up remote of a repository shared with Git. Names are
+/// exact, for actions; clean them with `jjevolved.repository.terminal_text` before showing them.
+pub struct Bookmark {
+    pub name: str
+    pub remote: str
+    /// Commit IDs: none when it was deleted here but not yet on a remote, several when it has a conflict.
+    pub targets: Vec<str>
+    pub has_conflict: bool
+    pub is_tracked: bool
+    /// Of a tracked remote bookmark: how many commits the local one has that the remote lacks.
+    pub ahead: u64 = 0
+    /// The reverse of `ahead`.
+    pub behind: u64 = 0
+    /// A local bookmark that is on no remote, in a repository that has remotes.
+    pub is_local_only: bool = false
+}
+
+/// Whether it is on a remote that can be fetched from or pushed to.
+pub fn is_real_remote(b: Bookmark) -> bool { !b.remote.is_empty() && b.remote != "git" }
+
+pub struct Remote { pub name: str, pub url: str }
+
+pub struct RevsetAlias { pub name: str, pub definition: str }
+
+/// What a revset can name besides bookmarks.
+pub struct RevsetSymbols { pub tags: Vec<str>, pub aliases: Vec<RevsetAlias> }
+
+/// What a typed revision or revset names, where exactly one is needed.
+pub enum Resolution {
+    One { revision: Revision }
+    /// `count` is a lower bound when `has_more`.
+    Several { count: u64, has_more: bool }
+    /// jj's reason, on one line.
+    Nothing { message: str }
+}
+
+/// The local bookmarks a publish can use without asking: those on the revision, or with `is_advance` those on its nearest
+/// ancestors that have any.
+pub struct PublishBookmarks { pub names: Vec<str>, pub is_advance: bool }
+
+/// How the stack of a revision gets onto trunk().
+pub enum TrunkRebase {
+    Rebase { rebase: Rebase }
+    /// It is there already.
+    Nothing { reason: str }
+    /// There is no trunk bookmark, which a fetch may bring.
+    NoTrunk { reason: str }
+    Blocked { reason: str }
+}
+
+/// How a bookmark can be pushed to a remote, known before jj is asked.
+pub enum PushRoute {
+    Push
+    /// jj won't make the remote bookmark while the local one tracks others, so a publish tracks it first.
+    Publish { commit_id: str, tracking: Vec<str> }
+    Refuse { reason: str }
+}
+
+pub fn push_route(name: str, remote: str, bookmarks: [Bookmark]) -> PushRoute {
+    let local: Option<Bookmark> = .None
+    let there: Option<Bookmark> = .None
+    let tracking: Vec<str> = []
+    for b in bookmarks {
+        if b.name != name { continue }
+        if b.remote.is_empty() { local = .Some(b.clone()) }
+        if b.remote == remote { there = .Some(b.clone()) } else if is_real_remote(b) && b.is_tracked { tracking.push(b.remote.clone()) }
+    }
+    let .Some(here) = local else { return .Push }
+    if here.targets.is_empty() || here.has_conflict { return .Push }
+    if there is .Some(t) {
+        if !t.has_conflict && !t.is_tracked {
+            return .Refuse { reason: "$name@$remote exists and is not tracked, so jj will not push $name over it. Track $name@$remote first from the bookmark browser, then push." }
+        }
+        return .Push
+    }
+    if !tracking.is_empty() && here.targets.len() == 1 { return .Publish { commit_id: here.targets[0].clone(), tracking } }
+    .Push
+}

@@ -1,0 +1,117 @@
+namespace jjevolved.ui
+
+/// The colours every pane draws with. A default colour is the terminal's own.
+@derive(Copy)
+pub struct Theme {
+    pub bg: tui.Color
+    pub panel: tui.Color
+    pub text: tui.Color
+    pub muted: tui.Color
+    pub accent: tui.Color
+    pub border: tui.Color
+    /// The band behind the selected revision.
+    pub selected: tui.Color
+    /// Behind a search match's rows: halfway to `selected`, or none without a band.
+    pub matched: tui.Color
+    /// The selected row of a menu.
+    pub menu: tui.Color
+    pub menu_text: tui.Color
+    pub commit: tui.Color
+    pub change_id: tui.Color
+    pub bookmark: tui.Color
+    pub conflict: tui.Color
+    pub number: tui.Color
+    pub property: tui.Color
+    pub operator: tui.Color
+    pub hunk: tui.Color
+    pub mode: tui.Color
+    pub added: tui.Color
+    pub added_bg: tui.Color
+    pub added_gutter: tui.Color
+    pub added_sign: tui.Color
+    pub removed_bg: tui.Color
+    pub removed_gutter: tui.Color
+    pub removed_sign: tui.Color
+}
+
+/// What the terminal said its own colours are, as 0xRRGGBB.
+@derive(Copy)
+pub struct TerminalColors {
+    pub background: Option<u32> = .None
+    pub foreground: Option<u32> = .None
+    pub red: Option<u32> = .None
+    pub green: Option<u32> = .None
+}
+
+/// Asks the terminal for the colours tui doesn't ask for itself: its foreground, red and green. Write it once at startup.
+pub const COLOR_QUERY: str = "\u{1b}]10;?\u{1b}\\\u{1b}]4;1;?\u{1b}\\\u{1b}]4;2;?\u{1b}\\"
+
+/// Notes the colour `ev` reports. Whether anything changed, so the theme needs another look.
+pub fn TerminalColors.hear(mut c: TerminalColors, ev: terminal.Event) -> bool {
+    match ev {
+        .Background { rgb, .. } => note(mut c.background, rgb)
+        .Foreground { rgb } => note(mut c.foreground, .Some(rgb))
+        .Palette { slot, rgb } => if slot == 1 { note(mut c.red, .Some(rgb)) } else if slot == 2 { note(mut c.green, .Some(rgb)) } else { false }
+        _ => false
+    }
+}
+
+priv fn note(mut slot: Option<u32>, rgb: Option<u32>) -> bool {
+    let is_new = rgb is .Some(_) && slot != rgb
+    if is_new { slot = rgb }
+    is_new
+}
+
+/// The default theme: the terminal's own palette. It has no faint shades, so once the terminal has reported its colours
+/// the selection band mixes its background toward its foreground, and diff line tints toward its green and red.
+pub fn Theme.terminal(colors: TerminalColors = TerminalColors {}) -> Theme {
+    let own = tui.Color.default()
+    let t = Theme {
+        bg: own, panel: own, text: own, muted: tui.Color.ansi(8), accent: tui.Color.ansi(6), border: tui.Color.ansi(8)
+        selected: own, matched: own, menu: tui.Color.ansi(4), menu_text: tui.Color.ansi(15), commit: tui.Color.ansi(12), change_id: tui.Color.ansi(5), bookmark: tui.Color.ansi(3)
+        conflict: tui.Color.ansi(1), number: tui.Color.ansi(3), property: tui.Color.ansi(6), operator: own
+        hunk: tui.Color.ansi(12), mode: tui.Color.ansi(3)
+        added: tui.Color.ansi(2), added_bg: own, added_gutter: tui.Color.ansi(2), added_sign: own
+        removed_bg: own, removed_gutter: tui.Color.ansi(1), removed_sign: own
+    }
+    let .Some(back) = colors.background else { return t }
+    if colors.foreground is .Some(fore) {
+        t.selected = tui.Color.hex(mix(back, fore, 15))
+        t.matched = tui.Color.hex(mix(back, mix(back, fore, 15), 50))
+    }
+    if colors.red is .Some(red) && colors.green is .Some(green) {
+        t.added_bg = tui.Color.hex(mix(back, green, 20))
+        t.removed_bg = tui.Color.hex(mix(back, red, 20))
+    }
+    t
+}
+
+/// `percent` of the way from one 0xRRGGBB colour to another.
+priv fn mix(from: u32, to: u32, percent: u32) -> u32 {
+    let out: u32 = 0
+    for shift in [16u32, 8, 0] {
+        let a = (from >> shift) & 255
+        let b = (to >> shift) & 255
+        out = (out << 8) | ((a * (100 - percent) + b * percent + 50) / 100)
+    }
+    out
+}
+
+/// Whether the selected row stands out by its background. Without a band the cursor bar is heavier and the text bold.
+pub fn Theme.has_band(t: Theme) -> bool { t.selected != t.panel }
+
+pub fn Theme.cursor_bar(t: Theme) -> str { if t.has_band() { "▌" } else { "┃" } }
+
+/// The colours for tui's own widgets, and for text that names none. Give it to `Runtime.set_theme`.
+pub fn Theme.to_tui(t: Theme, depth: terminal.ColorDepth) -> tui.Theme {
+    let pen = tui.InkPen { foreground: t.text }
+    let quiet = tui.InkPen { foreground: t.muted }
+    let accent = tui.InkPen { foreground: t.accent }
+    tui.Theme {
+        sunken: t.bg, base: t.bg, raised: t.panel, overlay: t.panel, selected: t.selected
+        text: pen, title: pen, quiet, faint: quiet, accent, link: accent
+        ok: tui.InkPen { foreground: t.added }, warn: tui.InkPen { foreground: t.mode }
+        danger: tui.InkPen { foreground: t.conflict }
+        border: t.border, border_focus: t.accent, depth
+    }
+}

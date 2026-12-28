@@ -1,0 +1,140 @@
+namespace jjevolved.ui
+
+priv fn shortcuts_test_theme() -> Theme {
+    let t = Theme.terminal()
+    t.accent = tui.Color.hex(0x6ed6bdu32)
+    t.muted = tui.Color.hex(0x91a6b7u32)
+    t.commit = tui.Color.hex(0x7dcfffu32)
+    t.change_id = tui.Color.hex(0xc4a7e7u32)
+    t.bookmark = tui.Color.hex(0xe6c384u32)
+    t
+}
+
+priv fn shortcuts_test_render(mut app: tui.TestApp<u64>, lines: Vec<ShortcutLine>, theme: Theme, width: u16) {
+    app.rt.set_theme(theme.to_tui(.Truecolor))
+    let _ = app.draw { mut v =>
+        v.col_keyed("root", width: .Fill, height: .Fill) { v =>
+            draw_shortcuts(mut v, lines, theme, width)
+        }
+    }
+}
+
+priv fn shortcuts_test_style(app: tui.TestApp<u64>, col: u64, row: u64) -> terminal.Style {
+    let g = app.rt.grid
+    let n = terminal.cell(g, col, row)
+    if terminal.unpack_width(n.a) != 0u8 && terminal.unpack_glyph(n.a) != 0u32 {
+        return terminal.cell_style(g, col, row)
+    }
+    let f = terminal.front_cell(g, col, row)
+    if terminal.unpack_width(f.a) != 0u8 && terminal.unpack_glyph(f.a) != 0u32 {
+        return terminal.unpack_style(f.a, f.b)
+    }
+    terminal.unpack_style(n.a, n.b)
+}
+
+test "shortcut line fits exactly and drops when one column too narrow" {
+    let theme = shortcuts_test_theme()
+    let lines: Vec<ShortcutLine> = [ShortcutLine {
+        left: [
+            Shortcut { keys: "j", label: "down" },
+            Shortcut { keys: "k", label: "up" },
+        ]
+    }]
+    let exact: tui.TestApp<u64> = tui.TestApp.new<u64>(30u16, 3u16)
+    shortcuts_test_render(mut exact, lines, theme, 12u16)
+    assert exact.row(0u64) == "j down  k up"
+
+    let narrow: tui.TestApp<u64> = tui.TestApp.new<u64>(30u16, 3u16)
+    shortcuts_test_render(mut narrow, lines, theme, 11u16)
+    assert narrow.row(0u64) == "j down"
+}
+
+test "shortcut line stops at the first item that does not fit" {
+    let theme = shortcuts_test_theme()
+    let lines: Vec<ShortcutLine> = [ShortcutLine {
+        left: [
+            Shortcut { keys: "j", label: "down" },
+            Shortcut { keys: "longkey", label: "verylonglabel" },
+            Shortcut { keys: "x", label: "x" },
+        ]
+    }]
+    let app: tui.TestApp<u64> = tui.TestApp.new<u64>(30u16, 3u16)
+    shortcuts_test_render(mut app, lines, theme, 11u16)
+    assert app.row(0u64) == "j down"
+}
+
+test "shortcut right group is reserved for and kept at narrow widths" {
+    let theme = shortcuts_test_theme()
+    let lines: Vec<ShortcutLine> = [ShortcutLine {
+        left: [Shortcut { keys: "j", label: "down" }],
+        right: [Shortcut { keys: "q", label: "quit" }],
+    }]
+    let exact: tui.TestApp<u64> = tui.TestApp.new<u64>(30u16, 3u16)
+    shortcuts_test_render(mut exact, lines, theme, 14u16)
+    assert exact.row(0u64) == "j down  q quit"
+
+    let shifted: tui.TestApp<u64> = tui.TestApp.new<u64>(30u16, 3u16)
+    shortcuts_test_render(mut shifted, lines, theme, 13u16)
+    assert shifted.row(0u64) == "       q quit"
+
+    let clipped: Vec<ShortcutLine> = [ShortcutLine {
+        left: [Shortcut { keys: "j", label: "down" }],
+        right: [Shortcut { keys: "Esc", label: "cancel" }],
+    }]
+    let narrow: tui.TestApp<u64> = tui.TestApp.new<u64>(30u16, 3u16)
+    shortcuts_test_render(mut narrow, clipped, theme, 5u16)
+    assert narrow.row(0u64) == "Esc\u{2026}"
+}
+
+test "shortcut empty lines keep their row height" {
+    let theme = shortcuts_test_theme()
+    let lines: Vec<ShortcutLine> = [
+        ShortcutLine { left: [Shortcut { keys: "j", label: "down" }] },
+        ShortcutLine { left: [] },
+        ShortcutLine { left: [], right: [Shortcut { keys: "q", label: "quit" }] },
+    ]
+    let app: tui.TestApp<u64> = tui.TestApp.new<u64>(20u16, 3u16)
+    shortcuts_test_render(mut app, lines, theme, 12u16)
+    assert app.row(0u64) == "j down"
+    assert app.row(1u64) == ""
+    assert app.row(2u64) == "      q quit"
+}
+
+test "shortcut widths measure wide characters as two columns each" {
+    let theme = shortcuts_test_theme()
+    let lines: Vec<ShortcutLine> = [ShortcutLine {
+        left: [Shortcut { keys: "j", label: "\u{65e5}\u{672c}\u{8a9e}" }]
+    }]
+    let exact: tui.TestApp<u64> = tui.TestApp.new<u64>(20u16, 2u16)
+    shortcuts_test_render(mut exact, lines, theme, 8u16)
+    assert exact.row(0u64) == "j \u{65e5}\u{672c}\u{8a9e}"
+
+    let narrow: tui.TestApp<u64> = tui.TestApp.new<u64>(20u16, 2u16)
+    shortcuts_test_render(mut narrow, lines, theme, 7u16)
+    assert narrow.row(0u64) == ""
+}
+
+test "shortcut keys are bold accent and labels are muted" {
+    let theme = shortcuts_test_theme()
+    let lines: Vec<ShortcutLine> = [ShortcutLine {
+        left: [
+            Shortcut { keys: "j", label: "down" },
+            Shortcut { keys: "k", label: "up" },
+        ]
+    }]
+    let app: tui.TestApp<u64> = tui.TestApp.new<u64>(30u16, 2u16)
+    shortcuts_test_render(mut app, lines, theme, 12u16)
+    assert app.row(0u64) == "j down  k up"
+    let key_j = shortcuts_test_style(app, 0u64, 0u64)
+    assert key_j.fg.eq(theme.accent.to_term())
+    assert (key_j.attr.bits & ui.tokens.ATTR_BOLD) != 0u16
+    let label_d = shortcuts_test_style(app, 2u64, 0u64)
+    assert label_d.fg.eq(theme.muted.to_term())
+    assert (label_d.attr.bits & ui.tokens.ATTR_BOLD) == 0u16
+    let gap = shortcuts_test_style(app, 6u64, 0u64)
+    assert gap.fg.eq(theme.muted.to_term())
+    assert (gap.attr.bits & ui.tokens.ATTR_BOLD) == 0u16
+    let key_k = shortcuts_test_style(app, 8u64, 0u64)
+    assert key_k.fg.eq(theme.accent.to_term())
+    assert (key_k.attr.bits & ui.tokens.ATTR_BOLD) != 0u16
+}

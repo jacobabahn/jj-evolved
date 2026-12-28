@@ -1,0 +1,1297 @@
+/// How `State` changes with input, replies and time. It does no work itself: what it wants done goes in `State.effects`.
+namespace jjevolved.app
+
+/// Moves closer together than this are a run, as when a key is held.
+priv const RUN_NS: u64 = 150_000_000
+/// More rows than anything has; both views stop at their ends.
+priv const TO_THE_END: i64 = 1_000_000_000_000
+/// How long a diff waits for the next move of a run.
+priv const DIFF_WAIT_NS: u64 = 75_000_000
+
+/// What the app is busy with, which decides what the message line says at the end.
+@derive(Copy, Eq)
+pub enum Work {
+    /// A refresh that leaves the message line alone, except to clear an error.
+    Silent
+    /// A load the message line announced.
+    Announced
+    /// Opening the description editor, up to its closing.
+    Edit
+    /// The load after the editor closed.
+    AfterEdit
+    /// Reading what a rebase would take along.
+    Scope
+    /// Reading which files a change touches.
+    Files
+    /// Finding the revisions to go to.
+    Navigate
+    /// Reading what a search looks through.
+    Search
+    /// Reading the destinations to choose from.
+    Destinations
+    /// Reading a revision outside the graph.
+    Reveal
+    /// Loading the revset that was typed.
+    Revset
+    /// Working out what an action would do.
+    Prepare
+    /// The same for an action that is applied at once, without a review.
+    PrepareNow
+    /// Changing the repository. Nothing replaces it, and its reply always counts.
+    Write
+    /// The load after a write that worked.
+    AfterWrite
+    /// The load after a write that failed, or whose result isn't known.
+    AfterFailedWrite
+    AfterUnknownDescribe
+}
+
+/// A diff read before. It is good only for the same revision in every field, since it starts with the description,
+/// bookmarks and so on, and those can change while the commit doesn't.
+pub struct CachedDiff {
+    pub revision: jjevolved.model.Revision
+    pub path: Option<str> = .None
+    pub diff: jjevolved.preview.Diff
+}
+
+priv const CACHED_DIFFS: u64 = 32
+priv const CACHED_DIFF_BYTES: u64 = 1_000_000
+priv const CACHE_BYTES: u64 = 8_000_000
+
+pub fn State.start(mut s: State) {
+    s.fit_preview()
+    s.report("Loading history…", false)
+    let started = s.last_snapshot_ns
+    s.load(.Announced, PAGE, started)
+}
+
+pub fn State.on_msg(mut s: State, msg: Msg, now: u64) {
+    let is_back = s.note_input(now)
+    match msg {
+        .SelectRevision { at } => if s.help.is_none() && !s.is_covered() && !(s.mode is .Files { .. } | .Search) {
+            let before = s.graph.selected
+            let height = s.rows_inside()
+            s.graph.select(at, height)
+            s.follow_selection(before, now)
+        }
+        .SelectFile { at } => if s.help.is_none() && s.mode is .Files { files: Files { typing: .None, .. } } {
+            s.focus = Pane.Revisions
+            if s.graph.files.select(at) { s.follow_file(now) }
+        }
+    }
+    if is_back { s.on_tick(now) }
+}
+
+pub fn State.on_event(mut s: State, ev: terminal.Event, now: u64) {
+    match ev {
+        .Key { code, mods, kind, .. } => if kind == terminal.KEY_RELEASE {
+            if code == terminal.KEY_ENTER { s.last_enter_ns = .None }
+        } else {
+            let is_back = s.note_input(now)
+            s.on_key(code, mods, kind == terminal.KEY_REPEAT, now)
+            if is_back { s.on_tick(now) }
+        }
+        .Mouse { kind, col, .. } => if kind == terminal.MOUSE_PRESS || (kind >= terminal.MOUSE_SCROLL_UP && kind <= terminal.MOUSE_SCROLL_RIGHT) {
+            let is_back = s.note_input(now)
+            if kind == terminal.MOUSE_SCROLL_UP { s.on_wheel(col, -3) }
+            if kind == terminal.MOUSE_SCROLL_DOWN { s.on_wheel(col, 3) }
+            if is_back { s.on_tick(now) }
+        }
+        // The first load, and the one after the editor, are about to show the same; a second would also hide the editor's error.
+        .Focus { gained } => if gained && !s.operation.is_empty() && !(s.is_busy && (s.work == Work.AfterEdit || s.work == Work.AfterFailedWrite || s.work == Work.AfterUnknownDescribe)) {
+            s.wants_refresh = true
+            s.diffs.clear()
+            s.doubt_review()
+            s.refresh_if_wanted(now)
+        }
+        .Resize { cols, rows, .. } => {
+            s.cols = std.num.clamp(cols, 1, 65535).to_u16()
+            s.rows = std.num.clamp(rows, 1, 65535).to_u16()
+            let height = s.rows_inside()
+            s.graph.reveal(height)
+            s.fit_preview()
+            s.fit_review()
+            s.fit_pick()
+            s.fit_editor()
+            s.fit_form()
+            s.watch_form(now)
+            s.scroll_help(0)
+        }
+        _ => if s.colors.hear(ev) { s.theme = jjevolved.ui.Theme.terminal(s.colors) }
+    }
+}
+
+pub fn State.on_reply(mut s: State, move r: Reply, now: u64) {
+    match move r {
+        .Loaded { request, revset, limit, operation, snapshot, bookmarks, found } => if request == s.request {
+            s.loaded_request = request
+            if bookmarks is .Some(all) { s.bookmarks = all.clone() }
+            s.on_loaded(move revset, limit, move operation, move snapshot, move found, now)
+        }
+        .Bookmarked { request, bookmarks } => if request == s.loaded_request {
+            s.bookmarks = bookmarks.clone()
+            s.graph.set_bookmarks(bookmarks.clone())
+            s.suggest_bookmarks()
+        }
+        .StatusRead { request, text, is_error } => if request == s.diff_request && s.aside == Aside.Status {
+            s.show(if is_error { "Status error" } else { "Working-copy status" }, jjevolved.preview.parse(text.clone()), true)
+        }
+        .Navigated { request, targets, included } => if request == s.request { s.on_navigated(targets.clone(), included.clone(), now) }
+        .CandidatesRead { request, revisions } => if request == s.request { s.on_candidates(move revisions, now) }
+        .Revealed { request, around } => if request == s.request { s.on_revealed(move around, now) }
+        .Resolved { request, resolution } => if request == s.request { s.on_resolved(resolution, now) }
+        .SymbolsRead { symbols } => if symbols is .Some(read) { s.on_symbols(read) }
+        .Unchanged { request } => if request == s.request {
+            s.is_checking = false
+            s.clear_check_error()
+        }
+        .Failed { request, message } => if request == s.request { s.on_failed(message, now) }
+        .Confirmed { request, revision, reviewed } => if request == s.request { s.effects.push(.Edit { revision, reviewed }) }
+        .Scoped { request, scope } => if request == s.request { s.on_scoped(move scope) }
+        .Prepared { request, prepared } => if request == s.request { s.on_prepared(move prepared, now) }
+        .Written { failure, applied } => s.on_written(failure, applied, now)
+        .Diffed { request, diff, .. } => if request == s.diff_request {
+            if s.show_target("Selection preview", diff) { return }
+            if diff.text.len() <= CACHED_DIFF_BYTES { s.keep_diff(diff) }
+            // The same change was on screen until now, as its old diff or as "Loading diff…".
+            s.show_diff(move diff, true)
+        }
+        .Filed { request, revision, files } => if request == s.files_request { s.on_files(revision, move files) }
+        .FormAnswered { form, request, answer } => s.on_form_answer(form, request, answer, now)
+        .FilesFailed { request, message } => if request == s.files_request { s.on_no_files(message, now) }
+        .DiffFailed { request, message } => if request == s.diff_request {
+            if s.show_target("Preview error", jjevolved.preview.parse(message.clone())) { return }
+            if s.mode is .Files { .. } {
+                s.show("Preview error", jjevolved.preview.parse(message.clone()), false)
+                return
+            }
+            if s.graph.snapshot.revisions.get_cloned(s.graph.selected) is .Some(revision) {
+                s.show("Preview error", jjevolved.preview.of_revision(revision, message), false)
+            }
+        }
+    }
+}
+
+pub fn State.on_tick(mut s: State, now: u64) {
+    if s.is_busy || s.is_checking || s.operation.is_empty() || !s.is_live() { return }
+    let snapshot = s.wants_snapshot || now >= s.last_snapshot_ns + SNAPSHOT_NS
+    if snapshot {
+        s.last_snapshot_ns = now
+        s.wants_snapshot = false
+    }
+    s.request += 1
+    s.is_checking = true
+    s.is_view_kept = true
+    s.asks_default = false
+    s.effects.push(.Run(.Check { request: s.request, revset: s.revset.clone(), limit: s.limit, seen: s.operation.clone(), snapshot, keep: s.kept() }))
+}
+
+pub fn State.on_edited(mut s: State, failure: Option<str>, now: u64) {
+    s.edit_error = failure.clone() ?? ""
+    let limit = s.limit
+    s.load(.AfterEdit, limit, now)
+}
+
+fn State.on_loaded(mut s: State, move revset: str, limit: u64, move operation: str, move snapshot: jjevolved.model.Snapshot, move found: Found, now: u64) {
+    let is_typed = s.is_busy && s.work == Work.Revset
+    if is_typed { s.close_applied_revset() }
+    let is_first = s.operation.is_empty()
+    let before = s.graph.snapshot.revisions.get_cloned(s.graph.selected)
+    if s.asks_default { s.default_revset = .Some(revset.clone()) }
+    s.revset = move revset
+    s.limit = limit
+    s.operation = move operation
+    s.take_snapshot(move snapshot, move found)
+    let height = s.rows_inside()
+    if is_first { s.graph.select_working_copy(height) } else if is_typed && !s.has_selected(before) { s.graph.select(0, height) }
+    if !s.is_busy {
+        s.is_checking = false
+        s.clear_check_error()
+        if !s.is_selected(before) {
+            s.load_diff(true)
+            s.ask_waiting_diff()
+        }
+        s.follow_files()
+        return
+    }
+    s.is_busy = false
+    s.check_error = ""
+    // A refresh by itself keeps the status or an error in the preview; one the user asked for doesn't.
+    if !s.is_view_kept { s.leave_aside() }
+    if !s.edit_error.is_empty() {
+        let failure = std.mem.replace(mut s.edit_error, "")
+        s.hold(failure)
+    } else if s.work == Work.AfterWrite {
+        s.finish_written()
+    } else if s.work == Work.AfterUnknownDescribe {
+        // Even identical visible text cannot tell us which command wrote it.
+        // Keep the original revision and the readback warning in the editor.
+    } else if s.work == Work.AfterFailedWrite {
+        // The failure stays on screen. What was chosen may not exist anymore if anything changed.
+        if s.operation != s.reviewed_operation && s.mode is .Choose { .. } { s.browse() }
+        s.follow_described()
+        s.follow_form()
+    } else if s.lost_source() {
+        s.browse()
+        s.report("The selected revision has changed. Select it again.", true)
+    } else if s.work != Work.Silent || s.is_error {
+        s.report("Ready.", false)
+    }
+    s.load_diff(true)
+    s.ask_waiting_diff()
+    s.follow_files()
+    s.refresh_if_wanted(now)
+}
+
+fn State.on_failed(mut s: State, message: str, now: u64) {
+    s.reveal_request = .None
+    s.typed_ahead = []
+    if s.is_checking {
+        s.is_checking = false
+        if message != s.check_error {
+            s.check_error = message.clone()
+            s.report("Auto-refresh failed; will retry. $message", true)
+        }
+        return
+    }
+    s.is_busy = false
+    if s.work == Work.AfterEdit {
+        let warning = std.mem.replace(mut s.edit_error, "")
+        let prefix = if warning.is_empty() { "" } else { "$warning\n" }
+        s.hold("${prefix}Refreshing after JJ's description editor failed. Press ^R to reload before repeating the action. $message")
+    } else if s.work == Work.AfterWrite {
+        s.written = .None
+        let applied = std.mem.replace(mut s.applied, jjevolved.model.Applied {})
+        if !applied.report.is_empty() {
+            s.hold("${applied.report}\nRefresh failed. Press ^R; do not repeat the action. $message")
+        } else {
+            s.report("Operation succeeded, but refresh failed. Press ^R; do not repeat the action. $message", true)
+        }
+    } else if s.work == Work.AfterFailedWrite || s.work == Work.AfterUnknownDescribe {
+        let failure = s.message_shown()
+        if s.mode is .Choose { .. } { s.browse() }
+        s.hold("$failure Refreshing failed too.")
+    } else if s.work == Work.PrepareNow && s.mode is .Describe { .. } {
+        // Perhaps the change was only updated. Reading the history again tells.
+        s.hold(message)
+        let limit = s.limit
+        s.load(.AfterFailedWrite, limit, now, true)
+        return
+    } else if s.work == Work.Scope || s.work == Work.Prepare {
+        s.on_not_prepared(message)
+    } else {
+        s.report(message, true)
+    }
+    if s.operation.is_empty() { s.show("Error", jjevolved.preview.parse(message.clone()), false) }
+    s.refresh_if_wanted(now)
+}
+
+fn State.on_key(mut s: State, typed: u32, mods: u8, is_held: bool, now: u64) {
+    if !s.is_busy { s.is_message_held = false }
+    let is_repeat = is_held || (s.last_enter_ns is .Some(last) && now < last + ENTER_UP_NS)
+    if typed == terminal.KEY_ENTER { s.last_enter_ns = .Some(now) }
+    // Whatever is on screen: a fetch or push can take minutes.
+    if typed == terminal.KEY_ESCAPE && s.is_network_busy() {
+        if !s.is_cancelling {
+            s.is_cancelling = true
+            s.effects.push(.Cancel)
+            s.report("Cancelling…", false)
+        }
+        return
+    }
+    if s.mode.clone() is .Describe { describe } {
+        if typed == 'c' && mods == terminal.MOD_CTRL { s.effects.push(.Quit) } else { s.on_describe_key(describe, typed, mods, is_held, now) }
+        return
+    }
+    if s.mode.clone() is .Pick { pick } && !(typed == 'c' && mods == terminal.MOD_CTRL) {
+        s.on_pick_key(pick, typed, mods, is_held, now)
+        return
+    }
+    if s.mode is .Form { .. } {
+        if typed == 'c' && mods == terminal.MOD_CTRL { s.effects.push(.Quit) } else { s.on_form_key(typed, mods, is_held, is_repeat, now) }
+        return
+    }
+    if !(typed == 'c' && mods == terminal.MOD_CTRL) {
+        if s.is_reading_candidates() { return s.type_ahead(typed, mods, is_held, now) }
+        if s.mode is .Search { return s.on_search_key(typed, mods, now) }
+        if s.mode is .Revset { return s.on_revset_key(typed, mods, is_held, now) }
+        if s.mode.clone() is .Destinations { list } { return s.on_destinations_key(list, typed, mods, is_held, now) }
+    }
+    if s.is_typing() && !(typed == 'c' && mods == terminal.MOD_CTRL) {
+        s.on_filter_key(typed, mods, now)
+        return
+    }
+    if (mods & (terminal.MOD_ALT | terminal.MOD_SUPER)) != 0 { return }
+    if (mods & terminal.MOD_CTRL) != 0 {
+        if typed == 'c' { s.effects.push(.Quit) }
+        if s.help.is_some() { return }
+        if typed == 'e' && s.is_browsing() { s.show_last_error() }
+        if s.is_live() {
+            let half = std.num.max(1, s.preview.height.to_i64() / 2)
+            match typed {
+                'n' => s.preview.scroll_by(1)
+                'p' => s.preview.scroll_by(-1)
+                'd' => s.preview.scroll_by(half)
+                'u' => s.preview.scroll_by(-half)
+                _ => {}
+            }
+        }
+        if s.is_busy || s.mode is .Review { .. } { return }
+        if typed == 'r' && s.is_live() {
+            s.diffs.clear()
+            let limit = s.limit
+            s.load(.Silent, limit, now)
+        }
+        if typed == 'l' && !s.operation.is_empty() { s.load_more(now) }
+        if typed == 'o' && s.is_browsing() { s.leave_reveal(now) }
+        return
+    }
+    // Some terminals send the unshifted key and the modifier.
+    let is_shifted = (mods & terminal.MOD_SHIFT) != 0
+    let code = if is_shifted && typed >= 'a' && typed <= 'z' { typed - 32 }
+        else if is_shifted && typed == '/' { '?' }
+        else if is_shifted && typed == '\'' { '"' }
+        else if typed == terminal.KEY_DOWN { 'j' }
+        else if typed == terminal.KEY_UP { 'k' }
+        else { typed }
+    if s.help.is_some() {
+        let page = std.num.max(1, s.rows.to_i64() - 8)
+        match code {
+            'j' => s.scroll_help(1)
+            'k' => s.scroll_help(-1)
+            _ if code == terminal.KEY_PAGE_DOWN => s.scroll_help(page)
+            _ if code == terminal.KEY_PAGE_UP => s.scroll_help(-page)
+            _ if code == '?' || code == terminal.KEY_ESCAPE => {
+                s.help = .None
+                s.fit_panes()
+            }
+            _ => {}
+        }
+        return
+    }
+    match s.mode.clone() {
+        .Browse | .Describe { .. } | .Pick { .. } | .Form { .. } | .Search | .Revset | .Destinations { .. } => {}
+        .Files { files } => return s.on_files_key(files, code, now)
+        .Choose { choice } => return s.on_choose_key(choice, code, now)
+        .Review { review } => return s.on_review_key(review, code, is_repeat, now)
+    }
+    match code {
+        'q' => s.effects.push(.Quit)
+        '?' => {
+            s.help = .Some(0)
+            s.report("", false)
+            s.fit_panes()
+        }
+        'p' => {
+            s.toggle_preview()
+        }
+        'j' => s.move_by(1, now)
+        'k' => s.move_by(-1, now)
+        '@' => {
+            let before = s.graph.selected
+            let height = s.rows_inside()
+            if s.graph.select_working_copy(height) { s.arrive(before, now) } else { s.start_navigation("working copy") }
+        }
+        '[' => s.start_navigation("parent")
+        ']' => s.start_navigation("child")
+        // jj status takes a snapshot, which must not come between a write and its check.
+        'w' => if !s.is_busy { s.show_status() }
+        'd' => {
+            if !s.is_preview_shown { s.toggle_preview() }
+            s.aside = Aside.None
+            s.reload_diff()
+        }
+        _ if code == terminal.KEY_ESCAPE => {
+            s.clear_search()
+            if s.aside != Aside.None {
+                s.aside = Aside.None
+                s.reload_diff()
+            }
+        }
+        '/' => s.start_search()
+        '\'' => s.go_to_match(true, now)
+        '"' => s.go_to_match(false, now)
+        'L' => if !s.is_busy { s.open_revset() }
+        ' ' => if !s.is_busy && !s.operation.is_empty() { s.open_actions() }
+        'D' => if !s.is_busy { s.edit_description() }
+        'r' => if !s.is_busy { s.start_rebase() }
+        'u' => if !s.is_busy && !s.operation.is_empty() { s.start_undo() }
+        'S' => if !s.is_busy && !s.operation.is_empty() { s.start_squash() }
+        'a' => if !s.is_busy && !s.operation.is_empty() { s.start_abandon() }
+        // Nothing asks before these two, so a key held down must not do them again.
+        'n' => if !is_held && s.graph.snapshot.revisions.get_cloned(s.graph.selected) is .Some(r) { s.apply_now(.New { parent: r }, "Creating child change…") }
+        'e' => if !is_held && s.graph.snapshot.revisions.get_cloned(s.graph.selected) is .Some(r) { s.apply_now(.Edit { revision: r }, "Switching working copy…") }
+        _ if code == 'l' || code == terminal.KEY_RIGHT => if !s.is_busy && !s.operation.is_empty() { s.start_files() }
+        // Not by the Enter that just applied a review, held or pressed twice.
+        _ if code == terminal.KEY_ENTER => if !is_repeat && !s.is_busy && !s.operation.is_empty() { s.start_describe() }
+        _ if code == terminal.KEY_PAGE_DOWN => s.preview.page(1)
+        _ if code == terminal.KEY_PAGE_UP => s.preview.page(-1)
+        _ if code == terminal.KEY_HOME => s.scroll_focused(-TO_THE_END)
+        _ if code == terminal.KEY_END => s.scroll_focused(TO_THE_END)
+        _ if code == terminal.KEY_TAB && s.is_preview_shown => {
+            s.focus = if s.focus == Pane.Preview { Pane.Revisions } else { Pane.Preview }
+        }
+        _ => {}
+    }
+}
+
+fn State.toggle_preview(mut s: State) {
+    s.is_preview_shown = !s.is_preview_shown
+    if !s.is_preview_shown { s.focus = Pane.Revisions }
+    s.fit_preview()
+}
+
+fn State.move_by(mut s: State, delta: i64, now: u64) {
+    if s.focus == Pane.Preview {
+        s.preview.scroll_by(delta)
+        return
+    }
+    let before = s.graph.selected
+    let height = s.rows_inside()
+    s.graph.move_by(delta, height)
+    s.follow_selection(before, now)
+}
+
+/// Scrolls the pane that has the focus. The selection stays, even out of sight.
+fn State.scroll_focused(mut s: State, delta: i64) {
+    let height = s.rows_inside()
+    if s.focus == Pane.Preview { s.preview.scroll_by(delta) } else { s.graph.scroll_by(delta, height) }
+}
+
+fn State.on_wheel(mut s: State, col: u32, delta: i64) {
+    let height = s.rows_inside()
+    if s.help.is_some() { s.scroll_help(delta) }
+    else if s.mode is .Review { .. } { s.review_view.scroll_by(delta) }
+    else if s.mode is .Form { .. } { s.form.scroll_by(delta) }
+    else if s.is_listing_revisions() { s.pick_view.scroll_by(delta) }
+    else if s.is_covered() {}
+    else if s.is_preview_shown && col >= s.panes().left_width().to_u32() + 2 { s.preview.scroll_by(delta) }
+    else { s.graph.scroll_by(delta, height) }
+}
+
+fn State.scroll_help(mut s: State, delta: i64) {
+    let .Some(at) = s.help else { return }
+    s.help = .Some(std.num.clamp(at.to_i64() + delta, 0, help_scroll_max(s).to_i64()).to_u64())
+}
+
+fn State.load_more(mut s: State, now: u64) {
+    if s.revset_view.is_some() {
+        s.report("Press ^O to return to history before loading more.", false)
+        return
+    }
+    if !s.graph.snapshot.has_more {
+        s.report("All revisions in this revset are loaded.", false)
+        return
+    }
+    s.report("Loading more history…", false)
+    let limit = s.limit + PAGE
+    s.load(.Announced, limit, now, true)
+}
+
+fn State.edit_description(mut s: State) {
+    let .Some(revision) = s.graph.snapshot.revisions.get_cloned(s.graph.selected) else {
+        s.report("Select a revision first.", true)
+        return
+    }
+    s.report("Opening JJ's description editor…", false)
+    s.begin(.Edit)
+    s.effects.push(.Run(.Confirm { request: s.request, revision }))
+}
+
+/// Starts work that nothing else may run beside. A check that is under way is dropped.
+fn State.begin(mut s: State, work: Work) {
+    s.request += 1
+    s.is_busy = true
+    s.is_checking = false
+    s.work = work
+}
+
+/// Loads the revset again, and with `keeps` also what the search and the temporary view show. Else both are gone after it.
+fn State.load(mut s: State, work: Work, limit: u64, now: u64, keeps: bool = false) {
+    let revset: Option<str> = if s.operation.is_empty() { .None } else { .Some(s.revset.clone()) }
+    s.load_revset(work, revset, limit, now, keeps)
+}
+
+/// Loads `revset`, or the configured one when none. A load snapshots the working copy, so it also does what a check or a
+/// gained focus wanted.
+fn State.load_revset(mut s: State, work: Work, revset: Option<str>, limit: u64, now: u64, keeps: bool = false) {
+    s.begin(work)
+    s.is_view_kept = keeps
+    s.asks_default = revset.is_none()
+    s.last_snapshot_ns = now
+    s.wants_snapshot = false
+    s.wants_refresh = false
+    s.effects.push(.Run(.Load { request: s.request, revset: revset.clone(), limit, keep: if keeps { s.kept() } else { Kept {} } }))
+}
+
+fn State.refresh_if_wanted(mut s: State, now: u64) {
+    if !s.wants_refresh || s.is_busy || !s.is_live() || s.operation.is_empty() { return }
+    let limit = s.limit
+    s.load(.Silent, limit, now, true)
+}
+
+/// Whether this input ends a quiet spell, in which case a check is due once it is handled.
+fn State.note_input(mut s: State, now: u64) -> bool {
+    let is_back = now >= s.last_input_ns + CHECK_NS
+    s.last_input_ns = now
+    if is_back { s.wants_snapshot = true }
+    is_back
+}
+
+/// Shows the revision the user went to. A single move reads its diff at once; in a run of them each waits for the next.
+fn State.follow_selection(mut s: State, before: u64, now: u64) {
+    if s.graph.selected != before { s.follow_move(now) }
+}
+
+fn State.follow_move(mut s: State, now: u64) {
+    let is_run = s.last_move_ns is .Some(last) && now < last + RUN_NS
+    s.last_move_ns = .Some(now)
+    s.load_diff(false)
+    if !is_run { s.ask_waiting_diff() }
+    s.diff_at_ns = now + DIFF_WAIT_NS
+}
+
+/// Asks for the diff that was waiting for the user to stop moving, once its time has come.
+pub fn State.on_due(mut s: State, now: u64) { if now >= s.diff_at_ns { s.ask_waiting_diff() } }
+
+fn State.ask_waiting_diff(mut s: State) {
+    if std.mem.replace(mut s.waiting_diff, .None) is .Some(target) {
+        let DiffTarget { revision, path } = target
+        s.effects.push(.Run(.Diff { request: s.diff_request, revision, path }))
+    }
+}
+
+/// Shows the selected revision's diff, or leaves it waiting to be asked for. On a reload the text of a change that is already on screen stays
+/// until the new one is there.
+fn State.load_diff(mut s: State, is_reload: bool) {
+    if is_reload && (s.aside == Aside.LastError || s.aside == Aside.Report) { return }
+    if is_reload && s.aside == Aside.Status { return s.ask_status() }
+    s.aside = Aside.None
+    s.diff_request += 1
+    s.waiting_diff = .None
+    let .Some(revision) = s.graph.snapshot.revisions.get_cloned(s.graph.selected) else {
+        s.shown_change = ""
+        s.show("No revisions", jjevolved.preview.parse("No revisions match this revset. Press L to change it."), false)
+        return
+    }
+    let path = s.shown_file()
+    if s.mode is .Files { .. } && path.is_none() {
+        s.shown_change = ""
+        let filter = s.graph.files.filter()
+        let text = if s.graph.files.count() == 0 { "Empty change. No changed files." } else { "No changed files match \"$filter\"." }
+        s.show("Changed files", jjevolved.preview.parse(text), false)
+        return
+    }
+    let shown = "${revision.change_id} ${path.clone() ?? ""}"
+    let is_shown = is_reload && s.shown_change == shown
+    s.shown_change = shown
+    if s.diffs.find_index({ c => is_same_revision(c.revision, revision) && c.path == path }) is .Some(at) {
+        let diff = s.diffs[at].diff.clone()
+        s.keep_diff(diff)
+        s.show_diff(move diff, is_shown)
+        return
+    }
+    if !is_shown {
+        s.show_diff(if path.is_some() { jjevolved.preview.parse("Loading diff…") } else { jjevolved.preview.of_revision(revision, "Loading diff…") }, false)
+    }
+    s.waiting_diff = .Some(DiffTarget { revision, path })
+}
+
+/// Caches the selected revision's diff as the newest one.
+fn State.keep_diff(mut s: State, diff: jjevolved.preview.Diff) {
+    let .Some(revision) = s.graph.snapshot.revisions.get_cloned(s.graph.selected) else { return }
+    let path = s.shown_file()
+    s.diffs.retain { c => c.revision.commit_id != revision.commit_id || c.path != path }
+    s.diffs.push(CachedDiff { revision, path, diff: diff.clone() })
+    let bytes: u64 = 0
+    for c in s.diffs { bytes += c.diff.text.len() }
+    while s.diffs.len() > CACHED_DIFFS || bytes > CACHE_BYTES {
+        bytes -= s.diffs[0].diff.text.len()
+        s.diffs.try_remove(0)
+    }
+}
+
+/// Whether the selected revision is the change `was`, perhaps as another commit.
+priv fn State.has_selected(s: State, was: Option<jjevolved.model.Revision>) -> bool {
+    if was is .Some(old) && s.graph.selection() is .Some(now) { old.change_id == now.change_id } else { false }
+}
+
+fn State.is_selected(s: State, was: Option<jjevolved.model.Revision>) -> bool {
+    match s.graph.selection() {
+        .Some(now) => if was is .Some(old) { is_same_revision(old, now) } else { false }
+        .None => was.is_none()
+    }
+}
+
+priv fn is_same_revision(a: jjevolved.model.Revision, b: jjevolved.model.Revision) -> bool {
+    a.commit_id == b.commit_id && a.change_id == b.change_id && a.change_prefix == b.change_prefix
+        && a.description == b.description && a.author == b.author && a.bookmarks == b.bookmarks && a.tags == b.tags
+        && a.parents == b.parents && a.is_working_copy == b.is_working_copy && a.has_conflict == b.has_conflict
+}
+
+/// The file whose diff the preview shows, if it isn't a whole change's.
+fn State.shown_file(s: State) -> Option<str> { if s.mode is .Files { .. } { s.graph.files.selected_path() } else { .None } }
+
+/// Shows the diff of the selected revision or file.
+fn State.show_diff(mut s: State, move diff: jjevolved.preview.Diff, keep_scroll: bool) {
+    let path = s.shown_file()
+    s.show(path.clone() ?? "Change preview", move diff, keep_scroll)
+    s.is_path_title = path.is_some()
+}
+
+fn State.show(mut s: State, title: str, move diff: jjevolved.preview.Diff, keep_scroll: bool) {
+    s.preview_title = title.clone()
+    s.is_path_title = false
+    s.preview.set_content(move diff, keep_scroll)
+}
+
+fn State.report(mut s: State, message: str, is_error: bool) {
+    if s.is_message_held { return }
+    if is_error && !message.is_empty() { s.last_error = message.clone() }
+    // A review covers the panes, so it shows messages itself.
+    if s.mode is .Review { review } {
+        let told = review.clone()
+        told.message = message.clone()
+        told.is_error = is_error
+        s.mode = .Review { review: told }
+        s.message = ""
+        s.is_error = false
+        s.fit_review()
+        return
+    }
+    if s.mode is .Form { .. } {
+        s.form.say(message, is_error)
+        s.message = ""
+        s.is_error = false
+        return
+    }
+    s.message = message.clone()
+    s.is_error = is_error
+}
+
+/// Shows what a paste is waiting for, over any other message, and that one again when `note` is empty. Returns whether the
+/// screen changes.
+fn State.tell_paste(mut s: State, note: str) -> bool {
+    let (shown, is_error) = s.shown_message()
+    if note.is_empty() {
+        if s.paste_note.is_empty() { return false }
+        if shown == s.paste_note { s.show_message(s.under_paste.clone(), s.is_error_under_paste) }
+        s.paste_note = ""
+        return true
+    }
+    if shown == note { return false }
+    if s.paste_note.is_empty() || shown != s.paste_note {
+        s.under_paste = shown
+        s.is_error_under_paste = is_error
+    }
+    s.paste_note = note.clone()
+    s.show_message(note.clone(), false)
+    true
+}
+
+priv fn State.shown_message(s: State) -> (str, bool) {
+    if s.mode is .Review { review } { return (review.message.clone(), review.is_error) }
+    if s.mode is .Form { .. } { return (s.form.message.clone(), s.form.is_error) }
+    (s.message.clone(), s.is_error)
+}
+
+/// Like `report`, but it neither counts as an error nor gives way to a message that is held.
+priv fn State.show_message(mut s: State, message: str, is_error: bool) {
+    let last_error = s.last_error.clone()
+    let is_held = s.is_message_held
+    s.is_message_held = false
+    s.report(message, is_error)
+    s.is_message_held = is_held
+    s.last_error = last_error
+}
+
+fn State.clear_check_error(mut s: State) {
+    if s.check_error.is_empty() { return }
+    s.check_error = ""
+    s.report("Ready.", false)
+}
+
+fn State.rows_inside(s: State) -> u64 { s.panes().inner_height().to_u64() }
+
+fn State.fit_preview(mut s: State) {
+    if !s.is_preview_shown { return }
+    let panes = s.panes()
+    s.preview.resize(panes.right_width(), panes.inner_height())
+}
+priv fn st_revision(name: str) -> jjevolved.model.Revision {
+    jjevolved.model.Revision {
+        commit_id: "c$name", change_id: "change-$name", change_prefix: "k", description: "About $name", author: "Ann"
+        bookmarks: "", tags: "", parents: [], is_working_copy: name == "w", has_conflict: false
+    }
+}
+
+/// A revision for each word of `names`; the one called w is the working copy.
+priv fn st_snapshot(names: str, has_more: bool = false) -> jjevolved.model.Snapshot {
+    let out = jjevolved.model.Snapshot { root: "/repo", revisions: [], graph: [], has_more }
+    for name in names.split(" ") {
+        if name.is_empty() { continue }
+        out.graph.push(.Revision { rev: out.revisions.len(), prefix: "○  " })
+        out.graph.push(.Description { rev: out.revisions.len(), prefix: "│  " })
+        out.revisions.push(st_revision(name))
+    }
+    out
+}
+
+/// The effects once the user has stopped moving, one word or phrase each, which are then forgotten.
+priv fn st_asked(mut s: State) -> str {
+    s.on_due(s.diff_at_ns)
+    let out: Vec<str> = []
+    for e in s.effects {
+        out.push(match e {
+            .Quit => "quit"
+            .Cancel => "cancel"
+            .Edit { revision, .. } => "edit ${revision.commit_id}"
+            .Run(job) => match job {
+                .Load { revset, limit, .. } => "load ${revset.clone() ?? "-"} $limit"
+                .Check { revset, limit, seen, snapshot, .. } => "check $revset $limit $seen${if snapshot { " snapshot" } else { "" }}"
+                .Confirm { revision, .. } => "confirm ${revision.commit_id}"
+                .Diff { revision, path, .. } => "diff ${revision.commit_id}${if path is .Some(p) { " $p" } else { "" }}"
+                .Files { revision, .. } => "files ${revision.commit_id}"
+                .Candidates { revset, .. } => "candidates $revset"
+                .Reveal { revision, .. } => "reveal ${revision.commit_id}"
+                .Resolve { query, .. } => "resolve $query"
+                .Symbols => "symbols"
+                .Status { .. } => "status"
+                .Navigate { expression, .. } => "find $expression"
+                .Scope { revision, .. } => "scope ${revision.commit_id}"
+                .Prepare { action, .. } => "prepare ${done_text(action)}"
+                .PrepareUndo { .. } => "undo"
+                .Form { .. } => "form"
+            }
+            .Write { prepared } => "write ${done_text(prepared.action)}"
+        })
+    }
+    s.effects.clear()
+    std.text.join(out, ", ")
+}
+
+priv fn st_loaded(mut s: State, move snapshot: jjevolved.model.Snapshot, limit: u64 = PAGE, now: u64 = 0) {
+    let request = s.request
+    s.on_reply(.Loaded { request, revset: "log", limit, operation: "op", snapshot: move snapshot }, now)
+}
+
+priv fn st_failed(mut s: State, message: str) {
+    let request = s.request
+    s.on_reply(.Failed { request, message: message.clone() }, 0)
+}
+
+priv fn st_diffed(mut s: State, commit_id: str, text: str) {
+    let request = s.diff_request
+    s.on_reply(.Diffed { request, commit_id: commit_id.clone(), diff: jjevolved.preview.parse(text.clone()) }, 0)
+}
+
+priv fn st_key(mut s: State, code: u32, mods: u8 = 0, now: u64 = 0) {
+    s.on_event(.Key { code, mods, kind: terminal.KEY_PRESS }, now)
+}
+
+priv fn st_keys(mut s: State, codes: Vec<u32>, mods: u8 = 0) { for code in codes { st_key(mut s, code, mods) } }
+
+priv fn st_long_text() -> str {
+    let out = ""
+    for i in 0..100 { out.push("line $i\n") }
+    out
+}
+
+priv fn st_mouse(mut s: State, kind: u8, col: u32, now: u64 = 0) {
+    s.on_event(.Mouse { kind, button: 0, col, row: 5, mods: 0 }, now)
+}
+
+/// Loaded, with nothing under way and the first revision's diff on screen.
+priv fn st_ready(names: str, has_more: bool = false) -> State {
+    let s = State.new("/repo", 100, 30, 0)
+    s.start()
+    st_loaded(mut s, st_snapshot(names, has_more))
+    if s.graph.selection() is .Some(r) {
+        let id = r.commit_id.clone()
+        st_diffed(mut s, id, "diff of $id")
+    }
+    s.effects.clear()
+    s
+}
+
+test "starting loads the configured revset, selects the working copy and reads its diff" {
+    let s = State.new("/repo", 100, 30, 0)
+    s.start()
+    assert s.is_busy && s.message == "Loading history…" && s.preview.height == 24
+    assert s.preview.width == s.panes().right_width()
+    assert st_asked(mut s) == "load - 200"
+    st_loaded(mut s, st_snapshot("a w b"))
+    assert !s.is_busy && s.message == "Ready." && s.revset == "log" && s.operation == "op"
+    assert s.graph.selected == 1
+    assert st_asked(mut s) == "diff cw"
+}
+
+test "without a working copy the first load stays on the first revision" {
+    let s = st_ready("a b")
+    assert s.graph.selected == 0 && s.preview.diff.text == "diff of ca" && !s.is_error
+}
+
+test "a first load that fails shows its whole message, and ^R tries again" {
+    let s = State.new("/repo", 100, 30, 0)
+    s.start()
+    st_failed(mut s, "no repo\nhere")
+    assert !s.is_busy && s.is_error && s.message == "no repo\nhere"
+    assert s.preview_title == "Error" && s.preview.diff.text == "no repo\nhere"
+    s.effects.clear()
+    s.on_tick(60 * SECOND)
+    s.on_event(.Focus { gained: true }, 60 * SECOND)
+    assert st_asked(mut s) == ""
+    st_key(mut s, 'r', terminal.MOD_CTRL)
+    assert st_asked(mut s) == "load - 200"
+    st_loaded(mut s, st_snapshot("a"))
+    assert s.message == "Ready." && !s.is_error && !s.is_busy
+    assert st_asked(mut s) == "diff ca"
+}
+
+test "a revset without revisions says so" {
+    let s = st_ready("")
+    assert s.preview_title == "No revisions" && s.preview.diff.text == "No revisions match this revset. Press L to change it."
+    st_key(mut s, 'D')
+    assert s.is_error && s.message == "Select a revision first." && !s.is_busy
+    assert st_asked(mut s) == ""
+}
+
+test "clicking a revision shows it from the top and reads its diff" {
+    let s = st_ready("a b c")
+    s.preview.top = jjevolved.preview.Top { line: 4 }
+    s.on_msg(.SelectRevision(1), 0)
+    assert s.graph.selected == 1 && s.preview.top.line == 0 && s.preview_title == "Change preview"
+    assert s.preview.diff.text.contains("About b") && s.preview.diff.text.contains("Loading diff…")
+    assert st_asked(mut s) == "diff cb"
+    s.on_msg(.SelectRevision(1), 0)
+    assert st_asked(mut s) == ""
+    st_key(mut s, '?')
+    s.on_msg(.SelectRevision(2), 0)
+    assert s.graph.selected == 1 && st_asked(mut s) == ""
+}
+
+test "a run of moves reads only the diff it ends on, and a single move reads its own at once" {
+    let s = st_ready("a b c d e")
+    let ms: u64 = 1_000_000
+    st_key(mut s, 'j', 0, 1000 * ms)
+    assert s.effects.len() == 1 && s.waiting_diff.is_none()
+    s.effects.clear()
+    st_key(mut s, 'j', 0, 1030 * ms)
+    st_key(mut s, 'j', 0, 1060 * ms)
+    s.on_due(1134 * ms)
+    assert s.effects.is_empty() && s.waiting_diff.is_some()
+    s.on_due(1135 * ms)
+    assert s.waiting_diff.is_none() && st_asked(mut s) == "diff cd"
+    st_key(mut s, 'j', 0, 1210 * ms)
+    assert s.effects.len() == 1 && s.waiting_diff.is_none() && st_asked(mut s) == "diff ce"
+    // One read before is shown at once, and nothing stays behind waiting.
+    st_diffed(mut s, "ce", "text")
+    st_key(mut s, 'k', 0, 1220 * ms)
+    st_key(mut s, 'j', 0, 1230 * ms)
+    assert s.waiting_diff.is_none() && st_asked(mut s) == ""
+}
+
+test "only the diff asked for last is shown" {
+    let s = st_ready("a b c")
+    s.on_msg(.SelectRevision(1), 0)
+    let old = s.diff_request
+    s.on_msg(.SelectRevision(2), 0)
+    s.on_reply(.Diffed { request: old, commit_id: "cb", diff: jjevolved.preview.parse("diff of cb") }, 0)
+    s.on_reply(.DiffFailed { request: old, message: "old failure" }, 0)
+    assert s.preview.diff.text.contains("Loading diff…")
+    let request = s.diff_request
+    s.on_reply(.DiffFailed { request, message: "jj failed" }, 0)
+    assert s.preview_title == "Preview error"
+    assert s.preview.diff.text.contains("About c") && s.preview.diff.text.contains("jj failed")
+}
+
+test "a diff read before is shown at once" {
+    let s = st_ready("a b")
+    s.on_msg(.SelectRevision(1), 0)
+    st_diffed(mut s, "cb", "diff of cb")
+    s.effects.clear()
+    let stale = s.diff_request
+    s.on_msg(.SelectRevision(0), 0)
+    assert s.preview.diff.text == "diff of ca" && s.preview_title == "Change preview"
+    assert st_asked(mut s) == "" && s.diff_request != stale
+    s.on_event(.Focus { gained: true }, 0)
+    assert st_asked(mut s) == "load log 200"
+    s.on_msg(.SelectRevision(1), 0)
+    assert st_asked(mut s) == "diff cb"
+}
+
+test "a cached diff isn't used once the revision's bookmarks changed" {
+    let s = st_ready("a")
+    s.on_tick(0)
+    s.effects.clear()
+    let next = st_snapshot("a")
+    next.revisions[0].bookmarks = "main"
+    st_loaded(mut s, move next)
+    assert st_asked(mut s) == "diff ca" && s.preview.diff.text == "diff of ca"
+}
+
+test "the diff cache is bounded" {
+    let names = ""
+    for i in 0..40 { names.push("r$i ") }
+    let s = st_ready(names)
+    for i in 1..40 {
+        s.on_msg(.SelectRevision(i), 0)
+        st_diffed(mut s, "cr$i", "diff $i")
+    }
+    assert s.diffs.len() == 32 && s.diffs[0].revision.commit_id == "cr8"
+    // One used again is the newest.
+    s.on_msg(.SelectRevision(8), 0)
+    assert s.diffs.len() == 32 && s.diffs[0].revision.commit_id == "cr9" && s.diffs[31].revision.commit_id == "cr8"
+
+    let mega = "0123456789"
+    while mega.len() < 1_000_000 { mega = "$mega$mega$mega$mega$mega$mega$mega$mega$mega$mega" }
+    for i in 0..8 {
+        s.on_msg(.SelectRevision(i), 0)
+        st_diffed(mut s, "cr$i", mega)
+    }
+    assert mega.len() == 1_000_000 && s.diffs.len() == 8 && s.diffs[0].revision.commit_id == "cr0"
+    s.on_msg(.SelectRevision(20), 0)
+    st_diffed(mut s, "cr20", "${mega}x")
+    assert s.diffs.len() == 8 && s.preview.diff.text.len() == 1_000_001
+}
+
+test "j and k move the selection, or scroll the preview when it has the focus" {
+    let s = st_ready("a b c")
+    st_key(mut s, 'j')
+    assert s.graph.selected == 1 && st_asked(mut s) == "diff cb"
+    st_key(mut s, terminal.KEY_DOWN)
+    st_key(mut s, 'j')
+    assert s.graph.selected == 2 && st_asked(mut s) == "diff cc"
+    st_key(mut s, terminal.KEY_UP)
+    st_key(mut s, 'k')
+    assert s.graph.selected == 0
+    st_diffed(mut s, "ca", st_long_text())
+    s.effects.clear()
+    st_key(mut s, terminal.KEY_TAB)
+    st_key(mut s, 'j')
+    st_key(mut s, 'j')
+    st_key(mut s, 'k')
+    assert s.graph.selected == 0 && s.preview.top.line == 1 && st_asked(mut s) == ""
+}
+
+test "page keys scroll the preview whichever pane has the focus" {
+    let s = st_ready("a b")
+    s.on_msg(.SelectRevision(1), 0)
+    st_diffed(mut s, "cb", st_long_text())
+    st_key(mut s, terminal.KEY_PAGE_DOWN)
+    assert s.preview.top.line == 23 && s.graph.selected == 1
+    st_key(mut s, terminal.KEY_TAB)
+    st_key(mut s, terminal.KEY_PAGE_DOWN)
+    st_key(mut s, terminal.KEY_PAGE_UP)
+    assert s.preview.top.line == 23
+}
+
+test "Home and End scroll the focused pane to its ends and leave the selection" {
+    let names: Vec<str> = []
+    for i in 0..60 { names.push("r$i") }
+    let s = st_ready(std.text.join(names, " "))
+    st_diffed(mut s, "cr0", st_long_text())
+    s.effects.clear()
+    let height = s.rows_inside()
+    st_key(mut s, terminal.KEY_END)
+    assert s.graph.scroll == 120 - height && s.graph.selected == 0 && s.preview.top.line == 0
+    st_key(mut s, terminal.KEY_HOME)
+    assert s.graph.scroll == 0
+    st_key(mut s, terminal.KEY_TAB)
+    st_key(mut s, terminal.KEY_END)
+    let last = s.preview.top.line
+    assert last > 50 && s.graph.scroll == 0
+    st_key(mut s, 'j')
+    assert s.preview.top.line == last
+    st_key(mut s, terminal.KEY_HOME)
+    assert s.preview.top.line == 0 && s.graph.selected == 0 && st_asked(mut s) == ""
+    st_key(mut s, '?')
+    st_key(mut s, terminal.KEY_END)
+    assert s.help == .Some(0) && s.preview.top.line == 0
+}
+
+test "Tab switches panes and p hides the preview" {
+    let s = st_ready("a b")
+    st_key(mut s, terminal.KEY_TAB)
+    assert s.focus == Pane.Preview
+    st_key(mut s, 'p')
+    assert !s.is_preview_shown && s.focus == Pane.Revisions
+    st_key(mut s, terminal.KEY_TAB)
+    assert s.focus == Pane.Revisions
+    s.on_event(.Resize { cols: 80, rows: 20, width: 0, height: 0, inband: false }, 0)
+    assert s.preview.height == 24
+    st_key(mut s, 'p')
+    assert s.is_preview_shown && s.preview.height == 14 && s.preview.width == s.panes().right_width()
+}
+
+test "@ selects the working copy, or says it isn't there" {
+    let s = st_ready("a w")
+    s.on_msg(.SelectRevision(0), 0)
+    s.effects.clear()
+    st_key(mut s, '@')
+    assert s.graph.selected == 1 && s.preview.diff.text == "diff of cw"
+    let other = st_ready("a b")
+    st_key(mut other, '@', terminal.MOD_SHIFT)
+    assert other.is_busy && other.message == "Finding revision…" && st_asked(mut other) == "find @"
+}
+
+test "keys with other modifiers, releases and unbound keys do nothing" {
+    let s = st_ready("a b", true)
+    st_keys(mut s, ['g', 'G', 'x', 'c', 'h', 'd', terminal.KEY_ESCAPE])
+    st_keys(mut s, ['j', 'q', 'p', 'd', '?'], terminal.MOD_CTRL)
+    st_keys(mut s, ['c', 'q', 'j', 'D', '?'], terminal.MOD_ALT)
+    st_keys(mut s, ['c', 'q', 'j', 'D', '?'], terminal.MOD_SUPER | terminal.MOD_CTRL)
+    s.on_event(.Key { code: 'q', mods: 0, kind: terminal.KEY_RELEASE }, 9 * SECOND)
+    assert st_asked(mut s) == "" && s.help.is_none() && s.is_preview_shown && s.graph.selected == 0 && s.last_input_ns == 0
+}
+
+test "q and ^C quit, but only ^C from the help" {
+    let s = st_ready("a")
+    st_key(mut s, 'q')
+    assert st_asked(mut s) == "quit"
+    st_key(mut s, '/', terminal.MOD_SHIFT)
+    assert s.help == .Some(0)
+    st_keys(mut s, ['q', 'j', 'p', 'D', '@', terminal.KEY_TAB])
+    st_key(mut s, 'r', terminal.MOD_CTRL)
+    assert st_asked(mut s) == "" && s.is_preview_shown && s.focus == Pane.Revisions && !s.is_error
+    st_key(mut s, 'c', terminal.MOD_CTRL)
+    assert st_asked(mut s) == "quit" && s.help.is_some()
+    st_key(mut s, '?')
+    assert s.help.is_none()
+    st_key(mut s, '?')
+    st_key(mut s, terminal.KEY_ESCAPE)
+    assert s.help.is_none()
+}
+
+test "the help scrolls within its text" {
+    let s = st_ready("a")
+    s.on_event(.Resize { cols: 100, rows: 12, width: 0, height: 0, inband: false }, 0)
+    st_key(mut s, '?')
+    let last = help_scroll_max(s)
+    assert last > 7
+    st_key(mut s, 'k')
+    assert s.help == .Some(0)
+    st_key(mut s, 'j')
+    st_key(mut s, terminal.KEY_DOWN)
+    st_key(mut s, terminal.KEY_UP)
+    assert s.help == .Some(1)
+    st_key(mut s, terminal.KEY_PAGE_DOWN)
+    assert s.help == .Some(5)
+    st_key(mut s, terminal.KEY_PAGE_UP)
+    st_mouse(mut s, terminal.MOUSE_SCROLL_DOWN, 90)
+    assert s.help == .Some(4) && s.preview.top.line == 0
+    for _ in 0..50 { st_key(mut s, terminal.KEY_PAGE_DOWN) }
+    assert s.help == .Some(last)
+}
+
+test "^R refreshes silently, and reads the diff again under the old text" {
+    let s = st_ready("a b")
+    s.message = "Something"
+    st_diffed(mut s, "ca", st_long_text())
+    s.preview.top = jjevolved.preview.Top { line: 20 }
+    st_key(mut s, 'r', terminal.MOD_CTRL)
+    assert s.is_busy && s.message == "Something" && st_asked(mut s) == "load log 200"
+    st_key(mut s, 'r', terminal.MOD_CTRL)
+    st_key(mut s, 'l', terminal.MOD_CTRL)
+    st_key(mut s, 'D')
+    assert st_asked(mut s) == ""
+    st_loaded(mut s, st_snapshot("a b"))
+    assert s.message == "Something" && st_asked(mut s) == "diff ca"
+    assert s.preview.diff.text == st_long_text() && s.preview.top.line == 20
+    st_diffed(mut s, "ca", "${st_long_text()}more")
+    assert s.preview.diff.text == "${st_long_text()}more" && s.preview.top.line == 20
+    s.report("Broken", true)
+    st_key(mut s, 'r', terminal.MOD_CTRL)
+    assert s.message == "Broken"
+    st_loaded(mut s, st_snapshot("a b"))
+    assert s.message == "Ready." && !s.is_error
+}
+
+test "a refresh that fails keeps what is shown" {
+    let s = st_ready("a b")
+    st_key(mut s, 'r', terminal.MOD_CTRL)
+    st_failed(mut s, "jj failed")
+    assert s.message == "jj failed" && s.is_error && !s.is_busy && s.preview.diff.text == "diff of ca"
+}
+
+test "^L loads another page while there is more" {
+    let s = st_ready("a b", true)
+    st_key(mut s, 'l', terminal.MOD_CTRL)
+    assert s.message == "Loading more history…" && s.limit == 200 && st_asked(mut s) == "load log 400"
+    st_loaded(mut s, st_snapshot("a b c"), 400)
+    assert s.limit == 400 && s.message == "Ready."
+    s.effects.clear()
+    st_key(mut s, 'l', terminal.MOD_CTRL)
+    assert s.message == "All revisions in this revset are loaded." && !s.is_busy && st_asked(mut s) == ""
+}
+
+test "D confirms the revision, opens the editor and refreshes afterwards" {
+    let s = st_ready("a b")
+    st_key(mut s, 'd', terminal.MOD_SHIFT)
+    assert s.is_busy && s.message == "Opening JJ's description editor…" && st_asked(mut s) == "confirm ca"
+    let request = s.request
+    s.on_reply(.Confirmed { request, revision: st_revision("a"), reviewed: "before" }, 0)
+    assert s.is_busy && st_asked(mut s) == "edit ca"
+    s.on_edited(.None, 0)
+    assert s.is_busy && st_asked(mut s) == "load log 200"
+    st_loaded(mut s, st_snapshot("a b"))
+    assert !s.is_busy && s.message == "Ready."
+}
+
+test "an editor's failure is reported after the refresh" {
+    let s = st_ready("a b")
+    st_key(mut s, 'D')
+    s.on_edited(.Some("The editor failed"), 0)
+    assert !s.is_error
+    st_loaded(mut s, st_snapshot("a b"))
+    assert s.is_error && s.message == "The editor failed" && s.edit_error == "" && s.is_message_held
+    s.on_tick(5 * SECOND)
+    st_failed(mut s, "locked")
+    assert s.message == "The editor failed" && s.last_error == s.message
+
+    st_key(mut s, 'D')
+    s.on_edited(.None, 0)
+    st_failed(mut s, "jj failed")
+    assert s.message == "Refreshing after JJ's description editor failed. Press ^R to reload before repeating the action. jj failed"
+    assert s.is_error && !s.is_busy
+
+    st_key(mut s, 'D')
+    st_failed(mut s, "The revision changed")
+    assert s.message == "The revision changed" && s.is_error && !s.is_busy
+}
+
+test "a check runs when nothing else does, and snapshots now and then" {
+    let s = st_ready("a b")
+    s.on_tick(2 * SECOND)
+    assert s.is_checking && st_asked(mut s) == "check log 200 op"
+    s.on_tick(4 * SECOND)
+    assert st_asked(mut s) == ""
+    let request = s.request
+    s.on_reply(.Unchanged { request }, 4 * SECOND)
+    assert !s.is_checking && s.message == "Ready."
+    s.on_tick(30 * SECOND)
+    assert st_asked(mut s) == "check log 200 op snapshot" && s.last_snapshot_ns == 30 * SECOND
+    s.on_reply(.Unchanged { request: s.request }, 30 * SECOND)
+    s.on_tick(32 * SECOND)
+    assert st_asked(mut s) == "check log 200 op"
+}
+
+test "what the user starts replaces a check" {
+    let s = st_ready("a b")
+    s.on_tick(0)
+    let check = s.request
+    st_key(mut s, 'D')
+    assert s.is_busy && !s.is_checking
+    s.effects.clear()
+    s.on_reply(.Failed { request: check, message: "late" }, 0)
+    s.on_reply(.Loaded { request: check, revset: "late", limit: 1, operation: "late", snapshot: st_snapshot("") }, 0)
+    assert s.is_busy && s.revset == "log" && s.graph.snapshot.revisions.len() == 2 && !s.is_error
+    s.on_tick(60 * SECOND)
+    assert st_asked(mut s) == ""
+}
+
+test "a check reads the diff again only when the selected revision changed" {
+    let s = st_ready("a b")
+    s.message = "Something"
+    s.on_tick(0)
+    s.effects.clear()
+    st_loaded(mut s, st_snapshot("a b c"))
+    assert !s.is_checking && s.graph.snapshot.revisions.len() == 3 && st_asked(mut s) == "" && s.message == "Something"
+    s.on_tick(0)
+    s.effects.clear()
+    let next = st_snapshot("a b")
+    next.revisions[0].commit_id = "ca2"
+    st_loaded(mut s, move next)
+    assert st_asked(mut s) == "diff ca2" && s.preview.diff.text == "diff of ca"
+}
+
+test "a failing check is reported once, until one works" {
+    let s = st_ready("a b")
+    s.on_tick(0)
+    st_failed(mut s, "locked")
+    assert s.is_error && !s.is_checking && s.message == "Auto-refresh failed; will retry. locked"
+    s.report("Something", false)
+    s.on_tick(0)
+    st_failed(mut s, "locked")
+    assert s.message == "Something"
+    s.on_tick(0)
+    s.on_reply(.Unchanged { request: s.request }, 0)
+    assert s.message == "Ready." && s.check_error == ""
+    s.on_tick(0)
+    st_failed(mut s, "locked")
+    s.on_tick(0)
+    st_loaded(mut s, st_snapshot("a b"))
+    assert s.message == "Ready." && !s.is_error && s.check_error == ""
+}
+
+test "input after a quiet spell checks the files at once" {
+    let s = st_ready("a b")
+    st_key(mut s, 'x', 0, SECOND)
+    assert st_asked(mut s) == ""
+    st_key(mut s, '?', 0, 3 * SECOND)
+    assert st_asked(mut s) == "check log 200 op snapshot" && !s.wants_snapshot
+    s.on_reply(.Unchanged { request: s.request }, 3 * SECOND)
+    st_mouse(mut s, terminal.MOUSE_MOVE, 5, 9 * SECOND)
+    assert st_asked(mut s) == "" && s.last_input_ns == 3 * SECOND
+    st_mouse(mut s, terminal.MOUSE_PRESS, 5, 9 * SECOND)
+    assert st_asked(mut s) == "check log 200 op snapshot"
+    // It can't start beside the one under way, so the next one snapshots.
+    s.on_msg(.SelectRevision(0), 20 * SECOND)
+    assert st_asked(mut s) == "" && s.wants_snapshot
+    s.on_reply(.Unchanged { request: s.request }, 20 * SECOND)
+    s.on_tick(21 * SECOND)
+    assert st_asked(mut s) == "check log 200 op snapshot"
+}
+
+test "the wheel scrolls what is under it and leaves the selection" {
+    let s = st_ready("a b c d e f g h i j k l m n o p q r s t")
+    s.on_msg(.SelectRevision(1), 0)
+    st_diffed(mut s, "cb", st_long_text())
+    s.effects.clear()
+    let divider = s.panes().left_width().to_u32() + 2
+    st_mouse(mut s, terminal.MOUSE_SCROLL_DOWN, divider - 1)
+    assert s.graph.scroll == 3 && s.graph.selected == 1 && s.preview.top.line == 0
+    st_mouse(mut s, terminal.MOUSE_SCROLL_UP, 0)
+    assert s.graph.scroll == 0
+    st_mouse(mut s, terminal.MOUSE_SCROLL_DOWN, divider)
+    assert s.graph.scroll == 0 && s.preview.top.line == 3
+    st_key(mut s, 'p')
+    st_mouse(mut s, terminal.MOUSE_SCROLL_DOWN, divider)
+    assert s.graph.scroll == 3 && s.preview.top.line == 3 && st_asked(mut s) == ""
+}
+
+test "a gained focus refreshes, at once or when the work under way ends" {
+    let s = st_ready("a b", true)
+    st_key(mut s, '?')
+    s.on_tick(0)
+    s.effects.clear()
+    s.on_event(.Focus { gained: false }, 0)
+    assert st_asked(mut s) == ""
+    s.on_event(.Focus { gained: true }, 0)
+    assert s.is_busy && !s.is_checking && !s.wants_refresh && s.message == "" && st_asked(mut s) == "load log 200"
+    s.on_event(.Focus { gained: true }, 0)
+    assert s.wants_refresh && st_asked(mut s) == ""
+    st_loaded(mut s, st_snapshot("a b"))
+    assert s.is_busy && !s.wants_refresh && st_asked(mut s) == "diff ca, load log 200"
+    s.on_event(.Focus { gained: true }, 0)
+    st_failed(mut s, "jj failed")
+    assert s.is_busy && st_asked(mut s) == "load log 200"
+    st_loaded(mut s, st_snapshot("a b"))
+    assert !s.is_busy && s.message == "Ready."
+}
+
+test "a new size reaches both panes" {
+    let s = st_ready("a b")
+    s.on_event(.Resize { cols: 80, rows: 20, width: 0, height: 0, inband: true }, 0)
+    assert s.cols == 80 && s.rows == 20 && s.preview.height == 14 && s.preview.width == s.panes().right_width()
+    s.on_event(.Resize { cols: 0, rows: 0, width: 0, height: 0, inband: true }, 0)
+    assert s.cols == 1 && s.rows == 1
+}
+
+test "the terminal's colours make the theme" {
+    let s = st_ready("a")
+    assert !s.theme.has_band()
+    s.on_event(.Background { light: false, rgb: .Some(0x101010) }, 0)
+    s.on_event(.Foreground { rgb: 0xf0f0f0 }, 0)
+    assert s.theme.has_band()
+}

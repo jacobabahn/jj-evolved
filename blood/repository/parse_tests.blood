@@ -1,0 +1,204 @@
+namespace jjevolved.repository
+
+priv const BASE_RECORD: str = r#"{"commitId":"0000000000000000000000000000000000000000","changeId":"k","changePrefix":"k","description":"","author":"","bookmarks":"","tags":"","parents":[],"workingCopy":false,"conflict":false}"#
+
+priv fn parse_error(output: str) -> str {
+    try {
+        let _ = parse_log("/repo", output)?
+        "<accepted>"
+    } catch {
+        jjevolved.model.JjError { message } => message
+    }
+}
+
+priv fn check_revision_row(snap: jjevolved.model.Snapshot, i: u64, rev: u64, prefix: str) {
+    match snap.graph.get_view(i) {
+        .Some(row) => match row {
+            .Revision { rev: got_rev, prefix: got_prefix } => {
+                assert got_rev == rev
+                assert got_prefix == prefix
+            }
+            _ => assert false
+        },
+        .None => assert false
+    }
+}
+
+priv fn check_description_row(snap: jjevolved.model.Snapshot, i: u64, rev: u64, prefix: str) {
+    match snap.graph.get_view(i) {
+        .Some(row) => match row {
+            .Description { rev: got_rev, prefix: got_prefix } => {
+                assert got_rev == rev
+                assert got_prefix == prefix
+            }
+            _ => assert false
+        },
+        .None => assert false
+    }
+}
+
+priv fn check_edge_row(snap: jjevolved.model.Snapshot, i: u64, text: str) {
+    match snap.graph.get_view(i) {
+        .Some(row) => match row {
+            .Edge { text: got } => assert got == text,
+            _ => assert false
+        },
+        .None => assert false
+    }
+}
+
+test "LOG_TEMPLATE matches the jj log template" {
+    assert LOG_TEMPLATE.len() == 513
+    assert LOG_TEMPLATE.starts_with("'{'\n")
+    assert LOG_TEMPLATE.contains("++ '}\n' ++ '::jj-evolved-description::\n'")
+    assert LOG_TEMPLATE.split("\n").len() == 14
+}
+
+test "parse_log reads revisions, description rows and graph edges" {
+    let output: str = std.text.join([
+        r#"○ {"commitId":"1111111111111111111111111111111111111111","changeId":"klmnopqrstuvw","changePrefix":"klmno","description":"line \"one\" ::jj-evolved-description::\nline \u001b[31mtwo\u0080 é 😀","author":"Alice \"A\"","bookmarks":"main, dev","tags":"","parents":["0123456789abcdef0123456789abcdef01234567"],"workingCopy":false,"conflict":false}"#,
+        r#"○ ::jj-evolved-description::"#,
+        r#"├─╮"#,
+        r#""#,
+        r#"◆ {"commitId":"2222222222222222222222222222222222222222222222222222222222222222","changeId":"wxyz","changePrefix":"wx","description":"merge","author":"Bob\u0007","bookmarks":"main\u001b","tags":"v1\u0001","parents":["0123456789abcdef0123456789abcdef01234567","fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"],"workingCopy":true,"conflict":true}"#,
+        r#"◆ ::jj-evolved-description::"#,
+        r#"│"#,
+        r#"~"#,
+        r#"⋮"#
+    ], "\n")
+    let snap = parse_log("/repo", output)?
+    assert snap.root == "/repo"
+    assert !snap.has_more
+    assert snap.revisions.len() == 2
+    assert snap.graph.len() == 8
+    check_revision_row(snap, 0, 0, "○ ")
+    check_description_row(snap, 1, 0, "○ ")
+    check_edge_row(snap, 2, "├─╮")
+    check_revision_row(snap, 3, 1, "◆ ")
+    check_description_row(snap, 4, 1, "◆ ")
+    check_edge_row(snap, 5, "│")
+    check_edge_row(snap, 6, "~")
+    check_edge_row(snap, 7, "⋮")
+
+    match snap.revisions.get_view(0) {
+        .Some(r0) => {
+            assert r0.commit_id == "1111111111111111111111111111111111111111"
+            assert r0.change_id == "klmnopqrstuvw"
+            assert r0.change_prefix == "klmno"
+            assert r0.description == "line \"one\" ::jj-evolved-description::\nline [31mtwo é 😀"
+            assert r0.author == "Alice \"A\""
+            assert r0.bookmarks == "main, dev"
+            assert r0.tags == ""
+            assert r0.parents.len() == 1
+            assert r0.parents[0] == "0123456789abcdef0123456789abcdef01234567"
+            assert !r0.is_working_copy
+            assert !r0.has_conflict
+        }
+        .None => assert false
+    }
+    match snap.revisions.get_view(1) {
+        .Some(r1) => {
+            assert r1.commit_id == "2222222222222222222222222222222222222222222222222222222222222222"
+            assert r1.change_id == "wxyz"
+            assert r1.change_prefix == "wx"
+            assert r1.description == "merge"
+            assert r1.author == "Bob"
+            assert r1.bookmarks == "main"
+            assert r1.tags == "v1"
+            assert r1.parents.len() == 2
+            assert r1.parents[0] == "0123456789abcdef0123456789abcdef01234567"
+            assert r1.parents[1] == "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+            assert r1.is_working_copy
+            assert r1.has_conflict
+        }
+        .None => assert false
+    }
+}
+
+test "parse_log returns an empty snapshot for empty output" {
+    let snap = parse_log("/repo", "")?
+    assert snap.root == "/repo"
+    assert snap.revisions.len() == 0
+    assert snap.graph.len() == 0
+    assert !snap.has_more
+    let snap2 = parse_log("/repo", "\n\n")?
+    assert snap2.revisions.len() == 0
+    assert snap2.graph.len() == 0
+}
+
+test "parse_log treats a description marker before any revision as an edge" {
+    let snap = parse_log("/repo", "○ ::jj-evolved-description::")?
+    assert snap.revisions.len() == 0
+    assert snap.graph.len() == 1
+    check_edge_row(snap, 0, "○ ::jj-evolved-description::")
+}
+
+test "parse_log rejects malformed revision records" {
+    let log_msg = "Unexpected jj log output. This version was tested with jj 0.47.1."
+    let parent_msg = "Unexpected parent commit ID in jj log output."
+    let good: str = BASE_RECORD
+    let cases: Vec<(str, str)> = [
+        ("{\"commitId\":", log_msg.clone()),
+        ("○ {\"commitId\": nope", log_msg.clone()),
+        ("{\"commitId\":[]}", log_msg.clone()),
+        ("{\"commitId\":null}", log_msg.clone()),
+        (good.replace("\"changeId\":\"k\",", ""), log_msg.clone()),
+        (good.replace("\"changePrefix\":\"k\",", ""), log_msg.clone()),
+        (good.replace("\"description\":\"\",", ""), log_msg.clone()),
+        (good.replace("\"author\":\"\",", ""), log_msg.clone()),
+        (good.replace("\"bookmarks\":\"\",", ""), log_msg.clone()),
+        (good.replace("\"tags\":\"\",", ""), log_msg.clone()),
+        (good.replace("\"parents\":[],", ""), log_msg.clone()),
+        (good.replace("\"workingCopy\":false,", ""), log_msg.clone()),
+        (good.replace(",\"conflict\":false", ""), log_msg.clone()),
+        (good.replace("\"commitId\":\"0000000000000000000000000000000000000000\",", "\"commitId\":7,"), log_msg.clone()),
+        (good.replace("\"changeId\":\"k\",", "\"changeId\":7,"), log_msg.clone()),
+        (good.replace("\"changePrefix\":\"k\",", "\"changePrefix\":7,"), log_msg.clone()),
+        (good.replace("\"description\":\"\",", "\"description\":7,"), log_msg.clone()),
+        (good.replace("\"author\":\"\",", "\"author\":null,"), log_msg.clone()),
+        (good.replace("\"bookmarks\":\"\",", "\"bookmarks\":[],"), log_msg.clone()),
+        (good.replace("\"tags\":\"\",", "\"tags\":0,"), log_msg.clone()),
+        (good.replace("\"parents\":[],", "\"parents\":\"none\","), log_msg.clone()),
+        (good.replace("\"workingCopy\":false,", "\"workingCopy\":0,"), log_msg.clone()),
+        (good.replace("\"conflict\":false}", "\"conflict\":null}"), log_msg.clone()),
+        (good.replace("0000000000000000000000000000000000000000", "000000000000000000000000000000000000000"), log_msg.clone()),
+        (good.replace("0000000000000000000000000000000000000000", "00000000000000000000000000000000000000000000000000000000000000000"), log_msg.clone()),
+        (good.replace("0000000000000000000000000000000000000000", "000000000000000000000000000000000000000A"), log_msg.clone()),
+        (good.replace("0000000000000000000000000000000000000000", "000000000000000000000000000000000000000g"), log_msg.clone()),
+        (good.replace("0000000000000000000000000000000000000000", ""), log_msg.clone()),
+        (good.replace("\"changeId\":\"k\",", "\"changeId\":\"\","), log_msg.clone()),
+        (good.replace("\"changeId\":\"k\",", "\"changeId\":\"j\","), log_msg.clone()),
+        (good.replace("\"changeId\":\"k\",", "\"changeId\":\"a\","), log_msg.clone()),
+        (good.replace("\"changeId\":\"k\",", "\"changeId\":\"K\","), log_msg.clone()),
+        (good.replace("\"changeId\":\"k\",", "\"changeId\":\"k1\","), log_msg.clone()),
+        (good.replace("\"changeId\":\"k\",", "\"changeId\":\"k-\","), log_msg.clone()),
+        (good.replace("\"changePrefix\":\"k\",", "\"changePrefix\":\"\","), log_msg.clone()),
+        (good.replace("\"changePrefix\":\"k\",", "\"changePrefix\":\"j\","), log_msg.clone()),
+        (good.replace("\"changePrefix\":\"k\",", "\"changePrefix\":\"A\","), log_msg.clone()),
+        (good.replace("\"changePrefix\":\"k\",", "\"changePrefix\":\"k1\","), log_msg.clone()),
+        (good.replace("\"changePrefix\":\"k\",", "\"changePrefix\":\"l\","), log_msg.clone()),
+        (good.replace("\"parents\":[]", "\"parents\":[1]"), parent_msg.clone()),
+        (good.replace("\"parents\":[]", "\"parents\":[null]"), parent_msg.clone()),
+        (good.replace("\"parents\":[]", "\"parents\":[true]"), parent_msg.clone()),
+        (good.replace("\"parents\":[]", "\"parents\":[\"\"]"), parent_msg.clone()),
+        (good.replace("\"parents\":[]", "\"parents\":[\"abc\"]"), parent_msg.clone()),
+        (good.replace("\"parents\":[]", "\"parents\":[\"000000000000000000000000000000000000000\"]"), parent_msg.clone()),
+        (good.replace("\"parents\":[]", "\"parents\":[\"00000000000000000000000000000000000000000000000000000000000000000\"]"), parent_msg.clone()),
+        (good.replace("\"parents\":[]", "\"parents\":[\"000000000000000000000000000000000000000A\"]"), parent_msg.clone()),
+        (good.replace("\"parents\":[]", "\"parents\":[\"0123456789abcdef0123456789abcdef01234567\",\"bad\"]"), parent_msg.clone())
+    ]
+    for (output, expected) in cases {
+        assert parse_error(output) == expected
+    }
+    let snap = parse_log("/repo", good)?
+    assert snap.revisions.len() == 1
+    assert snap.revisions[0].change_id == "k"
+}
+
+test "a revision keeps its exact description when cleaning changed it" {
+    let record = "{\"commitId\":\"${"a".repeat(40)}\",\"changeId\":\"kk\",\"changePrefix\":\"k\",\"description\":\"x\\u0001y\\r\\n\",\"author\":\"\",\"bookmarks\":\"\",\"tags\":\"\",\"parents\":[],\"workingCopy\":false,\"conflict\":false}"
+    let r = parse_log("/r", record)?.revisions[0].clone()
+    assert r.description != "x\u{1}y\r\n" && jjevolved.model.stored_description(r) == "x\u{1}y\r\n"
+    let plain = parse_log("/r", record.replace("\\u0001y\\r", ""))?.revisions[0].clone()
+    assert plain.raw_description.is_none() && jjevolved.model.stored_description(plain) == "x\n"
+}

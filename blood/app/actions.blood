@@ -1,0 +1,347 @@
+/// The action menu, going to related revisions, and the last error and the status in the preview.
+namespace jjevolved.app
+
+/// An entry of the action menu. Only what the port can do is listed.
+@derive(Copy, Eq)
+priv enum Action { Describe, DescribeInEditor, Edit, New, Rebase, RebaseDescendants, Squash, Abandon, Files, Status, Undo, LoadMore }
+
+/// The menu in order. An entry without an action is a header.
+priv const ACTIONS: [(Option<Action>, str, str, str); 16] = [
+    (.None, "", "Edit", "")
+    (.Some(.Describe), "Enter", "Describe", "Edit the selected change's description in the app")
+    (.Some(.DescribeInEditor), "D", "Describe in editor", "Edit the full multiline description in JJ's configured editor")
+    (.Some(.Edit), "e", "Edit (make working copy)", "Make the selected change the working copy")
+    (.Some(.New), "n", "New child", "Create an empty child of the selected change immediately")
+    (.None, "", "History", "")
+    (.Some(.Rebase), "r", "Rebase", "Choose a destination in the graph, then a preview")
+    (.Some(.RebaseDescendants), "—", "Rebase with descendants", "Move the selected change and its descendants")
+    (.Some(.Squash), "S", "Squash", "Choose destination, files and description in a form")
+    (.Some(.Abandon), "a", "Abandon", "Remove the selected change and rebase its descendants")
+    (.None, "", "Inspect", "")
+    (.Some(.Files), "l", "Browse changed files", "Preview one file at a time")
+    (.None, "", "Repository", "")
+    (.Some(.Status), "w", "Working-copy status", "Show jj status in the preview")
+    (.Some(.Undo), "u", "Undo", "Preview undo of the latest operation")
+    (.Some(.LoadMore), "^L", "Load more revisions", "Load 200 more revisions, keeping selection")
+]
+
+/// Space: what can be done with the selected change.
+fn State.open_actions(mut s: State) {
+    if s.graph.snapshot.revisions.get_cloned(s.graph.selected).is_none() { return }
+    let rows: Vec<jjevolved.ui.PickRow> = []
+    for i in 0..ACTIONS.len() {
+        let (action, key, name, description) = ACTIONS[i]
+        rows.push(jjevolved.ui.PickRow { id: i, key: key.clone(), name: name.clone(), description: description.clone(), is_header: action.is_none() })
+    }
+    s.open_picker("Actions", move rows, .Actions)
+}
+
+priv fn State.open_picker(mut s: State, title: str, move rows: Vec<jjevolved.ui.PickRow>, move kind: PickKind) {
+    // The graph stays as it is behind the list, so a check under way is dropped.
+    s.request += 1
+    s.is_checking = false
+    s.picker = jjevolved.ui.Picker.new(title, move rows)
+    s.mode = .Pick { pick: Pick { kind: move kind } }
+    s.report("", false)
+    s.fit_panes()
+    s.fit_pick()
+}
+
+fn State.on_pick_key(mut s: State, pick: Pick, code: u32, mods: u8, is_held: bool, now: u64) {
+    if s.is_busy { return }
+    let is_ctrl = (mods & terminal.MOD_CTRL) != 0
+    if code == terminal.KEY_DOWN || is_ctrl && code == 'n' { return s.step_pick(true) }
+    if code == terminal.KEY_UP || is_ctrl && code == 'p' { return s.step_pick(false) }
+    if code == terminal.KEY_PAGE_DOWN || code == terminal.KEY_PAGE_UP { return s.pick_view.page(if code == terminal.KEY_PAGE_DOWN { 1 } else { -1 }) }
+    if code == terminal.KEY_ENTER {
+        if !is_held && s.picker.selection() is .Some(id) { s.choose_row(pick, id, now) }
+        return
+    }
+    if pick.is_filtering {
+        if code == terminal.KEY_ESCAPE {
+            s.mode = .Pick { pick: Pick { kind: pick.kind.clone() } }
+            s.filter_picker("")
+            return
+        }
+        let _ = s.field.key(code, mods)
+        let text = s.field.text()
+        s.filter_picker(text)
+        return
+    }
+    if mods != 0 { return }
+    match code {
+        'j' => s.step_pick(true)
+        'k' => s.step_pick(false)
+        '/' => if pick.kind is .Actions {
+            s.field = jjevolved.ui.Field.line("")
+            s.mode = .Pick { pick: Pick { kind: pick.kind.clone(), is_filtering: true } }
+        }
+        _ if code == terminal.KEY_ESCAPE || code == 'h' || code == terminal.KEY_LEFT => {
+            s.browse()
+            s.report("", false)
+            s.return_to_diff()
+            s.refresh_if_wanted(now)
+        }
+        _ => {}
+    }
+}
+
+priv fn State.step_pick(mut s: State, is_down: bool) {
+    let before = s.picker.selection()
+    s.picker.step(is_down)
+    if s.picker.selection() != before { s.preview_target() }
+}
+
+/// Reads the change selected in a list of revisions for the preview below it. The preview behind the box gives way: only
+/// the newest diff is read, and closing the list asks for that one again.
+priv fn State.preview_target(mut s: State) {
+    let .Pick { pick: Pick { kind: .Revisions { targets }, .. } } = s.mode.clone() else { return }
+    let .Some(id) = s.picker.selection() else { return }
+    let .Some(revision) = targets.get_cloned(id) else { return }
+    s.diff_request += 1
+    s.waiting_diff = .None
+    s.pick_title = "Selection preview"
+    s.pick_view.set_content(jjevolved.preview.parse("${target_name(revision)}\n\n${commit_start(revision)}"), false)
+    s.effects.push(.Run(.Diff { request: s.diff_request, revision, path: .None, is_plain: true }))
+}
+
+/// Shows the diff that came, or why none did, in the preview of the list. False when no such list is open.
+fn State.show_target(mut s: State, title: str, diff: jjevolved.preview.Diff) -> bool {
+    if !s.is_listing_revisions() { return false }
+    s.pick_title = title.clone()
+    s.pick_view.set_content(diff.clone(), false)
+    true
+}
+
+fn State.is_listing_revisions(s: State) -> bool { s.mode is .Pick { pick: Pick { kind: .Revisions { .. }, .. } } }
+
+/// The rows inside a list's box below its source lines, for the list and then for its preview with a border. The original's
+/// list has 45% of them.
+priv fn pick_rows(s: State) -> (u16, u16) {
+    let (_, tall) = overlay_size(s)
+    // The border, the source lines and a blank row.
+    let room = if tall > 5 { tall - 5 } else { 1 }
+    let list = std.num.max(2, (room.to_u64() * 45 + 50) / 100).to_u16()
+    (list, if room > list + 2 { room - list } else { 2 })
+}
+
+fn State.fit_pick(mut s: State) {
+    let (outer, _) = overlay_size(s)
+    let (_, below) = pick_rows(s)
+    s.pick_view.resize(if outer > 4 { outer - 4 } else { 1 }, if below > 2 { below - 2 } else { 1 })
+}
+
+fn State.filter_picker(mut s: State, text: str) {
+    s.picker.filter(text)
+    s.report(if s.picker.is_empty() { "No matching actions. Edit the filter or press Escape to clear it." } else { "" }, false)
+}
+
+priv fn State.choose_row(mut s: State, pick: Pick, id: u64, now: u64) {
+    if pick.kind is .Revisions { targets } {
+        s.browse()
+        s.report("", false)
+        // Its preview was read in place of this one.
+        s.return_to_diff()
+        if targets.get_cloned(id) is .Some(target) { s.reveal(target, now) }
+        return
+    }
+    if id >= ACTIONS.len() { return }
+    let .Some(action) = ACTIONS[id].0 else { return }
+    // The menu stays until there is a review, which then goes back to it, or a reason why there is none.
+    if !(action is .Edit | .Abandon | .Undo) {
+        s.browse()
+        s.report("", false)
+    }
+    s.start_action(action, id, now)
+}
+
+/// Escape in what was opened from the menu: opens it again, on the same entry.
+fn State.reopen_menu(mut s: State, entry: u64) {
+    s.browse()
+    s.report("", false)
+    s.open_actions()
+    s.picker.select(entry)
+}
+
+/// The entry of the open menu that is being started.
+fn State.menu_entry(s: State) -> Option<u64> { if s.mode is .Pick { pick: Pick { kind: .Actions, .. } } { s.picker.selection() } else { .None } }
+
+/// Closing a box also closes a status or an error that the preview showed behind it.
+fn State.return_to_diff(mut s: State) {
+    s.leave_aside()
+    s.reload_diff()
+}
+
+fn State.leave_aside(mut s: State) { if s.aside == Aside.Status || s.aside == Aside.LastError { s.aside = Aside.None } }
+
+/// Says what is going on, until `end_announcement` puts back what was said before.
+fn State.announce(mut s: State, text: str) {
+    s.earlier = s.message.clone()
+    s.is_earlier_error = s.is_error
+    s.report(text, false)
+}
+
+fn State.end_announcement(mut s: State) {
+    if s.is_message_held { return }
+    s.message = s.earlier.clone()
+    s.is_error = s.is_earlier_error
+}
+
+priv fn State.start_action(mut s: State, action: Action, entry: u64, now: u64) {
+    let .Some(revision) = s.graph.snapshot.revisions.get_cloned(s.graph.selected) else { return }
+    match action {
+        .Describe => s.start_describe(.Some(entry))
+        .DescribeInEditor => s.edit_description()
+        // From here it is reviewed, unlike with its key.
+        .Edit => s.prepare(.Edit { revision })
+        .New => s.apply_now(.New { parent: revision }, "Creating child change…")
+        .Rebase => s.start_rebase()
+        .RebaseDescendants => s.start_rebase(true)
+        .Squash => s.start_form([])
+        .Abandon => s.start_abandon()
+        .Files => s.start_files()
+        .Status => s.show_status()
+        .Undo => s.start_undo()
+        .LoadMore => s.load_more(now)
+    }
+}
+
+/// `w`: what jj says about the working copy.
+fn State.show_status(mut s: State) {
+    if !s.is_preview_shown { s.toggle_preview() }
+    s.aside = Aside.Status
+    s.show("Working-copy status", jjevolved.preview.parse("Loading status…"), false)
+    s.ask_status()
+}
+
+fn State.ask_status(mut s: State) {
+    // It takes the place of a diff, whose reply is then an old one.
+    s.diff_request += 1
+    s.waiting_diff = .None
+    s.shown_change = ""
+    s.effects.push(.Run(.Status { request: s.diff_request }))
+}
+
+/// ^E: the last error, which the status row may have cut.
+fn State.show_last_error(mut s: State) {
+    if s.last_error.is_empty() {
+        s.report("No error has been reported.", false)
+        return
+    }
+    let text = s.last_error.clone()
+    s.open_aside(.LastError, "Last error", text)
+}
+
+/// Shows `text` in the preview instead of a diff.
+fn State.open_aside(mut s: State, aside: Aside, title: str, text: str) {
+    if !s.is_preview_shown { s.toggle_preview() }
+    s.diff_request += 1
+    s.waiting_diff = .None
+    s.shown_change = ""
+    s.aside = aside
+    s.show(title, jjevolved.preview.parse("${text.trim_end()}\n\nEsc or d returns to the diff."), false)
+}
+
+/// `[`, `]` and `@`: finds the parents, the children or the working copy, also outside what is loaded.
+fn State.start_navigation(mut s: State, direction: str) {
+    if s.is_busy || s.operation.is_empty() { return }
+    let expression = if direction == "working copy" { "@" } else {
+        let .Some(source) = s.graph.snapshot.revisions.get_cloned(s.graph.selected) else {
+            s.report("No $direction.", false)
+            return
+        }
+        "${if direction == "parent" { "parents" } else { "children" }}(${source.commit_id})"
+    }
+    s.begin(.Navigate)
+    s.direction = direction.clone()
+    s.announce("Finding revision…")
+    s.effects.push(.Run(.Navigate { request: s.request, expression, revset: s.revset.clone() }))
+}
+
+fn State.on_navigated(mut s: State, move targets: Vec<jjevolved.model.Revision>, included: Vec<str>, now: u64) {
+    if !s.is_busy || s.work != Work.Navigate { return }
+    s.is_busy = false
+    s.end_announcement()
+    if targets.is_empty() {
+        s.show_no_target()
+    } else if targets.len() == 1 {
+        s.reveal(targets[0], now)
+    } else {
+        let rows: Vec<jjevolved.ui.PickRow> = []
+        for i in 0..targets.len() {
+            let r = targets[i].clone()
+            let outside: str = if included.contains(r.commit_id) { "" } else { " + outside filter" }
+            rows.push(jjevolved.ui.PickRow { id: i, name: target_name(r), description: "${commit_start(r)}$outside" })
+        }
+        s.help = .None
+        s.open_picker("Choose ${s.direction}", move rows, .Revisions { targets: move targets })
+        s.preview_target()
+    }
+    s.refresh_if_wanted(now)
+}
+
+priv fn target_name(r: jjevolved.model.Revision) -> str {
+    let line = draw_first_line(r.description)
+    "${jjevolved.model.short_change_id(r)} ${if line.is_empty() { "(no description)" } else { line }}"
+}
+
+priv fn commit_start(r: jjevolved.model.Revision) -> str { r.commit_id[0..std.num.min(12, r.commit_id.len())].clone() }
+
+/// Says in the preview that there is no parent or child, until the next diff. Without a preview the status row says it.
+priv fn State.show_no_target(mut s: State) {
+    let text = "No ${s.direction}."
+    if !s.is_preview_shown { return s.report(text, false) }
+    s.diff_request += 1
+    s.waiting_diff = .None
+    s.shown_change = ""
+    s.aside = Aside.None
+    s.show("Navigation", jjevolved.preview.parse(move text), false)
+}
+
+fn draw_pick(s: State, mut v: tui.View<Msg>, pick: Pick) {
+    let (outer, tall) = overlay_size(s)
+    let width = if outer > 2 { outer - 2 } else { 1 }
+    let theme = s.theme
+    let lines = message_lines(s.message, width.to_u64())
+    let color = if s.is_error { theme.conflict } else { theme.muted }
+    draw_overlay(s, mut v, "pick", s.picker.title) { mut v =>
+        if s.graph.selection() is .Some(source) { draw_source_lines(mut v, source, false, theme, width) }
+        if s.is_listing_revisions() {
+            let (list, below) = pick_rows(s)
+            s.picker.draw(mut v, theme, width, list)
+            if tall >= 4 + list + below { draw_target(s, mut v, width, below) }
+            return
+        }
+        if pick.is_filtering {
+            v.row(width: .fixed(width), height: .fixed(1), gap: 0) { mut v =>
+                v.text("/ ", width: .fixed(2), height: .fixed(1), foreground: theme.accent)
+                s.field.draw(mut v, "pick-field", theme, if width > 2 { width - 2 } else { 1 }, 1, "Filter actions by name")
+            }
+        }
+        draw_message(mut v, lines, color, width)
+        let used = 5 + (if pick.is_filtering { 1u64 } else { 0u64 }) + (if lines.is_empty() { 0 } else { MESSAGE_ROWS })
+        if tall.to_u64() > used { s.picker.draw(mut v, theme, width, (tall.to_u64() - used).to_u16()) }
+    }
+}
+
+/// The change selected in the list, in `rows` rows with its border.
+priv fn draw_target(s: State, mut v: tui.View<Msg>, width: u16, rows: u16) {
+    if width < 3 { return }
+    let theme = s.theme
+    let title = " ${s.pick_title} "
+    let room = width.to_u64() - 3
+    let named = if title.len() <= room { title } else { "" }
+    let top = "┌─$named${std.text.repeat("─", room - named.len())}┐"
+    v.text(top, width: .fixed(width), height: .fixed(1), foreground: theme.border)
+    if rows > 2 {
+        v.row(width: .fixed(width), height: .fixed(rows - 2), gap: 0) { mut v =>
+            v.divider(axis: .Vertical, foreground: theme.border, border: .Single)
+            // Inside a box the text lies on the box's own background.
+            let inside = theme
+            inside.bg = theme.panel
+            s.pick_view.draw(mut v, inside)
+            v.divider(axis: .Vertical, foreground: theme.border, border: .Single)
+        }
+    }
+    v.text("└${std.text.repeat("─", width.to_u64() - 2)}┘", width: .fixed(width), height: .fixed(1), foreground: theme.border)
+}

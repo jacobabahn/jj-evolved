@@ -1,0 +1,186 @@
+/// The changed files listed under a revision in the graph.
+namespace jjevolved.revisions
+
+/// Files with one of them selected, some of them marked, and a filter on their paths. A filter hides rows but never
+/// drops marks.
+pub struct FileList {
+    priv files: Vec<jjevolved.model.ChangedFile> = []
+    /// Indexes into `files` of those the filter leaves.
+    priv shown: Vec<u64> = []
+    /// An index into `shown`.
+    priv at: u64 = 0
+    /// The first of `shown` on screen.
+    priv scroll: u64 = 0
+    priv marks: Set<str> = Set.new()
+    priv query: str = ""
+}
+
+/// What an action on files acts on, and how the screen names it: "3 selected" or "highlighted file".
+pub struct FileTargets { pub paths: Vec<str>, pub label: str }
+
+pub fn FileList.new() -> FileList { FileList {} }
+
+/// Replaces the files after a reload. The selection stays on its path if that is still there, and so do the marks. How
+/// many marked files are gone.
+pub fn FileList.set_files(mut l: FileList, move files: Vec<jjevolved.model.ChangedFile>) -> u64 {
+    let selected = l.selected_path()
+    let marks: Set<str> = Set.new()
+    for f in files { if l.marks.contains(f.path) { marks.insert(f.path.clone()) } }
+    let gone = l.marks.len() - marks.len()
+    l.marks = marks
+    l.files = move files
+    files_filter(mut l, selected)
+    gone
+}
+
+/// Shows only the files whose path contains `text`, whatever the case. Whether another file is selected now.
+pub fn FileList.set_filter(mut l: FileList, text: str) -> bool {
+    let selected = l.selected_path()
+    l.query = text.clone()
+    files_filter(mut l, selected)
+    l.selected_path() != selected
+}
+
+pub fn FileList.filter(l: FileList) -> str { l.query.clone() }
+
+/// Applies the filter and selects `path`, or else the first file shown.
+priv fn files_filter(mut l: FileList, path: Option<str>) {
+    let needle = jjevolved.ui.lower(l.query)
+    l.shown = []
+    l.at = 0
+    l.scroll = 0
+    for i in 0..l.files.len() {
+        if !jjevolved.ui.lower(l.files[i].path).contains(needle) { continue }
+        if path is .Some(p) && p == l.files[i].path { l.at = l.shown.len() }
+        l.shown.push(i)
+    }
+}
+
+/// The selected file, or none when none is shown.
+pub fn FileList.selected(l: FileList) -> Option<view jjevolved.model.ChangedFile> {
+    if l.at < l.shown.len() { l.files.get_view(l.shown[l.at]) } else { .None }
+}
+
+pub fn FileList.selected_path(l: FileList) -> Option<str> {
+    if l.at < l.shown.len() { .Some(l.files[l.shown[l.at]].path.clone()) } else { .None }
+}
+
+/// Moves by `delta` files, stopping at either end. Whether another file is selected now.
+pub fn FileList.move_by(mut l: FileList, delta: i64) -> bool {
+    if l.shown.is_empty() { return false }
+    let from = l.at
+    let last = l.shown.len() - 1
+    let by = std.i64.unsigned_abs(delta)
+    l.at = if delta < 0 { std.u64.saturating_sub(from, by) } else { std.num.min(last, from + by) }
+    l.at != from
+}
+
+/// Selects the file at place `at` among those shown, as a click does. Whether another one is selected now.
+pub fn FileList.select(mut l: FileList, at: u64) -> bool {
+    if at >= l.shown.len() || at == l.at { return false }
+    l.at = at
+    true
+}
+
+/// Marks the selected file, or takes its mark away.
+pub fn FileList.toggle_mark(mut l: FileList) {
+    let .Some(path) = l.selected_path() else { return }
+    let _ = if l.marks.contains(path) { l.marks.remove(path) } else { l.marks.insert(path) }
+}
+
+/// Takes every mark away. How many there were.
+pub fn FileList.clear_marks(mut l: FileList) -> u64 {
+    let count = l.marks.len()
+    l.marks = Set.new()
+    count
+}
+
+/// The marked paths in the list's order, also those the filter hides.
+pub fn FileList.marked(l: FileList) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in l.files { if l.marks.contains(f.path) { out.push(f.path.clone()) } }
+    out
+}
+
+/// The marked files if there are any, else the selected one.
+pub fn FileList.targets(l: FileList) -> Option<FileTargets> {
+    let marked = l.marked()
+    if !marked.is_empty() {
+        let label = "${marked.len()} selected"
+        return .Some(FileTargets { paths: marked, label })
+    }
+    let .Some(path) = l.selected_path() else { return .None }
+    let paths: Vec<str> = [path]
+    .Some(FileTargets { paths, label: "highlighted file" })
+}
+
+pub fn FileList.count(l: FileList) -> u64 { l.files.len() }
+pub fn FileList.shown_count(l: FileList) -> u64 { l.shown.len() }
+
+/// "3 of 10 files", for beside the filter.
+pub fn FileList.position_text(l: FileList) -> str {
+    "${l.shown.len()} of ${l.files.len()} ${if l.files.len() == 1 { "file" } else { "files" }}"
+}
+
+/// How many rows the list takes in a graph of `height` rows: at most a third, so the history around it stays in view.
+fn FileList.rows(l: FileList, height: u64) -> u64 {
+    std.num.min(std.num.max(1, l.shown.len()), std.num.max(3, height / 3))
+}
+
+/// Scrolls the least that brings the selection into `rows` rows.
+fn FileList.reveal(mut l: FileList, rows: u64) { l.scroll = files_scroll(l, rows) }
+
+priv fn files_scroll(l: FileList, rows: u64) -> u64 {
+    let least = std.u64.saturating_sub(l.at + 1, rows)
+    let most = std.num.min(l.at, std.u64.saturating_sub(l.shown.len(), rows))
+    std.num.max(least, std.num.min(l.scroll, most))
+}
+
+/// Draws row `row` of the `rows` the list takes, after the graph's `lane`. Clicking it sends `pick` with its place.
+fn FileList.draw_row<Msg>(
+    l: FileList, mut v: tui.View<Msg>, theme: jjevolved.ui.Theme, lane: str, row: u64, rows: u64, width: u16, pick: u64 -> Msg,
+) {
+    let has_bar = l.shown.len() > rows && width > 0
+    let text_width = if has_bar { width - 1 } else { width }
+    let scroll = files_scroll(l, rows)
+    let at = scroll + row
+    let is_file = at < l.shown.len()
+    let is_selected = is_file && at == l.at
+    v.row(tui.Box.fixed(width, 1)) { mut v =>
+        let first = v.decl.spans.len()
+        let line = v.open_rich(
+            width: .fixed(text_width), height: .fixed(1), background: if is_selected { theme.selected } else { theme.panel },
+        )
+        v.span("   ")
+        jjevolved.ui.graph_spans(mut v, lane, theme)
+        if is_file {
+            let f = l.files[l.shown[at]]
+            v.span(if is_selected { theme.cursor_bar() } else { " " }, foreground: theme.accent, bold: true)
+            v.span(if l.marks.contains(f.path) { "✓ " } else { "  " }, foreground: theme.accent, bold: true)
+            v.span(jjevolved.model.status_letter(f.status), foreground: status_color(f.status, theme), bold: true)
+            v.span(" ${jjevolved.repository.shown_path(f.path)}", foreground: theme.text, bold: is_selected && !theme.has_band())
+        } else {
+            let text = if l.files.is_empty() { "Empty change. No changed files." } else {
+                "No changed files match ${std.json.encode<str>(jjevolved.ui.clean(l.query))}."
+            }
+            v.span(text, foreground: theme.muted)
+        }
+        jjevolved.ui.cut_spans(mut v, first, text_width)
+        v.end_rich(move line)
+        if is_file { v.on_click(pick(at)) }
+        if has_bar {
+            let bar = jjevolved.ui.scrollbar_cells(rows, l.shown.len(), scroll)
+            v.text(bar[row], width: .fixed(1), height: .fixed(1), foreground: theme.border)
+        }
+    }
+}
+
+priv fn status_color(status: jjevolved.model.FileStatus, theme: jjevolved.ui.Theme) -> tui.Color {
+    match status {
+        .Added => theme.added
+        .Modified => theme.bookmark
+        .Removed => theme.conflict
+        .Renamed => theme.commit
+        .Copied => theme.commit
+    }
+}

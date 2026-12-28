@@ -1,0 +1,101 @@
+/// Searching the whole revset, also what the graph hasn't loaded.
+namespace jjevolved.revisions
+
+/// The candidates that `query` matches, whatever the case: in the description, a bookmark or a tag, or as the start of a
+/// change or commit ID. They come in the order of `graph`, and those outside it follow in jj's order. An empty query
+/// matches nothing.
+pub fn matching(
+    candidates: Vec<jjevolved.model.Revision>, bookmarks: Vec<jjevolved.model.Bookmark>, query: str, graph: Vec<jjevolved.model.Revision>,
+) -> Vec<jjevolved.model.Revision> {
+    if query.is_empty() { return [] }
+    let needle = jjevolved.ui.lower(query)
+    let targets: Set<str> = Set.new()
+    for b in bookmarks {
+        let name = if b.remote.is_empty() { b.name.clone() } else { "${b.name}@${b.remote}" }
+        if jjevolved.ui.lower(name).contains(needle) { for id in b.targets { targets.insert(id.clone()) } }
+    }
+    let rows: Map<str, u64> = Map.new()
+    for i in 0..graph.len() { rows.insert(graph[i].commit_id.clone(), i) }
+    // A candidate's index into `candidates` for every row of the graph that matches.
+    let inside: Vec<Option<u64>> = Vec.filled(graph.len(), .None)
+    let outside: Vec<u64> = []
+    for i in 0..candidates.len() {
+        let r = candidates[i]
+        let is_match = r.change_id.starts_with(needle) || r.commit_id.starts_with(needle) || targets.contains(r.commit_id)
+            || jjevolved.ui.lower(r.description).contains(needle) || jjevolved.ui.lower(r.bookmarks).contains(needle)
+            || jjevolved.ui.lower(r.tags).contains(needle)
+        if !is_match { continue }
+        if rows.lookup(r.commit_id) is .Some(row) { inside[row] = .Some(i) } else { outside.push(i) }
+    }
+    let out: Vec<jjevolved.model.Revision> = []
+    for i in inside { if i is .Some(at) { out.push(candidates[at].clone()) } }
+    for i in outside { out.push(candidates[i].clone()) }
+    out
+}
+
+/// The place in `matches` of the commit `selected`.
+priv fn match_place(matches: Vec<jjevolved.model.Revision>, selected: str) -> Option<u64> {
+    for i in 0..matches.len() { if matches[i].commit_id == selected { return .Some(i) } }
+    .None
+}
+
+/// The place of the match after the selected commit, or before it, going round at either end. From elsewhere it is the
+/// first match, or the last.
+pub fn next_match(matches: Vec<jjevolved.model.Revision>, selected: str, is_forward: bool) -> Option<u64> {
+    let n = matches.len()
+    if n == 0 { return .None }
+    let .Some(at) = match_place(matches, selected) else { return .Some(if is_forward { 0 } else { n - 1 }) }
+    .Some(if is_forward { (at + 1) % n } else { (at + n - 1) % n })
+}
+
+/// "2 of 7" on a match, else how many there are.
+pub fn search_position(query: str, matches: Vec<jjevolved.model.Revision>, selected: str) -> str {
+    let n = matches.len()
+    if n == 0 { return if query.is_empty() { "Type to search" } else { "No matches" } }
+    if match_place(matches, selected) is .Some(at) { return "${at + 1} of $n" }
+    if n == 1 { "1 match" } else { "$n matches" }
+}
+
+/// A revision and up to 39 of its parents and children, for showing one that is outside the revset.
+pub fn context_revset(commit_id: str) -> str {
+    "$commit_id | latest(parents($commit_id) | children($commit_id), 39)"
+}
+
+/// The commit IDs of `shown` that aren't in `included`, for `GraphView.set_navigation`.
+pub fn outside_revset(shown: Vec<jjevolved.model.Revision>, included: Vec<jjevolved.model.Revision>) -> Vec<str> {
+    let inside: Set<str> = Set.new()
+    for r in included { inside.insert(r.commit_id.clone()) }
+    let out: Vec<str> = []
+    for r in shown { if !inside.contains(r.commit_id) { out.push(r.commit_id.clone()) } }
+    out
+}
+
+/// How many destinations a search found.
+pub fn destination_count(n: u64) -> str {
+    if n == 0 { "No matching destinations. Edit the search or press Escape to clear it." } else if n == 1 { "1 destination" } else { "$n destinations" }
+}
+
+/// What to say about a search that jj resolved to `resolution` and whose text matches `n` revisions, and the revision it
+/// names, which is listed first. Several are never offered as one destination, and neither is `source`, which moves.
+pub fn destination_text(
+    query: str, resolution: jjevolved.model.Resolution, n: u64, source: str,
+) -> (Option<jjevolved.model.Revision>, str) {
+    match resolution {
+        .One { revision } => {
+            if revision.commit_id == source {
+                return (.None, "That is the change being moved. ${if n > 0 { destination_count(n) } else { "Choose another destination." }}")
+            }
+            let first = revision.description.split("\n")[0].trim().clone()
+            let about = if first.is_empty() { "(no description)" } else { jjevolved.ui.clean(first) }
+            (.Some(revision.clone()), "Resolves to ${jjevolved.model.short_change_id(revision)} $about, listed first")
+        }
+        .Several { count, has_more } => {
+            let several = "$count${if has_more { "+" } else { "" }} revisions"
+            if n > 0 { return (.None, "${destination_count(n)} by text; as a revset it names $several, not one") }
+            // The search is on screen just above.
+            let shown = if query.len() > 24 { "…" } else { query }
+            (.None, "Resolves to $several, but a destination must be one. Narrow it, for example with latest($shown).")
+        }
+        .Nothing { message } => (.None, if n > 0 { destination_count(n) } else { "No matching destinations. $message" })
+    }
+}

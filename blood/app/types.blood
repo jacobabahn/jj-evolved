@@ -1,0 +1,407 @@
+/// What the app knows, what happens to it, and what it asks the run loop to do.
+namespace jjevolved.app
+
+/// How many more revisions one press loads, and how many the first page has.
+pub const PAGE: u64 = 200
+pub const SECOND: u64 = 1_000_000_000
+/// How often to look for changes made elsewhere. Reading the operation ID is cheap, so this doesn't snapshot.
+pub const CHECK_NS: u64 = 2 * SECOND
+/// How often a check snapshots the working copy too, to notice edited files.
+pub const SNAPSHOT_NS: u64 = 30 * SECOND
+
+/// What widgets send.
+@derive(Copy, Eq)
+pub enum Msg {
+    SelectRevision { at: u64 }
+    /// `at` counts the changed files shown under the selected revision.
+    SelectFile { at: u64 }
+}
+
+@derive(Copy, Eq)
+pub enum Pane { Revisions, Preview }
+
+/// Work for the background tasks. Every job's reply carries its `request` back; an older reply is dropped.
+pub enum Job {
+    /// Snapshots the working copy and reads `limit` revisions of `revset`, or of the configured revset when none.
+    Load { request: u64, revset: Option<str>, limit: u64, keep: Kept }
+    /// Loads only if the current operation isn't `seen`. Looks at the working copy's files too when `snapshot`.
+    Check { request: u64, revset: str, limit: u64, seen: str, snapshot: bool, keep: Kept }
+    /// Reads every revision of `revset`, to search in.
+    Candidates { request: u64, revset: str }
+    /// Reads `revision` and those around it, which `revset` lacks.
+    Reveal { request: u64, revision: jjevolved.model.Revision, revset: str }
+    /// Looks up which revisions `query` names in jj.
+    Resolve { request: u64, query: str }
+    /// Reads the tags and aliases to complete a revset with. They are good whenever they come.
+    Symbols
+    /// Makes sure `revision` is still current before its description is edited.
+    Confirm { request: u64, revision: jjevolved.model.Revision }
+    /// Reads and parses a diff, of one file when there is a `path`. A plain one has only the description above it.
+    Diff { request: u64, revision: jjevolved.model.Revision, path: Option<str>, is_plain: bool = false }
+    /// Reads which files `revision` changes.
+    Files { request: u64, revision: jjevolved.model.Revision }
+    /// Reads what `jj status` prints.
+    Status { request: u64 }
+    /// Reads the revisions of `expression`, and which of them `revset` has.
+    Navigate { request: u64, expression: str, revset: str }
+    /// Reads what the squash form `form` asked for. Answered by `FormAnswered`, whatever happens.
+    Form { form: u64, ask: jjevolved.history.FormAction }
+    /// Reads which revisions move along when `revision` is rebased with its descendants.
+    Scope { request: u64, revision: jjevolved.model.Revision }
+    /// Works out what `action` would do. Runs behind the loads and checks, so none of them is snapshotting once it is done.
+    Prepare { request: u64, action: jjevolved.model.Mutation }
+    /// The same for undoing the latest operation.
+    PrepareUndo { request: u64 }
+}
+
+pub enum Reply {
+    /// Without `bookmarks` they follow as `Bookmarked`, so that the first graph needn't wait for them.
+    Loaded { request: u64, revset: str, limit: u64, operation: str, snapshot: jjevolved.model.Snapshot, bookmarks: Option<Vec<jjevolved.model.Bookmark>> = .None, found: Found = Found {} }
+    Bookmarked { request: u64, bookmarks: Vec<jjevolved.model.Bookmark> }
+    StatusRead { request: u64, text: str, is_error: bool }
+    Navigated { request: u64, targets: Vec<jjevolved.model.Revision>, included: Vec<str> }
+    CandidatesRead { request: u64, revisions: Vec<jjevolved.model.Revision> }
+    Revealed { request: u64, around: Around }
+    Resolved { request: u64, resolution: jjevolved.model.Resolution }
+    /// None when they couldn't be read.
+    SymbolsRead { symbols: Option<jjevolved.model.RevsetSymbols> }
+    /// A check found nothing new.
+    Unchanged { request: u64 }
+    /// A load, check or confirmation failed.
+    Failed { request: u64, message: str }
+    Confirmed { request: u64, revision: jjevolved.model.Revision, reviewed: str }
+    Diffed { request: u64, commit_id: str, diff: jjevolved.preview.Diff }
+    DiffFailed { request: u64, message: str }
+    Filed { request: u64, revision: jjevolved.model.Revision, files: Vec<jjevolved.model.ChangedFile> }
+    FilesFailed { request: u64, message: str }
+    FormAnswered { form: u64, request: u64, answer: FormAnswer }
+    Scoped { request: u64, scope: Vec<jjevolved.model.Revision> }
+    Prepared { request: u64, prepared: jjevolved.model.PreparedMutation }
+    /// The write is over. It has no `request`: there is only ever one, and its end is never old news.
+    Written { failure: Option<jjevolved.model.ApplyError>, applied: jjevolved.model.Applied = jjevolved.model.Applied {} }
+}
+
+/// What a load has to read again besides the revset, so that a search and a temporary view outlast it.
+pub struct Kept {
+    pub has_search: bool = false
+    /// The revision selected in a temporary view.
+    pub around: Option<jjevolved.model.Revision> = .None
+}
+
+/// What it read for that: all revisions of the revset, and the temporary view if its revision still exists.
+pub struct Found {
+    pub candidates: Vec<jjevolved.model.Revision> = []
+    pub around: Option<Around> = .None
+}
+
+/// A temporary view: `revision` with some of its parents and children, and the commit IDs of those outside the revset.
+pub struct Around {
+    pub revision: jjevolved.model.Revision
+    pub snapshot: jjevolved.model.Snapshot
+    pub outside: Vec<str>
+}
+
+/// The graph as it was, to go back to.
+pub struct SavedView {
+    pub snapshot: jjevolved.model.Snapshot
+    pub place: jjevolved.revisions.Place
+    pub outside: Vec<str>
+}
+
+/// The search that applies, with its matches in the graph's order. Without one the query is empty.
+pub struct Search {
+    pub query: str = ""
+    pub matches: Vec<jjevolved.model.Revision> = []
+}
+
+/// What Escape puts back while a search is typed.
+pub struct BeforeSearch {
+    pub view: SavedView
+    pub search: Search
+    pub revset_view: Option<SavedView>
+}
+
+/// Choosing a destination from a list of all revisions, for the rebase or squash `choice`.
+pub struct Destinations {
+    pub choice: Choice
+    /// Whether the search in `State.field` has the keys.
+    pub is_typing: bool = true
+    /// Whether jj is still to say what the search names. An Enter that comes before is kept until it has.
+    pub is_resolving: bool = false
+    pub accepts: bool = false
+}
+
+/// What `State` asks of the run loop, in order.
+pub enum Effect {
+    Run { job: Job }
+    /// Give the terminal to the description editor, then call `State.on_edited`.
+    Edit { revision: jjevolved.model.Revision, reviewed: str }
+    /// Change the repository. Answered once by `Reply.Written`, which nothing cancels.
+    Write { prepared: jjevolved.model.PreparedMutation }
+    /// Ask the fetch or push that runs to stop. `Reply.Written` still comes, and says how it ended.
+    Cancel
+    Quit
+}
+
+/// Choosing where a rebase or squash goes. A squash moves only the source, into the destination: it has no scope and no
+/// target. Choosing "between" picks `after` first and then `before`; each stays while the other is
+/// picked again.
+pub struct Choice {
+    pub source: jjevolved.model.Revision
+    pub is_squash: bool = false
+    /// The source and its descendants. Empty for a squash.
+    pub scope: Vec<jjevolved.model.Revision>
+    pub descendants: bool = false
+    pub target: jjevolved.model.RebaseTarget = jjevolved.model.RebaseTarget.Onto
+    pub is_second: bool = false
+    pub after: Option<jjevolved.model.Revision> = .None
+    pub before: Option<jjevolved.model.Revision> = .None
+}
+
+/// Reading what an action would do, before applying it.
+pub struct Review {
+    pub action: jjevolved.model.Mutation
+    /// What Enter applies. None when it was used, or may be out of date: then only a new preview can be applied.
+    pub prepared: Option<jjevolved.model.PreparedMutation>
+    /// When it was first drawn, or until then when it was made.
+    pub shown_ns: u64
+    pub is_drawn: bool = false
+    /// Where Escape goes back to; none closes the review.
+    pub back: Option<Choice> = .None
+    /// The entry of the action menu it was started from, which Escape opens again.
+    pub menu: Option<u64> = .None
+    /// Shown in the overlay in place of the message line.
+    pub message: str = ""
+    pub is_error: bool = false
+}
+
+/// Writing the description of `revision` in `State.editor`.
+pub struct Describe {
+    pub revision: jjevolved.model.Revision
+    /// Escape was pressed on changed text, and presses again to drop it.
+    pub is_discarding: bool = false
+    /// The entry of the action menu it was started from, which Escape opens again.
+    pub menu: Option<u64> = .None
+}
+
+/// Looking through the files `revision` changes, listed under it in the graph.
+pub struct Files {
+    pub revision: jjevolved.model.Revision
+    /// While a filter is typed in `State.field`: the filter from before, which Escape puts back.
+    pub typing: Option<str> = .None
+}
+
+/// What the preview shows: a change's diff, or that of one file in it.
+pub struct DiffTarget {
+    pub revision: jjevolved.model.Revision
+    pub path: Option<str> = .None
+}
+
+/// What the preview shows instead of a diff, until the user goes somewhere.
+@derive(Copy, Eq)
+pub enum Aside { None, Status, LastError, Report }
+
+/// What a list is for.
+pub enum PickKind {
+    /// The action menu for the selected change.
+    Actions
+    /// Which of several `targets` to go to.
+    Revisions { targets: Vec<jjevolved.model.Revision> }
+}
+
+/// Choosing from `State.picker`.
+pub struct Pick {
+    pub kind: PickKind
+    /// Whether a filter is typed in `State.field`.
+    pub is_filtering: bool = false
+}
+
+pub enum Mode {
+    Browse
+    Pick { pick: Pick }
+    Files { files: Files }
+    Describe { describe: Describe }
+    Form { form: OpenForm }
+    Choose { choice: Choice }
+    Destinations { list: Destinations }
+    Review { review: Review }
+    /// A search is typed in `State.field`.
+    Search
+    /// A revset is typed in `State.field`.
+    Revset
+}
+
+pub struct State {
+    pub root: str
+    /// Empty until the first load says what it is.
+    pub revset: str = ""
+    pub limit: u64 = PAGE
+    pub graph: jjevolved.revisions.GraphView
+    pub preview: jjevolved.preview.PreviewView
+    pub preview_title: str = "Change preview"
+    pub is_path_title: bool = false
+    pub aside: Aside = Aside.None
+    /// What the last fetch or push did, as the status row shows it.
+    pub remote_report: str = ""
+    /// What the write that is being followed by a refresh did.
+    pub applied: jjevolved.model.Applied = jjevolved.model.Applied {}
+    /// Whether the running fetch or push was asked to stop.
+    pub is_cancelling: bool = false
+    /// The last error in full, for ^E.
+    pub last_error: str = ""
+    /// The bookmarks as last read, and the load they belong to.
+    pub bookmarks: Vec<jjevolved.model.Bookmark> = []
+    pub loaded_request: u64 = 0
+    pub picker: jjevolved.ui.Picker
+    /// The change selected in a list of revisions, below the list.
+    pub pick_view: jjevolved.preview.PreviewView
+    pub pick_title: str = ""
+    /// The message from before what is announced now.
+    pub earlier: str = ""
+    pub is_earlier_error: bool = false
+    /// What is being navigated to, in words: "parent".
+    pub direction: str = ""
+    /// Whether the rebase being started takes the descendants along.
+    pub wants_descendants: bool = false
+    pub search: Search = Search {}
+    /// The revisions that a search or a list of destinations looks through, while either is open.
+    pub candidates: Vec<jjevolved.model.Revision> = []
+    /// Keys pressed while those are read, which are for the field that opens then: code, modifiers and whether it was held.
+    pub typed_ahead: Vec<(u32, u8, bool)> = []
+    pub before_search: Option<BeforeSearch> = .None
+    /// When to act on what was typed last, once no more is.
+    pub search_at_ns: Option<u64> = .None
+    /// The request that a revision outside the graph was asked for with, until it is answered.
+    pub reveal_request: Option<u64> = .None
+    /// The revset's graph while a temporary view is shown in its place.
+    pub revset_view: Option<SavedView> = .None
+    /// The commit IDs shown that are outside the revset.
+    pub outside: Vec<str> = []
+    /// Whether the load under way keeps the search and the temporary view.
+    pub is_view_kept: bool = false
+    /// The destinations in the list, as `picker` has them.
+    pub listed: Vec<jjevolved.model.Revision> = []
+    /// The configured revset, once known, and whether the load under way asks for it.
+    pub default_revset: Option<str> = .None
+    pub asks_default: bool = false
+    /// Revsets applied before, the latest first.
+    pub recent: Vec<str> = []
+    pub completions: jjevolved.revisions.Completions
+    /// Whether the revset prompt still has what it opened with, which typing replaces.
+    pub is_prefilled: bool = false
+    pub mode: Mode = .Browse
+    pub review_view: jjevolved.history.ReviewView
+    pub editor: jjevolved.history.Editor
+    pub form: jjevolved.history.SquashForm
+    pub form_work: FormWork = FormWork {}
+    /// The one-line field in the status row.
+    pub field: jjevolved.ui.Field
+    /// When Enter last came, in any mode.
+    pub last_enter_ns: Option<u64> = .None
+    pub focus: Pane = Pane.Revisions
+    pub is_preview_shown: bool = true
+    /// The help overlay's first row, or none while it's closed.
+    pub help: Option<u64> = .None
+    pub message: str = "Loading history…"
+    pub is_error: bool = false
+    /// A load, a refresh the user asked for or an edit is under way. Another one waits its turn: its key does nothing.
+    pub is_busy: bool = false
+    pub is_checking: bool = false
+    /// The latest history request and the latest diff request. Replies to older ones are dropped.
+    pub request: u64 = 0
+    pub diff_request: u64 = 0
+    /// The latest request for a change's files, and whether its answer is still to come.
+    pub files_request: u64 = 0
+    pub is_reading_files: bool = false
+    /// The operation the graph shows.
+    pub operation: str = ""
+    /// The last failure of an automatic check, so the same one is reported once.
+    pub check_error: str = ""
+    /// Reported once the refresh after an edit is done, so the refresh doesn't hide it.
+    pub edit_error: str = ""
+    pub last_snapshot_ns: u64 = 0
+    pub last_input_ns: u64 = 0
+    /// Input after a quiet spell: the user may have edited files elsewhere, so the next check snapshots.
+    pub wants_snapshot: bool = false
+    /// The terminal got the focus back while a refresh couldn't start.
+    pub wants_refresh: bool = false
+    /// What `is_busy` stands for.
+    pub work: Work = Work.Silent
+    /// The change the preview shows, with the path of a single file, or empty when it shows no change's diff.
+    pub shown_change: str = ""
+    /// When the user last selected another revision.
+    pub last_move_ns: Option<u64> = .None
+    /// A diff to ask for at `diff_at_ns`, unless another one is wanted by then.
+    pub waiting_diff: Option<DiffTarget> = .None
+    pub diff_at_ns: u64 = 0
+    /// The diffs read lately, oldest first.
+    pub diffs: Vec<CachedDiff> = []
+    /// The change whose rebase scope is being read.
+    pub source: Option<jjevolved.model.Revision> = .None
+    /// What is being written, from prepare's reply until the write ends.
+    pub writing: Option<jjevolved.model.Mutation> = .None
+    /// What was written, until the refresh after it says so.
+    pub written: Option<jjevolved.model.Mutation> = .None
+    /// Whether that changed files in the working copy, as far as the review knew.
+    pub written_files: bool = false
+    /// How the last write failed, until that has been drawn. Quitting before then must not lose it.
+    pub unseen_failure: str = ""
+    /// The message says how a write failed. Only a key replaces it, not a refresh or a returning focus.
+    pub is_message_held: bool = false
+    /// What the screen says about a slow paste, and the message it covers.
+    pub paste_note: str = ""
+    pub under_paste: str = ""
+    pub is_error_under_paste: bool = false
+    /// What the revset prompt last asked jj for. An error in it is about this text, not about what was typed since.
+    pub asked_revset: str = ""
+    /// The operation the last write was reviewed at.
+    pub reviewed_operation: str = ""
+    pub cols: u16
+    pub rows: u16
+    pub colors: jjevolved.ui.TerminalColors = jjevolved.ui.TerminalColors {}
+    pub theme: jjevolved.ui.Theme
+    pub effects: Vec<Effect> = []
+}
+
+pub fn State.new(root: str, cols: u16, rows: u16, now: u64) -> State {
+    let nothing = jjevolved.model.Revision {
+        commit_id: "", change_id: "", change_prefix: "", description: "", author: "", bookmarks: "", tags: "", parents: []
+        is_working_copy: false, has_conflict: false
+    }
+    State {
+        root: root.clone(), graph: jjevolved.revisions.GraphView.new(), preview: jjevolved.preview.PreviewView.new()
+        review_view: jjevolved.history.ReviewView.new(), editor: jjevolved.history.Editor.new(""), field: jjevolved.ui.Field.line(""), picker: jjevolved.ui.Picker.new("", [])
+        pick_view: jjevolved.preview.PreviewView.new()
+        form: jjevolved.history.SquashForm.new(nothing, [])
+        completions: jjevolved.revisions.Completions.new("", [])
+        cols, rows, theme: jjevolved.ui.Theme.terminal(), last_snapshot_ns: now, last_input_ns: now
+    }
+}
+
+/// The rows that say what is being chosen, between the header and the panes.
+pub fn State.hint_rows(s: State) -> u16 { if s.mode is .Choose { .. } | .Destinations { .. } && s.rows > 7 { 2 } else { 0 } }
+
+/// The row that names a temporary view, above what is being chosen.
+pub fn State.view_rows(s: State) -> u16 { if s.revset_view.is_some() && s.rows > 9 { 1 } else { 0 } }
+
+/// The rows of shortcuts: two while browsing, one while something else has the keys.
+pub fn State.footer_rows(s: State) -> u16 { if s.help.is_none() && s.is_live() { 2 } else { 1 } }
+
+/// The two panes in the rows left between the header and the shortcuts. Without room for those, the panes have it all.
+pub fn State.panes(s: State) -> jjevolved.ui.Panes {
+    let p = jjevolved.ui.Panes {
+        width: s.cols, height: if s.rows > 5 { s.rows - 2 - s.view_rows() - s.hint_rows() - s.footer_rows() } else { s.rows }
+        left_title: s.graph_title(), is_choosing: s.choice().is_some()
+        right_title: ""
+        is_right_shown: s.is_preview_shown, is_right_focused: s.focus == Pane.Preview
+    }
+    // Unlike the other titles, what is being chosen is cut rather than left out.
+    let focused: str = if s.focus == Pane.Preview { " (focused)" } else { "" }
+    // Of a path, the end says more than the start.
+    p.right_title = if s.is_path_title {
+        let room = p.right_width().to_u64().saturating_sub(5 + focused.len())
+        "${ui.tokens.fit(jjevolved.repository.shown_path(s.preview_title), room, ui.tokens.Cut.Left)}$focused"
+    } else { "${s.preview_title}$focused" }
+    if p.is_choosing || s.mode is .Files { .. } { p.left_title = ui.tokens.fit(p.left_title, p.left_width().to_u64().saturating_sub(4), ui.tokens.Cut.Right) }
+    p
+}

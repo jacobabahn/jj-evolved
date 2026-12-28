@@ -1,0 +1,541 @@
+/// Rebasing and undoing: choosing a destination, reviewing what would happen, and applying it once.
+namespace jjevolved.app
+
+/// How long a review must have been on screen before Enter applies it.
+const REVIEW_NS: u64 = 500_000_000
+/// An Enter this soon after another may be the same one held down, unless the terminal said that it was let go: many
+/// report a held key as new presses, the first after up to 660 ms by default. With `REVIEW_NS` this keeps an Enter that
+/// is held from choosing a destination through from changing the repository.
+const ENTER_UP_NS: u64 = 800_000_000
+
+/// Whether nothing is being chosen, reviewed or written. Only then does the app refresh by itself.
+pub fn State.is_browsing(s: State) -> bool { s.mode is .Browse }
+
+/// Whether the app refreshes by itself: while browsing revisions or files.
+pub fn State.is_live(s: State) -> bool { s.mode is .Browse | .Files { .. } }
+
+/// Whether a box over the panes has the keys and the mouse.
+fn State.is_covered(s: State) -> bool { s.mode is .Review { .. } | .Describe { .. } | .Pick { .. } | .Form { .. } | .Destinations { .. } | .Revset }
+
+/// `r`: reads what would move along, then lets the user choose where to.
+fn State.start_rebase(mut s: State, descendants: bool = false) {
+    let .Some(revision) = s.graph.snapshot.revisions.get_cloned(s.graph.selected) else { return }
+    s.wants_descendants = descendants
+    s.begin(.Scope)
+    s.report("Loading rebase scope…", false)
+    s.source = .Some(revision.clone())
+    s.effects.push(.Run(.Scope { request: s.request, revision }))
+}
+
+/// `S`: lets the user choose what to squash the selected change into.
+fn State.start_squash(mut s: State) {
+    let .Some(source) = s.graph.snapshot.revisions.get_cloned(s.graph.selected) else { return }
+    // The graph stays as it is while choosing, so a check under way is dropped.
+    s.request += 1
+    s.is_checking = false
+    s.choose(Choice { source, is_squash: true, scope: [] })
+}
+
+/// `a`: works out what abandoning the selected change would do.
+fn State.start_abandon(mut s: State) {
+    if s.graph.snapshot.revisions.get_cloned(s.graph.selected) is .Some(revision) { s.prepare(.Abandon { revision }) }
+}
+
+/// `u`: works out what undoing the latest operation would do.
+fn State.start_undo(mut s: State) {
+    s.begin(.Prepare)
+    s.report("Loading latest operation…", false)
+    s.effects.push(.Run(.PrepareUndo { request: s.request }))
+}
+
+fn State.prepare(mut s: State, action: jjevolved.model.Mutation) {
+    s.begin(.Prepare)
+    s.report("Preparing operation preview…", false)
+    s.effects.push(.Run(.Prepare { request: s.request, action: action.clone() }))
+}
+
+/// Applies `action` without a review, as `n` and `e` do. It is prepared and checked like any other.
+fn State.apply_now(mut s: State, action: jjevolved.model.Mutation, message: str) {
+    if s.is_busy || s.operation.is_empty() { return }
+    s.begin(.PrepareNow)
+    s.report(message, false)
+    s.effects.push(.Run(.Prepare { request: s.request, action: action.clone() }))
+}
+
+/// Goes to choosing with `choice`, whether it is new or was left for a review.
+fn State.choose(mut s: State, choice: Choice) {
+    s.mode = .Choose { choice: choice.clone() }
+    s.focus = Pane.Revisions
+    s.report("", false)
+    s.mark(choice)
+    s.fit_panes()
+}
+
+fn State.mark(mut s: State, choice: Choice) {
+    let moving: Vec<str> = []
+    if choice.descendants {
+        for r in choice.scope { moving.push(r.commit_id.clone()) }
+    } else {
+        moving.push(choice.source.commit_id.clone())
+    }
+    s.graph.mark(choice.source.commit_id, moving)
+}
+
+/// Leaves choosing or reviewing without doing anything.
+fn State.browse(mut s: State) {
+    s.mode = .Browse
+    s.graph.unmark()
+    s.fit_panes()
+}
+
+/// The panes have more or fewer rows in another mode.
+fn State.fit_panes(mut s: State) {
+    let height = s.rows_inside()
+    s.graph.reveal(height)
+    s.fit_preview()
+    s.fit_review()
+}
+
+fn State.reload_diff(mut s: State) {
+    s.load_diff(true)
+    s.ask_waiting_diff()
+}
+
+/// The rows of source lines and of message lines in the review overlay, above what it scrolls.
+pub fn State.review_heading_rows(s: State) -> (u16, u16) {
+    let .Review { review } = s.mode else { return (0, 0) }
+    (if review.action is .Rebase { .. } | .Squash { .. } | .Edit { .. } | .Abandon { .. } { 2 } else { 0 }, if review.message.is_empty() { 0 } else { 2 })
+}
+
+fn State.fit_review(mut s: State) {
+    let (width, height) = overlay_size(s)
+    let (source, message) = s.review_heading_rows()
+    // The border, and a blank row above and below.
+    let used = 4 + source + message
+    s.review_view.resize(if width > 2 { width - 2 } else { 1 }, if height > used { height - used } else { 1 })
+}
+
+fn State.on_scoped(mut s: State, move scope: Vec<jjevolved.model.Revision>) {
+    s.is_busy = false
+    let .Some(source) = std.mem.replace(mut s.source, .None) else { return }
+    s.help = .None
+    s.choose(Choice { source, scope: move scope, descendants: s.wants_descendants })
+}
+
+fn State.on_prepared(mut s: State, move prepared: jjevolved.model.PreparedMutation, now: u64) {
+    let is_now = s.work == Work.PrepareNow
+    // One with a caution stops for a review, though it was to be applied at once.
+    if s.is_busy && is_now && prepared.caution.is_none() {
+        s.write(move prepared)
+        return
+    }
+    if !s.is_busy || s.work != Work.Prepare && !is_now { return }
+    s.is_busy = false
+    s.help = .None
+    let back: Option<Choice> = match s.mode {
+        .Browse | .Describe { .. } | .Files { .. } | .Pick { .. } | .Form { .. } | .Search | .Revset => .None
+        .Choose { choice } => .Some(choice.clone())
+        .Destinations { list } => .Some(list.choice.clone())
+        .Review { review } => review.back.clone()
+    }
+    let menu = if s.mode is .Review { review } { review.menu } else { s.menu_entry() }
+    s.review_view.set_prefixes(s.graph.snapshot.revisions)
+    s.review_view.set_content(prepared)
+    s.report("", false)
+    s.mode = .Review { review: Review { action: prepared.action.clone(), prepared: .Some(move prepared), shown_ns: now, back, menu } }
+    s.report("", false)
+    s.fit_panes()
+}
+
+/// Reading the scope or preparing failed, so nothing was changed.
+fn State.on_not_prepared(mut s: State, message: str) {
+    s.source = .None
+    if s.mode is .Review { review } {
+        if review.back is .Some(choice) { s.choose(choice.clone()) } else {
+            let stale = review.clone()
+            stale.prepared = .None
+            s.mode = .Review { review: stale }
+        }
+    }
+    s.report(message, true)
+}
+
+fn State.on_choose_key(mut s: State, choice: Choice, code: u32, now: u64) {
+    let c = choice.clone()
+    match code {
+        'p' => s.toggle_preview()
+        _ if code == terminal.KEY_PAGE_DOWN => s.preview.page(1)
+        _ if code == terminal.KEY_PAGE_UP => s.preview.page(-1)
+        _ if s.is_busy => {}
+        'j' => s.move_by(1, now)
+        'k' => s.move_by(-1, now)
+        '/' => s.start_destinations()
+        'm' if !c.is_squash => {
+            c.target = next_target(c.target)
+            c.is_second = false
+            s.mode = .Choose { choice: c }
+        }
+        _ if code == terminal.KEY_TAB && !c.is_squash => {
+            c.descendants = !c.descendants
+            s.mark(c)
+            s.mode = .Choose { choice: c }
+        }
+        _ if code == terminal.KEY_ESCAPE && c.is_second => {
+            c.is_second = false
+            if c.after is .Some(revision) { s.go_to(revision.commit_id, now) }
+            s.mode = .Choose { choice: c }
+        }
+        _ if code == terminal.KEY_ESCAPE => {
+            s.browse()
+            s.report("Cancelled.", false)
+            s.return_to_diff()
+            s.refresh_if_wanted(now)
+        }
+        _ if code == terminal.KEY_ENTER => s.choose_destination(move c, now)
+        _ => {}
+    }
+}
+
+priv fn next_target(target: jjevolved.model.RebaseTarget) -> jjevolved.model.RebaseTarget {
+    match target {
+        .Onto => .Before
+        .Before => .After
+        .After => .Between
+        .Between => .Onto
+    }
+}
+
+/// Whether `revision` is among what moves, so that nothing can go onto, before or after it.
+pub fn Choice.moves(c: Choice, revision: jjevolved.model.Revision) -> bool {
+    if c.source.commit_id == revision.commit_id { return true }
+    c.descendants && c.scope.any({ r => r.commit_id == revision.commit_id })
+}
+
+fn State.choose_destination(mut s: State, move c: Choice, now: u64) {
+    let picked = s.graph.snapshot.revisions.get_cloned(s.graph.selected)
+    let .Some(destination) = picked else {
+        s.report("Choose another destination.", true)
+        return
+    }
+    if c.moves(destination) {
+        s.report("Choose another destination.", true)
+        return
+    }
+    if c.is_squash {
+        s.prepare(.Squash { squash: jjevolved.model.Squash { revision: c.source.clone(), destination } })
+        return
+    }
+    if !(c.target is .Between) {
+        s.prepare(.Rebase { rebase: jjevolved.model.Rebase { revision: c.source.clone(), destination, descendants: c.descendants, target: c.target } })
+        return
+    }
+    if !c.is_second {
+        c.after = .Some(destination)
+        c.is_second = true
+        s.report("", false)
+        if c.before is .Some(revision) { s.go_to(revision.commit_id, now) }
+        s.mode = .Choose { choice: c }
+        return
+    }
+    let .Some(after) = c.after.clone() else { return }
+    // Tab may have added it since.
+    if c.moves(after) {
+        c.is_second = false
+        c.after = .None
+        s.mode = .Choose { choice: c }
+        s.report("The first revision would move too. Choose another one.", true)
+        return
+    }
+    c.before = .Some(destination.clone())
+    s.mode = .Choose { choice: c.clone() }
+    s.prepare(.Rebase { rebase: jjevolved.model.Rebase {
+        revision: c.source.clone(), destination: after, descendants: c.descendants, target: c.target, insert_before: .Some(destination)
+    } })
+}
+
+/// Selects the revision with this commit if it is loaded.
+fn State.go_to(mut s: State, commit_id: str, now: u64) {
+    let before = s.graph.selected
+    let height = s.rows_inside()
+    if s.graph.snapshot.revisions.find_index({ r => r.commit_id == commit_id }) is .Some(at) { s.graph.select(at, height) }
+    s.arrive(before, now)
+}
+
+/// Shows the diff of where the user went, also when that was selected already but the preview shows something else.
+fn State.arrive(mut s: State, before: u64, now: u64) {
+    if s.graph.selected == before && s.shown_change.is_empty() {
+        s.aside = Aside.None
+        s.reload_diff()
+    } else { s.follow_selection(before, now) }
+}
+
+/// `is_repeat` is true when Enter was already down, or was a moment ago.
+fn State.on_review_key(mut s: State, review: Review, code: u32, is_repeat: bool, now: u64) {
+    if s.is_busy { return }
+    match code {
+        'p' => s.prepare(review.action)
+        _ if code == terminal.KEY_PAGE_DOWN => s.review_view.page(1)
+        _ if code == terminal.KEY_PAGE_UP => s.review_view.page(-1)
+        _ if code == terminal.KEY_ESCAPE => {
+            if review.back is .Some(choice) { s.choose(choice.clone()) }
+            else if review.menu is .Some(entry) { return s.reopen_menu(entry) }
+            else {
+                s.browse()
+                s.report("", false)
+                s.refresh_if_wanted(now)
+            }
+            s.return_to_diff()
+        }
+        _ if code == terminal.KEY_ENTER => {
+            if is_repeat || now < review.shown_ns + REVIEW_NS { return }
+            s.apply(review)
+        }
+        _ => {}
+    }
+}
+
+/// Applies what the review shows. The review gives up what it holds, so one review can't be applied twice.
+fn State.apply(mut s: State, review: Review) {
+    if s.is_busy { return }
+    let .Some(prepared) = review.prepared.clone() else {
+        s.report("Review the action again before applying. Press p to refresh the preview.", true)
+        return
+    }
+    let used = review.clone()
+    used.prepared = .None
+    s.mode = .Review { review: used }
+    s.write(move prepared)
+}
+
+/// The only place a write starts.
+fn State.write(mut s: State, move prepared: jjevolved.model.PreparedMutation) {
+    s.begin(.Write)
+    s.writing = .Some(prepared.action.clone())
+    s.reviewed_operation = prepared.operation_id.clone()
+    s.written_files = prepared.disk.count() > 0
+    s.is_cancelling = false
+    s.report(network_label(prepared.action) ?? "Applying jj operation…", false)
+    s.effects.push(.Write { prepared })
+}
+
+/// Whether a fetch or push runs, which Escape cancels.
+pub fn State.is_network_busy(s: State) -> bool {
+    if !s.is_busy || s.work != Work.Write { return false }
+    match s.writing { .Some(action) => jjevolved.model.is_network(action), .None => false }
+}
+
+/// What is said while a fetch or push runs.
+priv fn network_label(action: jjevolved.model.Mutation) -> Option<str> {
+    match action {
+        .Fetch { remote } => .Some("Fetching from $remote…")
+        .FetchAll { remotes } => {
+            let names: Vec<str> = []
+            for r in remotes { names.push(r.name.clone()) }
+            .Some("Fetching from ${std.text.join(names, ", ")}…")
+        }
+        .Push { remote, name } => .Some("Pushing $name to $remote…")
+        .Publish { remote, name, .. } => .Some("Pushing $name to $remote…")
+        .BookmarkDelete { name, remotes, push } => if push { .Some("Deleting $name here and on ${std.text.join(remotes, ", ")}…") } else { .None }
+        _ => .None
+    }
+}
+
+/// The screen now shows this state.
+pub fn State.on_drawn(mut s: State, now: u64) {
+    s.unseen_failure = ""
+    s.on_form_drawn(now)
+    let .Review { review } = s.mode else { return }
+    if review.is_drawn { return }
+    let drawn = review.clone()
+    drawn.is_drawn = true
+    drawn.shown_ns = now
+    s.mode = .Review { review: drawn }
+}
+
+/// Says how a write failed, until the next key.
+fn State.hold(mut s: State, message: str) {
+    s.is_message_held = false
+    s.report(message, true)
+    s.is_message_held = true
+}
+
+fn State.on_written(mut s: State, failure: Option<jjevolved.model.ApplyError>, applied: jjevolved.model.Applied, now: u64) {
+    if !s.is_busy || s.work != Work.Write { return }
+    s.is_cancelling = false
+    let written = std.mem.replace(mut s.writing, .None)
+    let limit = s.limit
+    s.end_form(failure)
+    if failure is .Some(error) {
+        if s.mode.clone() is .Review { review } {
+            if review.back is .Some(choice) { s.choose(choice.clone()) }
+        }
+        s.unseen_failure = write_failure(error)
+        s.hold(s.unseen_failure)
+        let work: Work = if error is .Unknown { .. } && s.mode is .Describe { .. } { .AfterUnknownDescribe } else { .AfterFailedWrite }
+        s.load(work, limit, now, true)
+        return
+    }
+    s.written = move written
+    s.applied = applied.clone()
+    s.browse()
+    // The write finished, so close the editor. Its warning must survive even a failed reload.
+    if !applied.report.is_empty() && s.written is .Some(action) && !jjevolved.model.is_network(action) {
+        s.unseen_failure = applied.report.clone()
+        s.hold(applied.report)
+    }
+    // These are about the working copy, which another revset may lack.
+    let revset = s.default_revset.clone()
+    let is_default = revset is .Some(known) && known == s.revset
+    if s.written is .Some(.Undo { .. } | .New { .. } | .Edit { .. }) && !is_default {
+        s.load_revset(.AfterWrite, revset, PAGE, now)
+    } else { s.load(.AfterWrite, limit, now) }
+    s.report("Refreshing…", false)
+}
+
+/// What to tell the user about a write that didn't end well.
+pub fn write_failure(error: jjevolved.model.ApplyError) -> str {
+    match error {
+        .Refused { message } => message.clone()
+        .Failed { message } => message.clone()
+        .Unknown { message } => "The result is unknown: $message"
+    }
+}
+
+/// After a write: selects what it was about and says what was done.
+fn State.finish_written(mut s: State) {
+    let .Some(action) = std.mem.replace(mut s.written, .None) else { return }
+    let height = s.rows_inside()
+    match action {
+        .Rebase { rebase } => { let _ = s.select_change(rebase.revision, height) }
+        .Undo { .. } | .New { .. } | .Edit { .. } => { let _ = s.graph.select_working_copy(height) }
+        .Describe { revision, .. } => { let _ = s.select_change(revision, height) }
+        .Squash { squash } => { let _ = s.select_change(squash.destination, height) }
+        // Normally the change is gone. Then the first revision is selected, as in the original.
+        .Abandon { revision } => if !s.select_change(revision, height) { s.graph.select(0, height) }
+        .BookmarkCreate { revision, .. } | .BookmarkMove { revision, .. } | .Publish { revision, .. } => { let _ = s.select_change(revision, height) }
+        .BookmarkRename { .. } | .BookmarkDelete { .. } | .Track { .. } | .Untrack { .. } | .Fetch { .. } | .FetchAll { .. } | .Push { .. } => {}
+    }
+    let applied = std.mem.replace(mut s.applied, jjevolved.model.Applied {})
+    if !applied.report.is_empty() {
+        if jjevolved.model.is_network(action) { s.show_applied(applied) }
+        return
+    }
+    let done = done_text(action)
+    if action is .Undo { .. } && s.written_files { done = "Undid the last operation; u now brings the files back." }
+    s.report(done, false)
+}
+
+/// Says what a fetch or push did. When an edit made meanwhile isn't in the folder any more, all of it is shown, and stays
+/// until the user does something.
+priv fn State.show_applied(mut s: State, applied: jjevolved.model.Applied) {
+    s.remote_report = sentences(applied.report)
+    let .Some(kept) = applied.kept_edit else { return s.report(s.remote_report, false) }
+    let height = s.rows_inside()
+    if s.graph.snapshot.revisions.find_index({ x => x.commit_id == kept }) is .Some(at) { s.graph.select(at, height) }
+    s.hold(s.remote_report)
+    s.last_error = applied.report.clone()
+    s.open_aside(.Report, "An edit was kept in another commit", applied.report)
+}
+
+/// The lines of a report as one.
+fn sentences(report: str) -> str {
+    let parts: Vec<str> = []
+    for line in jjevolved.repository.terminal_text(report).split("\n") { if !line.trim().is_empty() { parts.push(line.trim()) } }
+    let out = ""
+    for part in parts {
+        if !out.is_empty() { out.push(if out.ends_with(".") { " " } else { ", " }) }
+        out.push(part)
+    }
+    if out.ends_with(".") || out.ends_with("!") || out.ends_with("?") { out } else { "$out." }
+}
+
+/// Selects a change again after it was rewritten. False when the graph doesn't have it.
+priv fn State.select_change(mut s: State, r: jjevolved.model.Revision, height: u64) -> bool {
+    let .Some(at) = s.graph.snapshot.revisions.find_index({ x => x.change_id == r.change_id }) else { return false }
+    s.graph.select(at, height)
+    true
+}
+
+fn done_text(action: jjevolved.model.Mutation) -> str {
+    match action {
+        .Undo { .. } => "Undid the last operation."
+        .New { parent } => "Created a new change on ${jjevolved.model.short_change_id(parent)}."
+        .Edit { revision } => "${jjevolved.model.short_change_id(revision)} is now the working copy."
+        .Describe { revision, .. } => "Saved the description of ${jjevolved.model.short_change_id(revision)}."
+        .Abandon { revision } => "Abandoned ${jjevolved.model.short_change_id(revision)}."
+        .Squash { squash } => "Squashed ${jjevolved.model.short_change_id(squash.revision)} into ${jjevolved.model.short_change_id(squash.destination)}."
+        .Rebase { rebase } => {
+            let along: str = if rebase.descendants { " and its descendants" } else { "" }
+            "Rebased ${jjevolved.model.short_change_id(rebase.revision)}$along ${jjevolved.model.rebase_target_text(rebase)}."
+        }
+        .BookmarkCreate { name, .. } => "Created bookmark $name."
+        .BookmarkMove { name, revision } => "Moved bookmark $name to ${jjevolved.model.short_change_id(revision)}."
+        .BookmarkRename { name, new_name } => "Renamed bookmark $name to $new_name."
+        .BookmarkDelete { name, remotes, push } => {
+            let there: str = if push && !remotes.is_empty() { " here and on ${std.text.join(remotes, ", ")}" } else { "" }
+            "Deleted bookmark $name$there."
+        }
+        .Track { remote, name } => "Tracking $name@$remote."
+        .Untrack { remote, name } => "Stopped tracking $name@$remote."
+        // These have a report of their own.
+        .Fetch { .. } | .FetchAll { .. } => "Fetch completed."
+        .Push { .. } | .Publish { .. } => "Push completed."
+    }
+}
+
+/// The terminal got the focus back while choosing or reviewing: something may have changed, so a review is no longer good.
+fn State.doubt_review(mut s: State) {
+    if s.work is .Write && s.is_busy { return }
+    if s.is_busy && s.work is .Prepare {
+        // Its reply is dropped.
+        s.request += 1
+        s.is_busy = false
+        if s.is_live() { s.report("Ready.", false) }
+    }
+    if s.mode is .Form { .. } { return s.form.doubt() }
+    if s.mode is .Review { review } {
+        let stale = review.clone()
+        stale.prepared = .None
+        s.mode = .Review { review: stale }
+        s.report("Preview may be stale. Press p to review again.", true)
+    } else if !s.is_live() {
+        s.report("Focus returned; refresh pending. Input preserved.", true)
+    }
+}
+
+/// Whether a reload while choosing no longer has the change that is to be moved.
+fn State.lost_source(s: State) -> bool {
+    let .Choose { choice } = s.mode else { return false }
+    let id = choice.source.commit_id.clone()
+    if s.revset_view is .Some(view) && view.snapshot.revisions.any({ r => r.commit_id == id }) { return false }
+    !s.graph.snapshot.revisions.any({ r => r.commit_id == id })
+}
+
+fn State.message_shown(s: State) -> str {
+    if s.mode is .Form { .. } { return s.form.message.clone() }
+    if s.mode is .Review { review } { review.message.clone() } else { s.message.clone() }
+}
+
+/// What is being chosen, or was until the review over it opened.
+pub fn State.choice(s: State) -> Option<Choice> {
+    match s.mode {
+        .Browse | .Describe { .. } | .Files { .. } | .Pick { .. } | .Form { .. } | .Search | .Revset => .None
+        .Choose { choice } => .Some(choice.clone())
+        .Destinations { list } => .Some(list.choice.clone())
+        .Review { review } => review.back.clone()
+    }
+}
+
+/// The left pane's title.
+pub fn State.graph_title(s: State) -> str {
+    if s.mode is .Files { files } { return "Revisions · files of ${change_start(files.revision)}" }
+    if s.mode is .Form { form } && form.back is .Some(files) { return "Revisions · files of ${change_start(files.revision)}" }
+    let .Some(choice) = s.choice() else { return "Revisions" }
+    if choice.is_squash { return "Squash: choose destination" }
+    match choice.target {
+        .Onto => "Rebase: choose destination"
+        .Before => "Rebase: insert before"
+        .After => "Rebase: insert after"
+        .Between => "Rebase between: ${if choice.is_second { "before" } else { "after" }}"
+    }
+}

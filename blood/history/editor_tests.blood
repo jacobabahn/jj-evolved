@@ -1,0 +1,275 @@
+namespace jjevolved.history
+
+priv fn editor_open(text: str, width: u16, height: u16) -> Editor {
+    let e = Editor.new(text)
+    e.width_method = tui.TestApp.new<i32>(1, 1).rt.caps.width_method
+    e.resize(width, height)
+    e
+}
+
+priv fn editor_type(mut e: Editor, text: str) {
+    for c: u32 in text.chars() { let _ = e.on_key(if c == '\n' { terminal.KEY_ENTER } else { c }, 0) }
+}
+
+/// The text with "|" where the caret is.
+priv fn editor_state(e: Editor) -> str { "${e.text[0..e.caret]}|${e.text[e.caret..e.text.len()]}" }
+
+priv fn editor_rows(e: Editor) -> Vec<str> {
+    let app = tui.TestApp.new<i32>(e.width, e.height)
+    let theme = jjevolved.ui.Theme.terminal()
+    app.draw { mut v => e.draw(mut v, theme) }
+    let out: Vec<str> = []
+    for i in 0..e.height.to_u64() { out.push(app.row(i)) }
+    out
+}
+
+test "Editor.new leaves off jj's newline and puts the caret at the end" {
+    let e = editor_open("One\n\nTwo\n", 20, 5)
+    assert editor_state(e) == "One\n\nTwo|"
+    assert !e.is_changed() && e.value() == "One\n\nTwo\n"
+}
+
+test "Editor.value keeps an unchanged description exactly" {
+    let odd = "a\tb\u{1b}[31m\u{202e}c\r\n"
+    let e = editor_open(odd, 20, 5)
+    assert e.value() == odd
+    editor_type(mut e, "x")
+    let _ = e.on_key(terminal.KEY_BACKSPACE, 0)
+    assert !e.is_changed() && e.value() == odd
+    editor_type(mut e, "x")
+    assert e.is_changed() && e.value() == "a\tb[31m\u{202e}cx"
+}
+
+test "Editor.drops tells whether an edit would lose characters" {
+    for (text, drops) in [("a\tb\n", false), ("", false), ("漢 👨‍👩‍👧\n\n", false), ("a\u{1b}[31m\n", true), ("a\r\nb\n", true), ("a\u{7f}", true), ("a\u{85}", true), (EDITOR_MARKS, false)] {
+        assert Editor.new(text).drops() == drops
+    }
+}
+
+/// Every kind of invisible character the original keeps, in Latin, Arabic, Indic text and emoji.
+const EDITOR_MARKS: str = "\u{feff}a\u{200e}b\u{200f}c \u{202a}\u{202b}\u{202c}\u{202d}\u{202e}d\u{202c} \u{2066}\u{2067}\u{2068}e\u{2069} می\u{200c}خواهم क्\u{200d}ष 👨\u{200d}👩\u{200d}👧 ❤\u{fe0f} \u{61c}x\u{ad}y\u{2060}z\u{200b}!\u{2028}\u{2029}.\n\n\u{2067}last\u{2069}\n"
+
+test "Editor keeps invisible characters that are there, typed or pasted, and draws none that could move or hide text" {
+    let e = editor_open(EDITOR_MARKS, 70, 6)
+    let _ = e.on_key('!', 0)
+    let kept = EDITOR_MARKS[0..EDITOR_MARKS.len() - 1].clone()
+    assert e.value() == "$kept!"
+    let shown = std.text.join(editor_rows(e), "\n")
+    assert shown.starts_with("abc d e ") && shown.contains("👨\u{200d}👩\u{200d}👧") && shown.contains("می\u{200c}خواهم") && shown.contains("last!")
+    for i in 0..shown.len() { if shown.is_char_boundary(i) { let c: u32 = std.text.decode_char(shown, i).c; assert c == '\n' || !terminal.is_term_hazard(c) } }
+
+    let pasted = editor_open("", 70, 4)
+    pasted.paste(EDITOR_MARKS)
+    assert pasted.value() == EDITOR_MARKS
+    let typed = editor_open("", 70, 4)
+    editor_type(mut typed, EDITOR_MARKS)
+    assert typed.value() == EDITOR_MARKS
+}
+
+test "Editor treats what has no width as part of the character before it" {
+    let e = editor_open("a\u{200e}b\u{202e}\u{202c}\n\u{2067}c", 20, 3)
+    let _ = e.on_key(terminal.KEY_HOME, 0)
+    let seen: Vec<(u64, u64)> = []
+    for _ in 0..5 {
+        seen.push(e.caret_cell())
+        let _ = e.on_key(terminal.KEY_RIGHT, 0)
+    }
+    assert seen == [(0, 0), (0, 1), (0, 2), (1, 0), (1, 1)]
+    // Joining two lines keeps the mark at the start of the second one.
+    let _ = e.on_key(terminal.KEY_LEFT, 0)
+    let _ = e.on_key(terminal.KEY_BACKSPACE, 0)
+    assert e.value() == "a\u{200e}b\u{202e}\u{202c}\u{2067}c"
+    let _ = e.on_key(terminal.KEY_BACKSPACE, 0)
+    assert editor_state(e) == "a\u{200e}|c"
+    let _ = e.on_key(terminal.KEY_BACKSPACE, 0)
+    let _ = e.on_key(terminal.KEY_DELETE, 0)
+    assert e.value() == ""
+}
+
+test "Editor says which invisible characters are in the text, on its last row" {
+    let e = editor_open("a\u{202e}b\u{2028}c", 70, 3)
+    assert editor_rows(e) == ["ab c", "", "2 invisible characters are kept: U+202E, U+2028"]
+    for _ in 0..3 { let _ = e.on_key(terminal.KEY_LEFT, 0) }
+    assert editor_state(e) == "a\u{202e}|b\u{2028}c"
+    assert editor_rows(e)[2] == "U+202E at the caret · 2 invisible characters are kept: U+202E, U+2028"
+    let _ = e.on_key(terminal.KEY_BACKSPACE, 0)
+    assert editor_rows(e)[2] == "1 invisible character is kept: U+2028"
+    for _ in 0..2 { let _ = e.on_key(terminal.KEY_DELETE, 0) }
+    assert editor_rows(e) == ["c", "", ""]
+    // Every one that a terminal could act on is named, and joiners in emoji and words aren't.
+    for c in [0x200eu32, 0x200fu32, 0x61cu32, 0x202au32, 0x202bu32, 0x202cu32, 0x202du32, 0x202eu32, 0x2066u32, 0x2067u32, 0x2068u32, 0x2069u32, 0x2028u32, 0x2029u32] {
+        assert editor_rows(editor_open("a${std.text.from_scalar(c)}", 70, 3))[2].starts_with("U+")
+    }
+    assert editor_rows(editor_open("👨\u{200d}👩\u{200d}👧 می\u{200c}خ ❤\u{fe0f}", 70, 2))[1] == ""
+    assert editor_rows(editor_open("a\n\u{2067}b\n漢\n", 70, 5))[4] == "1 invisible character is kept: U+2067"
+    // The last line of a long text stays above it.
+    assert editor_rows(editor_open("a\nb\nc\u{200e}", 70, 2))[0] == "c"
+}
+
+test "Editor draws neighbours of an invisible character as the two they are" {
+    let e = editor_open("👩\u{200d}\u{200e}👧|", 20, 1)
+    e.resize(20, 1)
+    let (_, col) = e.caret_cell()
+    assert col == 5 && e.value() == "👩\u{200d}\u{200e}👧|"
+    let app = tui.TestApp.new<i32>(20, 1)
+    let theme = jjevolved.ui.Theme.terminal()
+    app.draw { mut v => e.draw(mut v, theme) }
+    assert ui.tokens.str_width_with(app.row(0), e.width_method) == 5
+}
+
+test "Editor keeps tabs, two columns wide each" {
+    let e = editor_open("\tx\ty\n", 12, 3)
+    assert editor_rows(e) == ["  x  y", "", ""] && e.caret_cell() == (0, 6)
+    editor_type(mut e, "!")
+    assert e.value() == "\tx\ty!"
+    let _ = e.on_key('b', terminal.MOD_ALT)
+    assert editor_state(e) == "\tx\t|y!" && e.caret_cell() == (0, 5)
+    let _ = e.on_key(terminal.KEY_BACKSPACE, 0)
+    assert editor_state(e) == "\tx|y!"
+    let _ = e.on_key('a', terminal.MOD_CTRL)
+    let _ = e.on_key(terminal.KEY_RIGHT, 0)
+    assert editor_state(e) == "\t|xy!" && e.caret_cell() == (0, 2)
+}
+
+test "Editor.on_key types, breaks lines and deletes whole characters" {
+    let e = editor_open("", 20, 5)
+    editor_type(mut e, "Fix it\n\n漢👨‍👩‍👧e\u{301}")
+    let _ = e.on_key(terminal.KEY_BACKSPACE, 0)
+    assert e.value() == "Fix it\n\n漢👨‍👩‍👧"
+    let _ = e.on_key(terminal.KEY_BACKSPACE, 0)
+    let _ = e.on_key(terminal.KEY_BACKSPACE, 0)
+    let _ = e.on_key(terminal.KEY_BACKSPACE, 0)
+    assert editor_state(e) == "Fix it\n|"
+    let _ = e.on_key(terminal.KEY_LEFT, 0)
+    let _ = e.on_key(terminal.KEY_DELETE, 0)
+    assert editor_state(e) == "Fix it|"
+}
+
+test "Editor.on_key moves and deletes by line and by word" {
+    let e = editor_open("one two\nthree four", 40, 5)
+    let ctrl = terminal.MOD_CTRL
+    let _ = e.on_key('a', ctrl)
+    assert editor_state(e) == "one two\n|three four"
+    let _ = e.on_key(terminal.KEY_RIGHT, ctrl)
+    assert editor_state(e) == "one two\nthree |four"
+    let _ = e.on_key('w', ctrl)
+    assert editor_state(e) == "one two\n|four"
+    let _ = e.on_key('k', ctrl)
+    assert editor_state(e) == "one two\n|"
+    let _ = e.on_key(terminal.KEY_HOME, 0)
+    let _ = e.on_key('d', terminal.MOD_ALT)
+    assert editor_state(e) == "|two\n"
+    let _ = e.on_key('e', ctrl)
+    let _ = e.on_key('u', ctrl)
+    assert editor_state(e) == "|\n"
+}
+
+test "Editor.on_key ends words at marks and between scripts, and stops at a line's start" {
+    let e = editor_open("a\nfoo.bar 漢字ab ", 40, 5)
+    let alt = terminal.MOD_ALT
+    let seen: Vec<str> = []
+    for _ in 0..6 {
+        let _ = e.on_key('b', alt)
+        seen.push(editor_state(e))
+    }
+    assert seen == ["a\nfoo.bar 漢字|ab ", "a\nfoo.bar |漢字ab ", "a\nfoo.|bar 漢字ab ", "a\n|foo.bar 漢字ab ", "a|\nfoo.bar 漢字ab ", "|a\nfoo.bar 漢字ab "]
+    seen.clear()
+    for _ in 0..5 {
+        let _ = e.on_key('f', alt)
+        seen.push(editor_state(e))
+    }
+    assert seen == ["a\n|foo.bar 漢字ab ", "a\nfoo.|bar 漢字ab ", "a\nfoo.bar |漢字ab ", "a\nfoo.bar 漢字|ab ", "a\nfoo.bar 漢字ab |"]
+}
+
+test "Editor.on_key joins lines with ^U at a line's start, and deletes a line with Shift and ^D" {
+    let e = editor_open("one\ntwo\nthree", 40, 5)
+    let _ = e.on_key('a', terminal.MOD_CTRL)
+    let _ = e.on_key('u', terminal.MOD_CTRL)
+    assert editor_state(e) == "one\ntwo|three"
+    let _ = e.on_key('d', terminal.MOD_CTRL | terminal.MOD_SHIFT)
+    assert editor_state(e) == "one|"
+}
+
+test "Editor.on_key takes a Mac's Command keys and forgets the column of an earlier move" {
+    let e = editor_open("abcdef\nabcdef", 40, 5)
+    let _ = e.on_key(terminal.KEY_UP, 0)
+    assert editor_state(e) == "abcdef|\nabcdef"
+    let _ = e.on_key(terminal.KEY_UP, terminal.MOD_SUPER)
+    let _ = e.on_key(terminal.KEY_DOWN, 0)
+    assert editor_state(e) == "abcdef\n|abcdef"
+    let _ = e.on_key(terminal.KEY_RIGHT, terminal.MOD_SUPER)
+    let _ = e.on_key('x', 0)
+    let _ = e.on_key('z', terminal.MOD_SUPER)
+    assert editor_state(e) == "abcdef\nabcdef|" && !e.is_changed()
+}
+
+test "Editor.on_key undoes and redoes" {
+    let e = editor_open("a", 40, 5)
+    editor_type(mut e, "bc")
+    let _ = e.on_key('-', terminal.MOD_CTRL)
+    assert editor_state(e) == "ab|"
+    let _ = e.on_key('.', terminal.MOD_CTRL)
+    assert editor_state(e) == "abc|"
+    for _ in 0..5 { let _ = e.on_key('-', terminal.MOD_CTRL) }
+    assert editor_state(e) == "a|" && !e.is_changed()
+}
+
+test "Editor.on_key leaves the app's keys and what writes nothing alone" {
+    let e = editor_open("a", 40, 5)
+    assert !e.on_key(terminal.KEY_ESCAPE, 0)
+    assert !e.on_key('s', terminal.MOD_CTRL)
+    assert !e.on_key('d', terminal.MOD_CTRL)
+    assert !e.on_key(terminal.KEY_F1, 0)
+    assert !e.on_key(terminal.KEY_TAB, 0)
+    assert !e.is_changed()
+}
+
+test "Editor.paste takes text as text" {
+    let e = editor_open("a", 40, 5)
+    e.paste("\r\nq\u{1b}[31m\tx\ry")
+    assert e.value() == "a\nq[31m\tx\ny"
+}
+
+test "Editor.draw wraps between words and scrolls to the caret" {
+    let e = editor_open("a line that is too long\nlast", 12, 2)
+    assert editor_rows(e) == ["is too long", "last"]
+    let _ = e.on_key(terminal.KEY_HOME, 0)
+    assert editor_rows(e) == ["a line that", "is too long"]
+}
+
+test "Editor.on_key goes up and down by what is on screen, keeping its column" {
+    let e = editor_open("abcdef\nx\nabcdef", 20, 5)
+    let _ = e.on_key(terminal.KEY_LEFT, 0)
+    let _ = e.on_key(terminal.KEY_UP, 0)
+    assert editor_state(e) == "abcdef\nx|\nabcdef"
+    let _ = e.on_key(terminal.KEY_UP, 0)
+    assert editor_state(e) == "abcde|f\nx\nabcdef"
+    let _ = e.on_key(terminal.KEY_UP, 0)
+    assert editor_state(e) == "abcde|f\nx\nabcdef"
+}
+
+test "Editor keeps its caret in the text and in view through any keys" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let e = editor_open("some words, 漢字 and 👨‍👩‍👧\n\nmore", 9, 3)
+    let codes: Vec<u32> = [
+        terminal.KEY_LEFT, terminal.KEY_RIGHT, terminal.KEY_UP, terminal.KEY_DOWN, terminal.KEY_HOME, terminal.KEY_END
+        terminal.KEY_BACKSPACE, terminal.KEY_DELETE, terminal.KEY_ENTER, 'a', 'e', 'w', 'k', 'u', 'd', '-', '.', ' ', 0x6f22, 0x301
+        0x200d, 0x200e, 0x202e, 0xfeff
+    ]
+    e.paste("\ta\t\t\tlong enough\t\u{2067}\n\u{200e}x\u{200f} \u{202e}")
+    let mods: Vec<u8> = [0, 0, 0, terminal.MOD_CTRL, terminal.MOD_ALT, terminal.MOD_CTRL | terminal.MOD_SHIFT]
+    let wrong: u64 = 0
+    for _ in 0..400 {
+        if rng.below(20) == 0 { e.resize(rng.below(14).to_u16(), rng.below(5).to_u16()) }
+        let _ = e.on_key(codes[rng.below(codes.len())], mods[rng.below(mods.len())])
+        let (row, _) = e.caret_cell()
+        if e.caret > e.text.len() || !e.text.is_char_boundary(e.caret) { wrong += 1 }
+        // What is drawn is as wide as the caret's column says.
+        let drawn = jjevolved.preview.drawn(e.text, e.rows[row].start, std.num.min(e.caret, e.rows[row].end), e.width_method)
+        let cols = jjevolved.preview.columns(e.text, e.rows[row].start, std.num.min(e.caret, e.rows[row].end), e.width_method)
+        if ui.tokens.str_width_with(drawn, e.width_method) != cols { wrong += 1 }
+        if row < e.top || row >= e.top + e.text_rows() { wrong += 1 }
+        let _ = editor_rows(e)
+    }
+    assert wrong == 0
+}

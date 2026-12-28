@@ -1,0 +1,148 @@
+namespace jjevolved.ui
+
+priv fn field_test_type(mut f: Field, text: str) { for c: u32 in text.chars() { let _ = f.key(c, 0) } }
+
+test "a field takes typing, moving and deleting keys" {
+    let f = Field.line("main")
+    assert f.caret() == 4
+    field_test_type(mut f, "..x")
+    assert f.text() == "main..x"
+    assert f.key('a', terminal.MOD_CTRL) && f.caret() == 0
+    assert f.key('d', terminal.MOD_CTRL) && f.text() == "ain..x"
+    assert f.key('f', terminal.MOD_CTRL) && f.caret() == 1
+    assert f.key('e', terminal.MOD_CTRL) && f.caret() == 6
+    assert f.key(terminal.KEY_BACKSPACE, 0) && f.text() == "ain.."
+    assert f.key('u', terminal.MOD_CTRL) && f.text() == ""
+}
+
+test "a field leaves the app's keys and Alt letters alone" {
+    let f = Field.area("one")
+    assert !f.key(terminal.KEY_ENTER, 0) && !f.key(terminal.KEY_ESCAPE, 0) && !f.key('x', terminal.MOD_ALT)
+    assert !f.key('s', terminal.MOD_CTRL)
+    assert f.text() == "one"
+}
+
+test "a field moves and deletes by word" {
+    let f = Field.line("one two three")
+    assert f.key('b', terminal.MOD_ALT) && f.caret() == 8
+    assert f.key(terminal.KEY_BACKSPACE, terminal.MOD_ALT) && f.text() == "one three"
+    assert f.key('d', terminal.MOD_ALT) && f.text() == "one "
+}
+
+test "setting a field places the caret between characters" {
+    let f = Field.line("")
+    f.set("ancestors()::é", 10)
+    assert f.caret() == 10
+    f.set("é", 1)
+    assert f.caret() == 0
+    f.set("ab", 99)
+    assert f.caret() == 2
+}
+
+test "pasting into a line keeps it one line and drops escapes" {
+    let f = Field.line("a")
+    f.paste("b\nc\u{1b}[31md")
+    assert !f.text().contains("\n") && !f.text().contains("\u{1b}")
+    assert f.text().starts_with("ab")
+}
+
+test "line paste drops an ESC marker without eating the text after it" {
+    let f = Field.line("")
+    // PasteReader has already replaced each CSI with one ESC.
+    f.paste("red\u{1b} and\u{1b} not")
+    assert f.text() == "red and not"
+    f.paste("\u{1b}漢\u{1b}[x\u{7}\u{13}\u{9b}\u{202e}")
+    assert f.text() == "red and not漢[x"
+}
+
+test "line paste drops CR, LF and CRLF without adding spaces" {
+    let f = Field.line("ab")
+    assert f.key(terminal.KEY_LEFT, 0)
+    f.paste("\r\r\n")
+    assert f.text() == "ab" && f.caret() == 1
+    f.paste("1\r2\n3\r\n4")
+    assert f.text() == "a1234b" && f.caret() == 5
+}
+
+test "line paste keeps a tab as one character drawn in two columns" {
+    let f = Field.line("")
+    f.paste("a\tb")
+    assert f.text() == "a\tb"
+    let app = tui.TestApp.new<u64>(12, 1)
+    let theme = Theme.terminal()
+    app.rt.set_theme(theme.to_tui(.Truecolor))
+    let _ = app.draw { mut v => f.draw(mut v, "f", theme, 12, 1) }
+    assert app.row(0) == "a  b" && app.rt.grid.cursor_col == 4
+    assert f.key(terminal.KEY_LEFT, 0)
+    assert f.key(terminal.KEY_BACKSPACE, 0)
+    assert f.text() == "ab" && f.caret() == 1
+}
+
+test "a long line scrolls sideways to its caret" {
+    let app: tui.TestApp<u64> = tui.TestApp.new<u64>(6u16, 1u16)
+    let theme = Theme.terminal()
+    app.rt.set_theme(theme.to_tui(.Truecolor))
+    let f = Field.line("abcdefgh")
+    let _ = app.draw { mut v => f.draw(mut v, "f", theme, 6u16, 1u16) }
+    assert app.row(0u64).trim() == "efgh"
+    // Also where nothing remembers how far, the text behind the caret can be seen.
+    assert f.key(terminal.KEY_LEFT, 0)
+    let _ = app.draw { mut v => f.draw(mut v, "f", theme, 6u16, 1u16) }
+    assert app.row(0u64).trim() == "defgh" && app.rt.grid.cursor_col == 4
+    for width in [1u16, 2, 3, 4] {
+        f.reveal(width, 1, ui.tokens.WidthMethod.Unicode)
+        let _ = app.draw { mut v => f.draw(mut v, "f", theme, width, 1u16) }
+        assert app.rt.grid.cursor_col < width
+    }
+}
+
+test "an area wraps between words and follows the caret" {
+    let app: tui.TestApp<u64> = tui.TestApp.new<u64>(8u16, 2u16)
+    let theme = Theme.terminal()
+    app.rt.set_theme(theme.to_tui(.Truecolor))
+    let f = Field.area("one two three\nfour")
+    let _ = app.draw { mut v => f.draw(mut v, "f", theme, 8u16, 2u16) }
+    assert app.row(0u64).trim() == "three"
+    assert app.row(1u64).trim() == "four"
+}
+
+test "an area scrolls up only when the caret leaves it" {
+    assert field_top(3, 4, 9, 3) == 3
+    assert field_top(3, 2, 9, 3) == 2
+    assert field_top(3, 6, 9, 3) == 4
+    assert field_top(8, 8, 9, 3) == 6
+    assert field_top(0, 0, 1, 3) == 0
+}
+
+test "an empty field shows its placeholder" {
+    let app: tui.TestApp<u64> = tui.TestApp.new<u64>(20u16, 1u16)
+    let theme = Theme.terminal()
+    app.rt.set_theme(theme.to_tui(.Truecolor))
+    let f = Field.line("")
+    let _ = app.draw { mut v => f.draw(mut v, "f", theme, 20u16, 1u16, "Filter by path") }
+    assert app.row(0u64).trim() == "Filter by path"
+}
+
+test "the caret shows in a field drawn after clickable rows, and in one inside a box" {
+    let theme = Theme.terminal()
+    let f = Field.line("abc")
+    let app: tui.TestApp<u64> = tui.TestApp.new<u64>(20u16, 6u16)
+    app.rt.set_theme(theme.to_tui(.Truecolor))
+    let _ = app.draw { mut v =>
+        v.col(tui.Box.fixed(20u16, 6u16)) { mut v =>
+            v.text("row", height: .fixed(1))
+            v.on_click(1)
+            f.draw(mut v, "f", theme, 10u16, 1u16)
+        }
+    }
+    assert app.rt.grid.cursor_visible && app.rt.grid.cursor_col == 3 && app.rt.grid.cursor_row == 1
+    // The field goes, and with it the caret. It comes back in the box.
+    let _ = app.draw { mut v => v.text("row", height: .fixed(1)) }
+    assert !app.rt.grid.cursor_visible
+    let _ = app.draw { mut v =>
+        v.text("row", height: .fixed(1))
+        v.on_click(1)
+        v.overlay("box", width: .fixed(12), height: .fixed(4), border: .Single) { mut v => f.draw(mut v, "g", theme, 10u16, 1u16) }
+    }
+    assert app.rt.grid.cursor_visible && app.rt.grid.cursor_col == 8 && app.rt.grid.cursor_row == 2
+}

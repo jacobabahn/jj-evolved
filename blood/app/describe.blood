@@ -1,0 +1,176 @@
+/// Describing a change in the app. The text stays in the editor until jj has said that it is saved.
+namespace jjevolved.app
+
+const DESCRIBE_HEIGHT: OverlayHeight = OverlayHeight.Percent { of: 65 }
+
+/// Enter, or the `menu`'s entry: opens the description of the selected change.
+fn State.start_describe(mut s: State, menu: Option<u64> = .None) {
+    let .Some(revision) = s.graph.snapshot.revisions.get_cloned(s.graph.selected) else {
+        s.report("Select a revision first.", true)
+        return
+    }
+    // The graph stays as it is behind the editor, so a check under way is dropped.
+    s.request += 1
+    s.is_checking = false
+    let method = s.editor.width_method
+    s.editor = jjevolved.history.Editor.new(jjevolved.model.stored_description(revision))
+    s.editor.width_method = method
+    s.mode = .Describe { describe: Describe { revision, menu } }
+    s.report(s.describe_note(), false)
+    s.fit_panes()
+    s.fit_editor()
+}
+
+/// What the box says while there is nothing else to say.
+priv fn State.describe_note(s: State) -> str { if s.editor.drops() { jjevolved.history.DROPS_NOTE.clone() } else { "" } }
+
+/// The editor has the box without its border and the rows for a message.
+fn State.fit_editor(mut s: State) {
+    let (width, height) = overlay_size(s, DESCRIBE_HEIGHT)
+    let around = 2 + MESSAGE_ROWS.to_u16()
+    s.editor.resize(if width > 3 { width - 2 } else { 1 }, if height > around { height - around } else { 1 })
+}
+
+fn State.on_describe_key(mut s: State, describe: Describe, code: u32, mods: u8, is_held: bool, now: u64) {
+    if s.is_busy { return }
+    let is_ctrl = (mods & terminal.MOD_CTRL) != 0
+    if code == terminal.KEY_ESCAPE {
+        if s.editor.is_changed() && !describe.is_discarding {
+            s.mode = .Describe { describe: Describe { revision: describe.revision.clone(), is_discarding: true, menu: describe.menu } }
+            s.report("Unsaved changes. Esc again discards, ^S saves.", true)
+            return
+        }
+        if describe.menu is .Some(entry) { s.reopen_menu(entry) } else { s.close_editor("", now) }
+        return
+    }
+    if describe.is_discarding {
+        s.mode = .Describe { describe: Describe { revision: describe.revision.clone(), menu: describe.menu } }
+        s.report(s.describe_note(), false)
+    }
+    if is_ctrl && (code == 's' || code == 'd' && (mods & terminal.MOD_SHIFT) == 0) {
+        s.save_description(describe, now)
+        return
+    }
+    // The Enter that opened the editor may still be down.
+    if code == terminal.KEY_ENTER && is_held && !s.editor.is_changed() { return }
+    let _ = s.editor.on_key(code, mods)
+}
+
+/// Text pasted into the terminal. It is only ever text: outside a field it does nothing.
+pub fn State.on_paste(mut s: State, text: str, now: u64) {
+    if s.is_typing() { return s.paste_filter(text, now) }
+    if s.mode is .Search {
+        s.field.paste(text)
+        return s.wait_to_search(now)
+    }
+    if s.mode is .Revset { return s.paste_revset(text) }
+    if s.mode.clone() is .Destinations { list } { return s.paste_destination(list, text, now) }
+    if s.mode is .Pick { pick: Pick { is_filtering: true, .. } } {
+        s.field.paste(text)
+        let filter = s.field.text()
+        return s.filter_picker(filter)
+    }
+    if s.mode is .Form { .. } { return s.paste_form(text, now) }
+    if s.is_busy || !(s.mode is .Describe { .. }) { return }
+    s.is_message_held = false
+    if s.mode.clone() is .Describe { describe } && describe.is_discarding {
+        s.mode = .Describe { describe: Describe { revision: describe.revision.clone(), menu: describe.menu } }
+        s.report(s.describe_note(), false)
+    }
+    if s.editor.paste(text) { s.report(jjevolved.history.PASTE_DROPS_NOTE, false) }
+}
+
+priv fn State.save_description(mut s: State, describe: Describe, now: u64) {
+    if !s.editor.is_changed() {
+        s.close_editor("The description is unchanged.", now)
+        return
+    }
+    let description = s.editor.value()
+    s.apply_now(.Describe { revision: describe.revision.clone(), description }, "Applying jj operation…")
+}
+
+priv fn State.close_editor(mut s: State, message: str, now: u64) {
+    s.browse()
+    s.report(message, false)
+    s.return_to_diff()
+    s.refresh_if_wanted(now)
+}
+
+/// Saving failed, and the history was read again. When the change has another commit now but still the description the
+/// editor opened, such as after its files were edited, it can be saved again. Otherwise someone else wrote another one.
+fn State.follow_described(mut s: State) {
+    let .Describe { describe } = s.mode.clone() else { return }
+    let found: Vec<jjevolved.model.Revision> = []
+    for r in s.graph.snapshot.revisions { if r.change_id == describe.revision.change_id { found.push(r.clone()) } }
+    if found.len() == 1 && found[0].commit_id == describe.revision.commit_id { return }
+    let refused = s.last_error == jjevolved.repository.REWRITTEN_MESSAGE
+    s.is_message_held = false
+    // Byte for byte: a difference that can't be seen is still someone else's text.
+    let stored = if found.len() == 1 { jjevolved.model.stored_description(found[0]) } else { "" }
+    if found.len() == 1 && stored == jjevolved.model.stored_description(describe.revision) {
+        s.mode = .Describe { describe: Describe { revision: found[0].clone(), menu: describe.menu } }
+        if refused { return s.hold("Not saved: the change was rewritten since review. Check it and press ^S again to save.") }
+        s.hold("Not saved: the change was updated meanwhile, for example by edited files. Press ^S again to save.")
+        return
+    }
+    if refused { return s.hold("The change was rewritten since review. Your text is still here: copy it before closing the editor.") }
+    if found.len() == 1 && stored.trim() == s.editor.value().trim() {
+        s.hold("The change has this description now. Esc twice closes the editor.")
+        return
+    }
+    s.hold("The change was described or removed elsewhere. Your text is still here: copy it before closing the editor.")
+}
+
+/// Draws the editor over the rest of the screen, under what there is to say about it.
+fn draw_describe(s: State, mut v: tui.View<Msg>, describe: Describe) {
+    let theme = s.theme
+    let lines = message_lines(s.message, s.editor.width.to_u64())
+    let color = if s.is_error { theme.conflict } else { theme.muted }
+    draw_overlay(s, mut v, "describe", "Describe ${change_start(describe.revision)}", DESCRIBE_HEIGHT) { mut v =>
+        for i in 0..MESSAGE_ROWS {
+            let line: str = if i < lines.len() { lines[i].clone() } else { "" }
+            v.text(line, width: .fixed(s.editor.width), height: .fixed(1), foreground: color)
+        }
+        s.editor.draw(mut v, theme)
+    }
+}
+
+/// A legacy terminal can split a paste marker after ESC. Save the identity of the field before that byte closes it.
+/// The editor itself stays in State. Never retarget the paste to whatever a refresh selected in the meantime.
+enum PasteField {
+    None
+    Description { describe: Describe }
+    Squash { id: u64, destination: str }
+    Closed
+}
+
+fn State.paste_field(s: State) -> PasteField {
+    if s.is_busy { return .None }
+    if s.mode is .Describe { describe } { return .Description { describe: describe.clone() } }
+    if s.mode is .Form { .. } && s.form.editing_commit() is .Some(destination) {
+        return .Squash { id: s.form_work.id, destination }
+    }
+    if s.is_typing() || s.mode is .Search | .Revset | .Destinations { .. } | .Pick { pick: Pick { is_filtering: true, .. } }
+        || s.mode is .Form { .. } && s.form.is_searching() { return .Closed }
+    .None
+}
+
+fn State.late_paste(mut s: State, field: PasteField, text: str, now: u64) {
+    if field is .None { return }
+    if !s.is_busy {
+        if field is .Description { describe } && s.graph.selection() is .Some(r) && r.commit_id == describe.revision.commit_id {
+            s.request += 1
+            s.is_checking = false
+            s.mode = .Describe { describe: describe.clone() }
+            s.fit_panes()
+            s.fit_editor()
+            s.report(s.describe_note(), false)
+            return s.on_paste(text, now)
+        }
+        if field is .Squash { id, destination } && s.mode is .Form { .. } && s.form_work.id == id && s.form.resume_description(destination) {
+            s.fit_form()
+            return s.on_paste(text, now)
+        }
+    }
+    s.hold("The paste arrived after Esc closed its field. Nothing was pasted. Open the field and paste again.")
+}

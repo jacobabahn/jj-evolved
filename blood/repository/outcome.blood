@@ -1,0 +1,195 @@
+namespace jjevolved.repository
+
+/// jj stores this command-line override in the operation's arguments, including on an initial snapshot.
+/// The random tag distinguishes a no-op from an identical command in a second instance.
+priv fn write_marker() -> str {
+    let rng = std.rand.seeded(std.perf.now_ns())
+    "--config=jje.write=${rng.below(1_000_000_000_000)}"
+}
+
+priv struct WriteHead { id: str, parent: str, operation: str, wrote: bool, concurrent: bool }
+
+/// Look through our own optional snapshot. If jj reconciled two writers, find our operation
+/// among the parents, so that we never suggest undoing the reconciliation or another writer.
+priv fn write_head(root: str, reviewed: str, marker: str, editor: bool = false) -> WriteHead needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    let prefix = if editor { "args: jj --no-pager '$marker' " } else { "args: jj --no-pager '--color=never' '$marker' " }
+    let template = "id ++ ' ' ++ snapshot ++ ' ' ++ stringify(self.attributes()).starts_with(\"$prefix\") ++ ' ' ++ parents.map(|p| p.id()).join(',') ++ \"\\n\""
+    let lines = run(root, ["--ignore-working-copy", "op", "log", "--no-graph", "--limit", "4", "-T", template])?
+    let saw_review = false
+    let latest = ""
+    let operation = ""
+    let parent = ""
+    let before = ""
+    for line in lines.lines() {
+        let f = line.split(" ")
+        if f.len() != 4 || f[0].len() != 128 || !(f[1] == "true" || f[1] == "false") || !(f[2] == "true" || f[2] == "false") { fail log_error() }
+        if f[0] == reviewed || f[3] == reviewed { saw_review = true }
+        if latest.is_empty() { latest = f[0].clone(); before = latest.clone() }
+        if f[2] == "true" {
+            if f[1] == "false" { operation = f[0].clone(); parent = f[3].clone() }
+            if f[0] == before { before = f[3].clone() }
+        }
+    }
+    if latest.is_empty() || (!saw_review && operation.is_empty()) { fail log_error() }
+    WriteHead { id: latest, parent, operation, wrote: !operation.is_empty(), concurrent: before != reviewed }
+}
+
+priv fn recovery(head: WriteHead) -> str {
+    if head.id == head.operation {
+        "Check jj op log. Use u only if ${head.operation[0..12]} is still latest; undo takes back only that operation."
+    } else {
+        "Check jj op log. To undo only this app's write, select operation ${head.operation[0..12]}, not the latest operation."
+    }
+}
+
+priv const DISK_ADVICE: str = "Files may not match @. Run jj status. If jj says the workspace is stale, run jj workspace update-stale."
+
+priv fn check_editor_write(root: str, reviewed: str, revision: jjevolved.model.Revision, marker: str, failed: bool = false) -> str needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    try {
+        let head = write_head(root, reviewed, marker, true)?
+        if !head.wrote {
+            if failed { return "" }
+            return ""
+        }
+        let change = "change_id(${revision.change_id})"
+        let written = run(root, ["--ignore-working-copy", "--at-op", head.operation.clone(), "log", "--no-graph", "-r", "$change ~ at_operation($reviewed, $change)", "-T", "commit_id"])?
+        if !valid_commit_id(written) { fail log_error() }
+        if !head.concurrent && !failed { return "" }
+        let now = run(root, ["--ignore-working-copy", "--at-op", head.id.clone(), "log", "--no-graph", "-r", "present($change)", "-T", "commit_id.short(12) ++ \"\\n\""])?
+        let state = if now.lines().len() > 1 { "The change is divergent." } else { "The change is not divergent." }
+        let why = if head.concurrent { "Another jj command changed the repository while the editor was open." } else { "jj reported an error after writing." }
+        let advice = if failed { "\n$DISK_ADVICE" } else { "" }
+        "Done with a warning. $why\nCommit ${written[0..12]} of change ${revision.change_id[0..8]} holds the edited description. $state Visible commits: ${std.text.join(now.lines(), ", ")}.\n${recovery(head)}$advice"
+    } catch {
+        jjevolved.model.JjError { .. } => fail jj_error("The editor result couldn't be checked. Check jj op log and the graph before trying again.")
+    }
+}
+
+priv fn source_of(action: jjevolved.model.Mutation) -> Option<jjevolved.model.Revision> {
+    match action {
+        .Describe { revision, .. } | .Edit { revision } | .Abandon { revision } => .Some(revision.clone())
+        .Rebase { rebase } => .Some(rebase.revision.clone())
+        .Squash { squash } => .Some(squash.revision.clone())
+        _ => .None
+    }
+}
+
+/// Only on interference: descendants added since review whose old commits the write replaced.
+priv fn extra_descendants(root: str, reviewed: str, head: WriteHead, source: str) -> str needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    let extra = "at_operation(${head.parent}, $source::) ~ at_operation($reviewed, $source::)"
+    let ids = run(root, ["--ignore-working-copy", "--at-op", head.id.clone(), "log", "--no-graph", "-r", "($extra) ~ ::visible_heads()", "-T", "change_id ++ \"\\n\""])?
+    let count = ids.lines().len()
+    if count == 0 { "" } else if count == 1 { "One more descendant rebased than reviewed.\n" } else { "$count more descendants rebased than reviewed.\n" }
+}
+
+/// Moving just one revision can also rewrite its destination (a descendant filling the gap).
+/// A change ID alone can't distinguish divergent versions. Check the predecessor and the operation
+/// that produced this exact commit before accepting it in place of the selected revision.
+priv fn follows_review(root: str, head: WriteHead, selected: jjevolved.model.Revision, id: str) -> bool needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    if id == selected.commit_id { return true }
+    if !head.wrote { return false }
+    let template = "operation.id() ++ ' ' ++ commit.change_id() ++ ' ' ++ predecessors.map(|p| p.commit_id()).join(' ')"
+    let record = run(root, ["--ignore-working-copy", "--at-op", head.operation.clone(), "evolog", "--no-graph", "-n1", "-r", id.clone(), "-T", template])?
+    let fields = record.split(" ")
+    if fields.len() < 3 { fail log_error() }
+    fields[0] == head.operation && fields[1] == selected.change_id && fields.contains(selected.commit_id)
+}
+
+priv fn check_write(root: str, p: jjevolved.model.PreparedMutation, marker: str, failure: str = "") -> jjevolved.model.Applied needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.ApplyError } {
+    try {
+        let head = write_head(root, p.operation_id, marker)?
+        if !head.wrote && !failure.is_empty() {
+            if failure.contains("The revset has fewer than the expected 1 revisions (got 0)") { fail jjevolved.model.ApplyError.Failed { message: REWRITTEN_MESSAGE } }
+            fail jjevolved.model.ApplyError.Failed { message: failure.clone() }
+        }
+        // Undo can legitimately restore divergent versions. Compare with the state it restores
+        // as well as the review, while still checking for divergence caused by a late snapshot.
+        let revset = if p.action is .Undo { .. } {
+            "@ | (divergent() ~ at_operation(${p.operation_id}, divergent()) ~ at_operation(${p.operation_id}-, divergent()))"
+        } else { "@" }
+        let source = source_of(p.action)
+        if source is .Some(r) { revset = "$revset | present(change_id(${r.change_id}))" }
+        if p.action is .Squash { squash } { revset = "$revset | present(change_id(${squash.destination.change_id}))" }
+        let out = run(root, ["--ignore-working-copy", "--at-op", head.id.clone(), "log", "--no-graph", "-r", revset, "-T", revision_template()])?
+        let current = ""
+        let undo_diverged = false
+        let parents: Vec<str> = []
+        let versions: Vec<jjevolved.model.Revision> = []
+        let destinations: Vec<str> = []
+        for row in out.lines() {
+            let r = parse_revision(decode_raw(row)?)?
+            if p.action is .Undo { .. } && !r.is_working_copy { undo_diverged = true }
+            if r.is_working_copy { current = r.commit_id.clone(); parents = r.parents.clone() }
+            if source is .Some(s) && s.change_id == r.change_id { versions.push(r.clone()) }
+            if p.action is .Squash { squash } && squash.destination.change_id == r.change_id { destinations.push(r.commit_id.clone()) }
+        }
+        if current.is_empty() { fail log_error() }
+        // A sibling version already present when we started isn't a new divergence. Never
+        // discard evidence of interference in the gap or a snapshot that changed the target.
+        if !head.concurrent && (head.parent == p.operation_id || head.id == p.operation_id) {
+            if source is .Some(s) && (versions.len() > 1 || p.action is .Abandon { .. } || p.action is .Squash { squash } && squash.files.is_empty()) {
+                let chosen: Vec<jjevolved.model.Revision> = []
+                for r in versions { if follows_review(root, head, s, r.commit_id)? { chosen.push(r.clone()) } }
+                versions = move chosen
+            }
+            if p.action is .Squash { squash } && destinations.len() > 1 {
+                let chosen: Vec<str> = []
+                for id in destinations { if follows_review(root, head, squash.destination, id)? { chosen.push(id.clone()) } }
+                destinations = move chosen
+            }
+        }
+        let unexpected = versions.len() > 1 || undo_diverged
+        let detail = if unexpected { "The change is divergent.\n" } else { "" }
+        match p.action {
+            .New { parent } => if parents != [parent.commit_id.clone()] { unexpected = true; detail = "@ is not on the reviewed parent.\n" }
+            .Edit { revision } => if current != revision.commit_id { unexpected = true; detail = "${detail}@ is not the selected commit.\n" }
+            .Describe { description, .. } => {
+                let saved = ""
+                for r in versions {
+                    let text = jjevolved.model.stored_description(r)
+                    if text == description || text == "$description\n" { saved = r.commit_id.clone() }
+                }
+                if saved.is_empty() { unexpected = true; detail = "${detail}The typed description wasn't found on the visible change.\n" }
+                else { detail = "${detail}Commit ${saved[0..12]} holds the typed description.\n" }
+            }
+            .Abandon { revision } => {
+                if !head.wrote { unexpected = true; detail = "Nothing was abandoned by this command.\n" }
+                else if !versions.is_empty() { unexpected = true; detail = "Another version of the change remains visible.\n" }
+                else { detail = "Abandoned ${revision.commit_id[0..12]}.\n" }
+            }
+            .Squash { squash } => {
+                if !head.wrote && !head.concurrent { fail jjevolved.model.ApplyError.Failed { message: "Nothing was squashed: jj found nothing to move." } }
+                if destinations.len() != 1 || destinations.contains(squash.destination.commit_id) { unexpected = true; detail = "${detail}The destination didn't resolve to one rewritten commit.\n" }
+                else { detail = "${detail}Squash destination: ${destinations[0][0..12]}.\n" }
+                if !versions.is_empty() {
+                    let remaining = versions[0]
+                    if squash.files.is_empty() || remaining.commit_id == squash.revision.commit_id { unexpected = true }
+                    detail = "${detail}Source ${remaining.commit_id[0..12]} remains.\n"
+                }
+            }
+            .Rebase { rebase } => {
+                if versions.is_empty() { unexpected = true; detail = "The rebased change isn't visible.\n" }
+                else if rebase.target == .Onto {
+                    let parents = versions[0].parents
+                    if parents.len() != 1 || !follows_review(root, head, rebase.destination, parents[0])? {
+                        unexpected = true
+                        detail = "${detail}The change isn't on the requested parent.\n"
+                    }
+                }
+            }
+            _ => ()
+        }
+        if failure.is_empty() && !head.concurrent && !unexpected { return jjevolved.model.Applied {} }
+        let before = working_copy_commit(root, if head.wrote { head.parent.clone() } else { p.operation_id.clone() })?
+        if !valid_commit_id(before) { fail log_error() }
+        let movement = if current == before { "@ stayed at ${current[0..12]}." } else { "@ moved from ${before[0..12]} to ${current[0..12]}." }
+        if head.concurrent && head.wrote && source is .Some(r) { detail = "$detail${extra_descendants(root, p.operation_id, head, r.commit_id)?}" }
+        let why = if head.concurrent { "Another jj command changed the repository between review and write." } else if !failure.is_empty() { "jj reported an error after writing." } else { "The result differs from the review." }
+        if !head.wrote { fail jjevolved.model.ApplyError.Unknown { message: "$why\n$detail$movement\nCheck jj op log before undoing anything." } }
+        let advice = if failure.is_empty() { "" } else { "\n$failure\n$DISK_ADVICE" }
+        jjevolved.model.Applied { report: "Done with a warning. $why\n$detail$movement\n${recovery(head)}$advice" }
+    } catch {
+        jjevolved.model.JjError { .. } => fail .Unknown { message: "The result couldn't be checked. Check jj op log and the graph before trying again." }
+        _ => ?
+    }
+}
