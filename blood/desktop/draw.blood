@@ -8,13 +8,18 @@ fn mono() -> ui.Font { ui.Font.sized(MONO_PT, ui.FACE_MONO) }
 
 /// What gets the keys: the field while something is typed, else the window.
 pub fn focus_of(a: App) -> ui.Id {
-    if a.is_opening { ui.key("root").child("sheet").child("panel").child("field") } else { ui.key("root") }
+    let sheet = ui.key("root").child("sheet")
+    match a.focus_place() { 0 => ui.key("root"), 1 => sheet, _ => sheet.child("panel").child("field") }
+}
+
+/// Where the keys belong, as `App.focus_at` numbers it.
+pub fn App.focus_place(a: App) -> u64 {
+    if a.typing() is .Line { 2 } else if a.has_tab() && !(a.tabs[a.at].sheet is .Nothing) { 1 } else { 0 }
 }
 
 /// The folder's name, or the path while it isn't known what is there.
 pub fn tab_title(a: App, at: u64) -> str {
-    let t = a.tabs[at]
-    let path = if t.root.is_empty() { t.path.clone() } else { t.root.clone() }
+    let path = if a.tabs[at].root.is_empty() { a.tabs[at].path.clone() } else { a.tabs[at].root.clone() }
     let name = last_part(path)
     jjevolved.preview.clean(if name.is_empty() { path } else { name })
 }
@@ -31,33 +36,40 @@ pub fn draw(a: App, mut v: ui.View<Msg>) {
     // Everything is placed by this width, which depends on the font the system has.
     let sample = "0000000000000000000000000000000000000000"
     a.char_seen.store((v.measure_text(sample, mono()) * 25.6).to_u32(), .Release)
+    a.drawn_focus.store(a.focus_place(), .Release)
     let root = v.style(ui.Style { bg: .Some(p.bg), clip_children: true })
-    let is_typing = a.is_opening
-    v.col("root", ui.Box { h: .Fill, style: root }) { mut v =>
-        draw_tabs(a, mut v)
-        draw_bar(a, mut v)
-        if a.has_tab() {
-            if a.tabs[a.at].notice is .Some(n) { draw_notice(a, n, mut v) }
-            draw_body(a, mut v)
-        } else { v.rect("empty", ui.Box { h: .Fill }) }
-        draw_status(a, mut v)
-        if a.is_opening { draw_opening(a, mut v) }
+    let typing = a.typing()
+    let has_keys = a.has_keys
+    v.stack("root", ui.Box { w: .Fixed(a.width), h: .Fixed(a.height), style: root }) { mut v =>
+        v.col("main", ui.Box { w: .Fixed(a.width), h: .Fixed(a.height) }) { mut v =>
+            draw_tabs(a, mut v)
+            draw_bar(a, mut v)
+            if a.has_tab() {
+                if !a.tabs[a.at].notices.is_empty() { draw_notice(a, a.tabs[a.at].notices[0], mut v) }
+                draw_body(a, mut v)
+            } else { v.rect("empty", ui.Box { h: .Fill }) }
+            draw_status(a, mut v)
+        }
+        if a.is_opening { draw_opening(a, mut v) } else if a.has_tab() { draw_sheet(a, a.tabs[a.at], mut v) }
     }
-    v.on_input({ move e => root_input(move e, is_typing) })
+    v.on_input({ move e => root_input(move e, typing, has_keys) })
 }
 
-/// The window's own keys come before the toolkit's. While something is typed, only those that leave the field do.
-fn root_input(move e: ui.InputEvent, is_typing: bool) -> ui.Reply<Msg> {
+/// The window's own keys come before the toolkit's. While something is typed, only those that leave the field do, and while a
+/// button has the focus, Enter and the space bar press it.
+fn root_input(move e: ui.InputEvent, typing: Typing, has_keys: bool) -> ui.Reply<Msg> {
     let mods = e.mods
     match e.kind {
         .Key { key, repeat } => {
-            if is_typing && !(key is .Escape | .Enter | .Up | .Down) { return .Pass }
-            // Tab and the space bar work the controls.
-            if key is .Tab | .Space && !mods.cmd && !mods.ctrl { return .Pass }
+            if typing is .Line && !(key is .Escape | .Enter | .Up | .Down | .Tab) { return .Pass }
+            let is_plain = mods == ui.Mods {}
+            if typing is .Nothing && !has_keys && is_plain && key is .Tab | .Space | .Enter { return .Pass }
             .Send(.Key { key, mods, is_repeat: repeat })
         }
-        .KeyUp { key } => if is_typing { .Pass } else { .Send(.KeyUp { key }) }
-        .Text { text } => if is_typing { .Pass } else { .Send(.Text { text: text.clone() }) }
+        .KeyUp { key } => if typing is .Line { .Pass } else { .Send(.KeyUp { key }) }
+        .Text { text } => if typing is .Line { .Pass } else { .Send(.Text { text: text.clone() }) }
+        .Focus => .Send(.Focused { is_own: true })
+        .Blur => .Send(.Focused { is_own: false })
         _ => .Pass
     }
 }
@@ -125,13 +137,49 @@ fn draw_tabs(a: App, mut v: ui.View<Msg>) {
     }
 }
 
+const ACTIONS: [(Act, str); 7] = [
+    (.New, "New"), (.Edit, "Edit"), (.Describe, "Describe"), (.Rebase, "Rebase"), (.Squash, "Squash"), (.Abandon, "Abandon"), (.Undo, "Undo")
+]
+
+/// What is being chosen, in place of the actions.
+fn draw_choice(a: App, c: jjevolved.app.Choice, mut v: ui.View<Msg>) {
+    let p = a.palette
+    let s = v.style(ui.Style { font: medium(12.5), color: .Some(p.text), pad: ui.Insets.xy(4.0, 0.0) })
+    let id = jjevolved.model.short_change_id(c.source)
+    let what = if c.is_squash { "Squash $id into the selected change" } else {
+        let along = if c.descendants && c.scope.len() > 1 { " and ${c.scope.len() - 1} descendant${if c.scope.len() == 2 { "" } else { "s" }}" } else { "" }
+        let place = match c.target {
+            .Onto => "onto", .Before => "before", .After => "after"
+            .Between => if c.after is .Some(r) && c.is_second { "after ${jjevolved.model.short_change_id(r)} and before" } else { "between two changes: first, after" }
+        }
+        "Rebase $id$along $place the selected change"
+    }
+    v.text("choice", what, s)
+    v.space()
+    if !c.is_squash {
+        button(mut v, p, "scope", "With descendants", c.descendants, .Do { act: .ToggleScope })
+        button(mut v, p, "target", jjevolved.model.rebase_target_name(c.target), true, .Do { act: .NextTarget })
+    }
+    button(mut v, p, "cancel", "Cancel", false, .Do { act: .Cancel })
+    main_button(mut v, p, "choose", if c.target is .Between && !c.is_second { "Next" } else { "Review" }, true, .Do { act: .ChooseHere })
+}
+
+/// The button that goes on.
+fn main_button(mut v: ui.View<Msg>, p: Palette, key: str, label: str, is_ready: bool, move msg: Msg) {
+    let s = v.style(ui.Style {
+        pad: ui.Insets.xy(12.0, 5.0), radius: 5.0, font: strong(12.0), color: .Some(if is_ready { p.on_accent } else { p.dim })
+        bg: .Some(if is_ready { p.accent } else { p.raised }), hover_bg: .Some(if is_ready { ui.Color.mix_srgb(p.accent, p.text, 0.18) } else { p.raised })
+    })
+    v.button_styled(key, label, s, move msg)
+}
+
 fn draw_bar(a: App, mut v: ui.View<Msg>) {
     let p = a.palette
     let bar = v.style(ui.Style { bg: .Some(p.panel), pad: ui.Insets.xy(10.0, 0.0), clip_children: true })
     v.row("bar", ui.Box { h: .Fixed(BAR_H), gap: 4.0, align: .Center, style: bar }) { mut v =>
         if a.has_tab() {
-            button(mut v, p, "refresh", "Refresh", false, .Do { act: .Refresh })
-            button(mut v, p, "at", "Working copy", false, .Do { act: .GoToWorkingCopy })
+            if a.tabs[a.at].choice is .Some(c) { return draw_choice(a, c, mut v) }
+            for (act, label) in ACTIONS { button(mut v, p, label, label, false, .Do { act }) }
             v.space()
             button(mut v, p, "wrap", "Wrap", a.prefs.is_wrapped, .Do { act: .ToggleWrap })
             button(mut v, p, "side", "Inspector", a.is_inspector_shown, .Do { act: .ToggleInspector })
@@ -147,9 +195,11 @@ fn draw_notice(a: App, n: Notice, mut v: ui.View<Msg>) {
     let ink = if n.is_error { p.danger } else { p.warning }
     let s = v.style(ui.Style { bg: .Some(ui.Color.mix_srgb(p.panel, ink, 0.14)), pad: ui.Insets.xy(12.0, 0.0), clip_children: true })
     v.row("notice", ui.Box { h: .Fixed(NOTICE_H), align: .Center, gap: 8.0, style: s }) { mut v =>
-        let text = fitted(mut v, jjevolved.repository.terminal_text(n.text), sans(12.5), a.width - 130.0)
+        let more = a.tabs[a.at].notices.len() - 1
+        let text = fitted(mut v, "${jjevolved.app.sentences(n.text)}${if more > 0 { "  (+$more more)" } else { "" }}", sans(12.5), a.width - 200.0)
         let ts = v.style(ui.Style { font: sans(12.5), color: .Some(p.text) })
         v.text_box("text", text, .Fill, .Hug, ts)
+        button(mut v, p, "details", "Details", false, .Do { act: .ShowNotice })
         button(mut v, p, "dismiss", "Dismiss", false, .Do { act: .DismissNotice })
     }
 }
@@ -158,10 +208,10 @@ fn draw_body(a: App, mut v: ui.View<Msg>) {
     let l = a.layout()
     v.row("body", ui.Box { h: .Fixed(l.body_h) }) { mut v =>
         if l.graph_w > 0.0 {
-            draw_graph(a, l, mut v)
+            draw_graph(a, a.tabs[a.at], l, mut v)
             if l.side_w > 0.0 { draw_divider(a, mut v) }
         }
-        if l.side_w > 0.0 { draw_side(a, l, mut v) }
+        if l.side_w > 0.0 { draw_side(a, a.tabs[a.at], l, mut v) }
     }
 }
 
@@ -198,9 +248,8 @@ fn wheel(e: ui.InputEvent, pane: Pane) -> ui.Reply<Msg> {
     if e.kind is .Wheel { dx, dy, .. } { .Send(.Wheel { pane, dx, dy }) } else { .Pass }
 }
 
-fn draw_graph(a: App, l: Layout, mut v: ui.View<Msg>) {
+fn draw_graph(a: App, t: Tab, l: Layout, mut v: ui.View<Msg>) {
     let p = a.palette
-    let t = a.tabs[a.at]
     let s = v.style(ui.Style { bg: .Some(p.panel), clip_children: true })
     let n = t.snapshot.graph.len()
     v.stack("graph", ui.Box { w: .Fixed(l.graph_w), h: .Fixed(l.body_h), style: s }) { mut v =>
@@ -227,7 +276,9 @@ fn draw_graph_row(a: App, t: Tab, i: u64, w: f32, mut v: ui.View<Msg>) {
     let row = t.snapshot.graph[i]
     let rev: Option<u64> = match row { .Revision { rev, .. } | .Description { rev, .. } => .Some(rev), .Edge { .. } => .None }
     let is_selected = rev == .Some(t.selected)
-    let s = v.style(ui.Style { bg: .Some(if is_selected { p.selected } else { ui.Color.clear() }), hover_bg: .Some(if is_selected { p.selected } else { p.raised }), clip_children: true })
+    let moves = rev is .Some(at) && t.snapshot.revisions.get_view(at) is .Some(r) && t.moves(r)
+    let back = if is_selected { p.selected } else if moves { ui.Color.mix_srgb(p.panel, p.warning, 0.13) } else { ui.Color.clear() }
+    let s = v.style(ui.Style { bg: .Some(back), hover_bg: .Some(if is_selected || moves { back } else { p.raised }), clip_children: true })
     v.stack_ix(i, ui.Box { w: .Fixed(w), h: .Fixed(ROW_H), style: s }) { mut v =>
         if is_selected { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, 2.5, ROW_H), fill: p.accent }) }
         let cw = a.char_w
@@ -283,6 +334,7 @@ fn draw_revision(t: Tab, r: jjevolved.model.Revision, from: f32, w: f32, cw: f32
     let n = std.num.min(r.change_prefix.len(), id.len())
     let x = put(mut v, id[0..n].clone(), from, w - from, ROW_H, mono(), p.accent)
     x = put(mut v, id[n..].clone(), x, w - x, ROW_H, mono(), p.dim) + cw
+    if t.moves(r) { x = put(mut v, "moves", x, w - x - 12.0, ROW_H, medium(11.5), p.warning) + cw }
     if r.is_working_copy { x = put(mut v, "working copy", x, w - x - 12.0, ROW_H, medium(11.5), p.accent) + cw }
     if r.has_conflict { x = put(mut v, "conflict", x, w - x - 12.0, ROW_H, medium(11.5), p.danger) + cw }
     let labels: Vec<str> = []
@@ -396,9 +448,8 @@ fn dot(mut v: ui.View<Msg>, x: f32, y: f32, r: f32, color: ui.Color, is_full: bo
     })
 }
 
-fn draw_side(a: App, l: Layout, mut v: ui.View<Msg>) {
+fn draw_side(a: App, t: Tab, l: Layout, mut v: ui.View<Msg>) {
     let p = a.palette
-    let t = a.tabs[a.at]
     let s = v.style(ui.Style { bg: .Some(p.panel), clip_children: true })
     v.col("side", ui.Box { w: .Fixed(l.side_w), h: .Fixed(l.body_h), style: s }) { mut v =>
         draw_head(a, t, l, mut v)
@@ -474,7 +525,7 @@ fn draw_diff(a: App, t: Tab, l: Layout, mut v: ui.View<Msg>) {
             let at = shown(n, LINE_H, t.diff_scroll, l.diff_h)
             let digits = gutter_digits(t.diff)
             v.list("rows", ui.Box { w: .Fixed(l.side_w), h: .Fixed(l.diff_h) }, at) { mut v =>
-                if at.first < at.end { draw_lines(a, t, at.first, at.end, l.side_w, digits, mut v) }
+                if at.first < at.end { draw_lines(a, t.diff, t.rows, t.diff_x, 0, at.first, at.end, l.side_w, digits, mut v) }
             }
             v.stack("thumb", ui.Box { w: .Fixed(l.side_w), h: .Fixed(l.diff_h) }) { mut v =>
                 draw_thumb(mut v, p, l.side_w, l.diff_h, t.diff_scroll, n.to_f32() * LINE_H)
@@ -484,27 +535,27 @@ fn draw_diff(a: App, t: Tab, l: Layout, mut v: ui.View<Msg>) {
     v.on_input({ move e => wheel(e, .Diff) })
 }
 
-/// Draws rows `from..end` of the diff.
-fn draw_lines(a: App, t: Tab, from: u64, end: u64, w: f32, digits: u32, mut v: ui.View<Msg>) {
-    let i = t.rows.line_at(from)
-    let sides = jjevolved.preview.sides_before(t.diff, i)
-    let hunk = t.diff.lines[i].hunk
+/// Draws rows `from..end` of `diff`, whose rows in the list start at `base`.
+fn draw_lines(a: App, diff: jjevolved.preview.Diff, rows: DiffRows, side_x: f32, base: u64, from: u64, end: u64, w: f32, digits: u32, mut v: ui.View<Msg>) {
+    let i = rows.line_at(from)
+    let sides = jjevolved.preview.sides_before(diff, i)
+    let hunk = diff.lines[i].hunk
     let row = from
     let spans: Vec<syntax.Span> = []
-    while row < end && i < t.diff.lines.len() {
-        let line = t.diff.lines[i]
+    while row < end && i < diff.lines.len() {
+        let line = diff.lines[i]
         // Each hunk is lexed from its start.
         if line.hunk != hunk {
             hunk = line.hunk
-            sides = jjevolved.preview.sides_before(t.diff, i)
+            sides = jjevolved.preview.sides_before(diff, i)
         }
-        let raw = t.diff.line_text(i)
-        let code = jjevolved.preview.clean(if has_sign(t.diff, i) { raw[1..].clone() } else { raw.to_owned() })
-        sides.lex(t.diff, i, code, mut spans)
-        let first = t.rows.starts[i].to_u64()
-        let next = t.rows.starts[i + 1].to_u64()
+        let raw = diff.line_text(i)
+        let code = jjevolved.preview.clean(if has_sign(diff, i) { raw[1..].clone() } else { raw.to_owned() })
+        sides.lex(diff, i, code, mut spans)
+        let first = rows.starts[i].to_u64()
+        let next = rows.starts[i + 1].to_u64()
         while row < std.num.min(next, end) {
-            draw_line(a, t, i, row, row - first, code, spans, w, digits, mut v)
+            draw_line(a, diff, rows, side_x, i, base + row, row - first, code, spans, w, digits, mut v)
             row += 1
         }
         i += 1
@@ -512,17 +563,17 @@ fn draw_lines(a: App, t: Tab, from: u64, end: u64, w: f32, digits: u32, mut v: u
 }
 
 /// Draws part `part` of line `i`, as row `row`.
-fn draw_line(a: App, t: Tab, i: u64, row: u64, part: u64, code: str, spans: Vec<syntax.Span>, w: f32, digits: u32, mut v: ui.View<Msg>) {
+fn draw_line(a: App, diff: jjevolved.preview.Diff, rows: DiffRows, side_x: f32, i: u64, row: u64, part: u64, code: str, spans: Vec<syntax.Span>, w: f32, digits: u32, mut v: ui.View<Msg>) {
     let p = a.palette
-    let line = t.diff.lines[i]
+    let line = diff.lines[i]
     let cw = a.char_w
     let is_code = line.kind is .Added | .Removed | .Context
     let back = match line.kind { .Added => p.added_bg, .Removed => p.removed_bg, .Hunk => p.raised, _ => ui.Color.clear() }
     let s = v.style(ui.Style { bg: .Some(back), clip_children: true })
     v.stack_ix(row, ui.Box { w: .Fixed(w), h: .Fixed(LINE_H), style: s }) { mut v =>
         let gutter = if is_code { gutter_width(digits, cw) } else { 14.0 }
-        let cols = if t.rows.cols > 0 { t.rows.cols } else { ((w - gutter) / cw).to_u64() + 2 }
-        let skip = if t.rows.cols > 0 { part * cols } else { (t.diff_x / cw).to_u64() }
+        let cols = if rows.cols > 0 { rows.cols } else { ((w - gutter) / cw).to_u64() + 2 }
+        let skip = if rows.cols > 0 { part * cols } else { (side_x / cw).to_u64() }
         let (start, end) = slice_columns(code, skip, skip + cols)
         if is_code && part == 0 {
             if line.number > 0 {
@@ -533,7 +584,7 @@ fn draw_line(a: App, t: Tab, i: u64, row: u64, part: u64, code: str, spans: Vec<
         }
         if start >= end { return }
         let ink = match line.kind {
-            .Header => if t.diff.files.any({ f => f.first.to_u64() == i }) { p.text } else { p.dim }
+            .Header => if diff.files.any({ f => f.first.to_u64() == i }) { p.text } else { p.dim }
             .Hunk => p.muted, .Meta => p.muted, .NoNewline => p.dim, _ => p.text
         }
         if !is_code || spans.is_empty() {
@@ -575,20 +626,22 @@ fn draw_status(a: App, mut v: ui.View<Msg>) {
     v.stack("status", ui.Box { h: .Fixed(STATUS_H - 1.0), style: s }) { mut v =>
         if !a.prefs_error.is_empty() && (!a.has_tab() || a.tabs[a.at].message.is_empty()) {
             let _ = put(mut v, a.prefs_error, 12.0, a.width - 24.0, STATUS_H - 1.0, sans(12.0), p.warning)
-        } else if a.has_tab() {
-            let t = a.tabs[a.at]
-            let n = t.snapshot.revisions.len()
-            let count = if n == 0 { "" } else { "$n${if t.snapshot.has_more { "+" } else { "" }} revisions" }
-            let cw = v.measure_text(count, sans(12.0))
-            if !t.message.is_empty() { let _ = put(mut v, jjevolved.repository.terminal_text(t.message), 12.0, a.width - cw - 40.0, STATUS_H - 1.0, sans(12.0), if t.is_error { p.danger } else { p.muted }) }
-            else { let _ = put(mut v, jjevolved.preview.clean(t.root), 12.0, a.width - cw - 40.0, STATUS_H - 1.0, sans(12.0), p.dim) }
-            let _ = put(mut v, count, a.width - cw - 14.0, cw + 2.0, STATUS_H - 1.0, sans(12.0), p.dim)
-        }
+        } else if a.has_tab() { draw_status_text(a, a.tabs[a.at], mut v) }
     }
 }
 
+fn draw_status_text(a: App, t: Tab, mut v: ui.View<Msg>) {
+    let p = a.palette
+    let n = t.snapshot.revisions.len()
+    let count = if n == 0 { "" } else { "$n${if t.snapshot.has_more { "+" } else { "" }} revisions" }
+    let cw = v.measure_text(count, sans(12.0))
+    if !t.message.is_empty() { let _ = put(mut v, jjevolved.repository.terminal_text(t.message), 12.0, a.width - cw - 40.0, STATUS_H - 1.0, sans(12.0), if t.is_error { p.danger } else { p.muted }) }
+    else { let _ = put(mut v, jjevolved.preview.clean(t.root), 12.0, a.width - cw - 40.0, STATUS_H - 1.0, sans(12.0), p.dim) }
+    let _ = put(mut v, count, a.width - cw - 14.0, cw + 2.0, STATUS_H - 1.0, sans(12.0), p.dim)
+}
+
 /// Opens the dimmed layer and the panel that every sheet is drawn in. `close_sheet` ends it.
-fn open_sheet(a: App, w: f32, mut v: ui.View<Msg>) -> Sheet {
+fn open_sheet(a: App, w: f32, mut v: ui.View<Msg>) -> Frame {
     let p = a.palette
     let back = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.from_rgb(0x000000, 0.42)), pad: ui.Insets { left: 0.0, top: 64.0, right: 0.0, bottom: 24.0 } })
     let panel = v.style(ui.Style {
@@ -597,16 +650,19 @@ fn open_sheet(a: App, w: f32, mut v: ui.View<Msg>) -> Sheet {
     })
     let layer = v.open_col("sheet", ui.Box { w: .Fixed(a.width), h: .Fixed(a.height), align: .Center, style: back })
     let inner = v.open_col("panel", ui.Box { w: .Fixed(std.num.min(w, a.width - 40.0)), h: .Hug, gap: 10.0, style: panel })
-    Sheet { layer: move layer, inner: move inner }
+    Frame { layer: move layer, inner: move inner }
 }
 
-struct Sheet { layer: ui.Group, inner: ui.Group }
+struct Frame { layer: ui.Group, inner: ui.Group }
 
-fn close_sheet(mut v: ui.View<Msg>, move s: Sheet) {
-    let Sheet { layer, inner } = move s
+fn close_sheet(a: App, mut v: ui.View<Msg>, move s: Frame) {
+    let Frame { layer, inner } = move s
     v.end(move inner)
     v.describe_dialog()
     v.end(move layer)
+    let typing = a.typing()
+    let has_keys = a.has_keys
+    v.on_input({ move e => root_input(move e, typing, has_keys) })
 }
 
 fn heading(mut v: ui.View<Msg>, p: Palette, text: str) {
@@ -626,22 +682,224 @@ fn field(mut v: ui.View<Msg>, p: Palette, key: str, label: str, f: ui.TextField,
 
 fn draw_opening(a: App, mut v: ui.View<Msg>) {
     let p = a.palette
-    let offered = a.offered()
     let s = open_sheet(a, 620.0, mut v)
     heading(mut v, p, "Open workspace")
-    field(mut v, p, "field", "Folder path", a.field, sans(13.0), { move change => .Edited { change: move change } })
-    if !a.open_error.is_empty() { hint(mut v, "error", a.open_error, p.danger) }
-    v.col("recent", ui.Box { gap: 1.0 }) { mut v =>
-        for i in 0..std.num.min(offered.len(), 12) {
-            let is_on = i == a.choice
-            let s = v.style(ui.Style { bg: .Some(if is_on { p.selected } else { ui.Color.clear() }), hover_bg: .Some(p.hover), radius: 5.0, clip_children: true })
-            v.stack_ix(i, ui.Box { h: .Fixed(28.0), style: s }) { mut v =>
-                let _ = put(mut v, jjevolved.preview.clean(offered[i]), 10.0, 560.0, 28.0, sans(12.5), p.text)
-                v.on_click(.Choose { at: i })
-            }
-            v.describe(0, jjevolved.preview.clean(offered[i]))
+    field(mut v, p, "field", "Folder path", a.list.field, sans(13.0), { move change => .Edited { change: move change } })
+    draw_items(a, a.list, 588.0, mut v)
+    hint(mut v, "hint", "Type the path of a folder in a jj repository and press Enter.", p.dim)
+    close_sheet(a, mut v, move s)
+}
+
+const ITEM_H: f32 = 28.0
+/// How many rows of a list are shown at a time.
+pub const LIST_ROWS: u64 = 13
+
+/// The note and the rows of a list.
+fn draw_items(a: App, b: ListBox, w: f32, mut v: ui.View<Msg>) {
+    let p = a.palette
+    if !b.note.is_empty() { draw_note(mut v, p, b, w) }
+    let n = b.items.len()
+    if n == 0 { return }
+    let height = std.num.min(n, LIST_ROWS).to_f32() * ITEM_H
+    let at = shown(n, ITEM_H, b.scroll, height)
+    let s = v.style(ui.Style { clip_children: true })
+    v.stack("items", ui.Box { w: .Fixed(w), h: .Fixed(height), style: s }) { mut v =>
+        v.list("rows", ui.Box { w: .Fixed(w), h: .Fixed(height) }, at) { mut v =>
+            for i in at.first..at.end { draw_item(p, b.items[i], i, i == b.at, w, mut v) }
+        }
+        v.stack("thumb", ui.Box { w: .Fixed(w), h: .Fixed(height) }) { mut v => draw_thumb(mut v, p, w, height, b.scroll, n.to_f32() * ITEM_H) }
+    }
+    v.on_input({ move e => wheel(e, .Sheet) })
+}
+
+fn draw_item(p: Palette, item: Item, i: u64, is_on: bool, w: f32, mut v: ui.View<Msg>) {
+    let s = v.style(ui.Style { bg: .Some(if is_on && !item.is_header { p.selected } else { ui.Color.clear() }), hover_bg: .Some(if item.is_header { ui.Color.clear() } else if is_on { p.selected } else { p.raised }), radius: 5.0, clip_children: true })
+    v.stack_ix(i, ui.Box { w: .Fixed(w), h: .Fixed(ITEM_H), style: s }) { mut v =>
+        if item.is_header {
+            let _ = put(mut v, item.name, 10.0, w - 20.0, ITEM_H, strong(11.0), p.dim)
+        } else {
+            let x: f32 = 10.0
+            if !item.key.is_empty() { x = std.num.max(put(mut v, item.key, x, 90.0, ITEM_H, mono(), p.accent) + 12.0, 44.0) }
+            let end = put(mut v, item.name, x, (w - x) * (if item.detail.is_empty() { 1.0 } else { 0.62 }) - 10.0, ITEM_H, sans(12.5), p.text)
+            let _ = put(mut v, item.detail, end + 14.0, w - end - 28.0, ITEM_H, sans(11.5), p.dim)
+            v.on_click(.Choose { at: i })
         }
     }
-    hint(mut v, "hint", "Type the path of a folder in a jj repository and press Enter.", p.dim)
-    close_sheet(mut v, move s)
+    v.describe(0, if item.detail.is_empty() { item.name.clone() } else { "${item.name}: ${item.detail}" })
+}
+
+/// What a sheet has to say. It wraps, since its end matters as much as its start.
+fn draw_note(mut v: ui.View<Msg>, p: Palette, b: ListBox, w: f32) {
+    let s = v.style(ui.Style { font: sans(12.0), color: .Some(if b.is_error { p.danger } else { p.muted }) })
+    v.text_box("note", jjevolved.repository.terminal_text(b.note), .Fixed(w), .Hug, s)
+}
+
+fn draw_sheet(a: App, t: Tab, mut v: ui.View<Msg>) {
+    let p = a.palette
+    match t.sheet {
+        .Nothing => {}
+        .Text { title } => {
+            let s = open_sheet(a, t.view.page_w + 34.0, mut v)
+            heading(mut v, p, title)
+            draw_page(a, t, mut v)
+            v.row("foot", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                v.space()
+                button(mut v, p, "back", "Close", false, .Do { act: .Cancel })
+            }
+            close_sheet(a, mut v, move s)
+        }
+        .Review { review } => draw_review(a, t, review, mut v)
+        .Describe { revision, .. } => draw_describe(a, t, revision, mut v)
+    }
+}
+
+/// What a review does, in the app's own words.
+fn review_title(action: jjevolved.model.Mutation) -> str {
+    match action {
+        .New { .. } => "Review: new change", .Edit { .. } => "Review: edit", .Describe { .. } => "Review: describe", .Squash { .. } => "Review: squash"
+        .Abandon { .. } => "Review: abandon", .Rebase { .. } => "Review: rebase", .Undo { .. } => "Review: undo", .BookmarkCreate { .. } => "Review: new bookmark"
+        .BookmarkMove { .. } => "Review: move bookmark", .BookmarkRename { .. } => "Review: rename bookmark", .BookmarkDelete { .. } => "Review: delete bookmark"
+        .Track { .. } => "Review: track", .Untrack { .. } => "Review: stop tracking", .Fetch { .. } | .FetchAll { .. } => "Review: fetch"
+        .Push { .. } | .Publish { .. } => "Review: push"
+    }
+}
+
+fn mod_name() -> str { if is_mac() { "⌘" } else { "Ctrl+" } }
+
+fn draw_review(a: App, t: Tab, r: Review, mut v: ui.View<Msg>) {
+    let p = a.palette
+    let id = a.shown_review()
+    if a.seen_review.load(.Acquire) != id {
+        a.seen_ns.store(std.perf.now_ns(), .Release)
+        a.seen_review.store(id, .Release)
+    }
+    let s = open_sheet(a, t.view.page_w + 34.0, mut v)
+    heading(mut v, p, review_title(r.action))
+    if !t.list.note.is_empty() { draw_note(mut v, p, t.list, t.view.page_w) }
+    draw_page(a, t, mut v)
+    v.row("foot", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+        if jjevolved.app.deletion_hint(r.action) is .Some(text) { button(mut v, p, "remotes", "R: $text", false, .Do { act: .ToggleRemotes }) }
+        v.space()
+        if t.is_network_busy() { button(mut v, p, "back", "Stop", false, .Do { act: .Cancel }) } else { button(mut v, p, "back", if r.back.is_some() { "Back" } else { "Cancel" }, false, .Do { act: .Cancel }) }
+        button(mut v, p, "again", "Refresh preview", false, .Do { act: .RefreshPreview })
+        main_button(mut v, p, "apply", "Apply  ${mod_name()}↵", r.prepared.is_some() && !t.is_busy, .Do { act: .Confirm })
+    }
+    close_sheet(a, mut v, move s)
+}
+
+/// The text of a sheet, below a review's own lines. Only the rows on screen are drawn.
+fn draw_page(a: App, t: Tab, mut v: ui.View<Msg>) {
+    let p = a.palette
+    let w = t.view.page_w
+    let head = t.page_head.len()
+    let n = head + t.page_rows.count()
+    let height = std.num.min(t.view.page_h, n.to_f32() * LINE_H)
+    let at = shown(n, LINE_H, t.page_scroll, height)
+    let s = v.style(ui.Style { clip_children: true, bg: .Some(p.bg), radius: 6.0 })
+    v.stack("page", ui.Box { w: .Fixed(w), h: .Fixed(height), style: s }) { mut v =>
+        v.list("rows", ui.Box { w: .Fixed(w), h: .Fixed(height) }, at) { mut v =>
+            for i in at.first..std.num.min(head, at.end) { draw_head_row(a, t, i, w, mut v) }
+            if at.end > head {
+                let from = std.num.max(at.first, head) - head
+                draw_lines(a, t.page, t.page_rows, 0.0, head, from, at.end - head, w, gutter_digits(t.page), mut v)
+            }
+        }
+        v.stack("thumb", ui.Box { w: .Fixed(w), h: .Fixed(height) }) { mut v => draw_thumb(mut v, p, w, height, t.page_scroll, n.to_f32() * LINE_H) }
+    }
+    v.on_input({ move e => wheel(e, .Sheet) })
+}
+
+fn draw_head_row(a: App, t: Tab, i: u64, w: f32, mut v: ui.View<Msg>) {
+    let p = a.palette
+    let s = v.style(ui.Style { clip_children: true })
+    v.stack_ix(i, ui.Box { w: .Fixed(w), h: .Fixed(LINE_H), style: s }) { mut v =>
+        match t.page_head[i] {
+            .Blank => {}
+            .Warning { text } => { let _ = put(mut v, text, 14.0, w - 28.0, LINE_H, medium(12.0), p.warning) }
+            .Title { text } => { let _ = put(mut v, text, 14.0, w - 28.0, LINE_H, medium(12.0), p.muted) }
+            .File { text } => { let _ = put(mut v, text, 28.0, w - 42.0, LINE_H, mono(), p.text) }
+            .TreeTitles { after } => {
+                let _ = put(mut v, "Now", 14.0, w / 2.0 - 28.0, LINE_H, strong(12.0), p.muted)
+                let _ = put(mut v, after, w / 2.0 + 14.0, w / 2.0 - 28.0, LINE_H, strong(12.0), p.accent)
+            }
+            .Trees { before, after } => {
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(w / 2.0, 0.0, 1.0, LINE_H), fill: p.line })
+                draw_tree_line(a, t.page_prefixes, before, 14.0, w / 2.0 - 24.0, mut v)
+                draw_tree_line(a, t.page_prefixes, after, w / 2.0 + 14.0, w / 2.0 - 24.0, mut v)
+            }
+        }
+    }
+    let label = match t.page_head[i] {
+        .Warning { text } | .Title { text } | .File { text } => text.clone(), .Trees { after, .. } => after.clone(), .TreeTitles { after } => after.clone(), .Blank => ""
+    }
+    v.describe(0, label)
+}
+
+/// A line of one of the two graphs. ● and ↳ mark what moves, and the change ID stands out from the text after it.
+fn draw_tree_line(a: App, prefixes: Vec<jjevolved.model.ChangePrefix>, text: str, x: f32, w: f32, mut v: ui.View<Msg>) {
+    if text.is_empty() { return }
+    let p = a.palette
+    let cw = a.char_w
+    let end: u64 = 0
+    let is_moving = false
+    for c: u32 in text.chars() {
+        let is_lane = c == ' ' || arms(c) != 0 || is_node(c) || c == '~' || c == 0x25CF || c == 0x21B3 || c == 0x2577 || c == 0x2506
+        if !is_lane { break }
+        if c == 0x25CF || c == 0x21B3 { is_moving = true }
+        end += std.text.from_scalar(c).len()
+    }
+    let lanes = text[0..end].clone()
+    grid(mut v, lanes, x, cw, if is_moving { p.warning } else { p.muted })
+    let from = x + columns(lanes, 0, lanes.len()).to_f32() * cw
+    let rest = text[end..].clone()
+    let b: [u8] = rest
+    let id = std.bytes.find_byte(b, 0, b.len(), ' ')
+    let is_id = id >= 8 && b[0..id].all({ c => c >= 'k' && c <= 'z' })
+    if !is_id { return grid(mut v, clip_columns(rest, (w - (from - x)) / cw), from, cw, p.muted) }
+    let n = std.num.min(8, id)
+    for x in prefixes { if x.change_id.starts_with(rest[0..id]) || rest[0..id].starts_with(x.change_id) { n = std.num.min(id, x.prefix.len()) } }
+    grid(mut v, rest[0..n].clone(), from, cw, p.accent)
+    grid(mut v, rest[n..id].clone(), from + n.to_f32() * cw, cw, p.dim)
+    grid(mut v, clip_columns(rest[id..].clone(), (w - (from - x)) / cw - id.to_f32()), from + id.to_f32() * cw, cw, if is_moving { p.text } else { p.muted })
+}
+
+/// `text` in at most `cols` columns, with an ellipsis for what doesn't fit.
+fn clip_columns(text: str, cols: f32) -> str {
+    if cols < 2.0 { return "" }
+    let most = cols.to_u64()
+    if columns(text, 0, text.len()) <= most { return text.clone() }
+    let (_, end) = slice_columns(text, 0, most - 1)
+    "${text[0..end]}…"
+}
+
+fn draw_describe(a: App, t: Tab, r: jjevolved.model.Revision, mut v: ui.View<Msg>) {
+    let p = a.palette
+    let w = t.view.page_w
+    let s = open_sheet(a, w + 34.0, mut v)
+    heading(mut v, p, "Describe ${jjevolved.model.short_change_id(r)}")
+    if !t.list.note.is_empty() { draw_note(mut v, p, t.list, w) }
+    let (lines, row, col) = t.draft.shown()
+    let height = t.draft.height.to_f32() * LINE_H + 16.0
+    let cw = a.char_w
+    let back = v.style(ui.Style { bg: .Some(p.bg), border_w: 1.0, border: .Some(p.line), radius: 6.0, clip_children: true })
+    v.stack("text", ui.Box { w: .Fixed(w), h: .Fixed(height), style: back }) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(10.0 + col.to_f32() * cw, 8.0 + row.to_f32() * LINE_H + 1.0, 1.6, LINE_H - 2.0), fill: p.accent })
+        for i in 0..lines.len() {
+            let _ = v.paint_text(lines[i], ui.PaintText {
+                at: ui.Rect.new(10.0, 8.0 + i.to_f32() * LINE_H + 1.0, w - 16.0, LINE_H), color: p.text, font: mono()
+            })
+        }
+    }
+    v.on_input({ move e => match e.kind {
+        .Down { .. } => .Send(.Place { row: (std.num.max(0.0, e.y - 8.0) / LINE_H).to_u64(), col: (std.num.max(0.0, e.x - 10.0 + cw / 2.0) / cw).to_u64() })
+        .Wheel { dx, dy, .. } => .Send(.Wheel { pane: .Sheet, dx, dy })
+        _ => .Pass
+    } })
+    v.describe(0, t.draft.value())
+    v.row("foot", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+        v.space()
+        button(mut v, p, "back", "Cancel", false, .Do { act: .Cancel })
+        main_button(mut v, p, "save", "Save  ${mod_name()}↵", !t.is_busy, .Do { act: .Confirm })
+    }
+    close_sheet(a, mut v, move s)
 }

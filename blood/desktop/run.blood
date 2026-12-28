@@ -62,6 +62,7 @@ priv fn shell(a: App, wake: i32, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     sh.every("check", std.time.Duration { ns: 2_000_000_000 }, .Tick)
     sh.fd(wake, .Nothing)
     if a.due() is .Some(at) { sh.at("due", at, .Due) }
+    if a.wants_focus || a.focus_place() != a.focus_at { sh.every("focus", std.time.Duration { ns: 4_000_000 }, .Nothing) }
 }
 
 priv fn show(paths: Vec<str>, office: Office) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, ui.WindowHost } {
@@ -83,9 +84,9 @@ priv fn show(paths: Vec<str>, office: Office) -> u8 needs { std.sys.Env, std.sys
             a.on_letter(move letter, std.perf.now_ns())
             is_changed = true
         }
-        if carry_out(mut a, office) { return 0 }
+        if carry_out(mut a, office, r.window_handle(ui.app.MAIN)) { return 0 }
         if is_changed { let _ = r.send(mut a, ui.app.MAIN, .Nothing, { mut s, move msg, mut cmds => take(mut s, move msg, mut cmds) }) }
-        if carry_out(mut a, office) { return 0 }
+        if carry_out(mut a, office, r.window_handle(ui.app.MAIN)) { return 0 }
     }
     if has_opened { return 0 }
     std.sys.Stdio.eprintln("jj-evolved-desktop: can't open a window. See blood/desktop/README.md for what it needs.")
@@ -94,17 +95,25 @@ priv fn show(paths: Vec<str>, office: Office) -> u8 needs { std.sys.Env, std.sys
 
 fn take(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     a.on(move msg, std.perf.now_ns())
-    if std.mem.replace(mut a.wants_focus, false) { cmds.focus(focus_of(a)) }
+    let place = a.focus_place()
+    // The toolkit forgets a request for what isn't drawn yet, so that waits for the timer in `shell`.
+    if (a.wants_focus || place != a.focus_at) && a.drawn_focus.load(.Acquire) == place {
+        cmds.focus(focus_of(a))
+        a.wants_focus = false
+        a.focus_at = place
+    }
 }
 
 /// Does what the state asked for. True when the app should end.
-priv fn carry_out(mut a: App, office: Office) -> bool {
+priv fn carry_out(mut a: App, office: Office, window: u64) -> bool needs { ui.WindowHost } {
     while (try a.effects.remove(0)).ok() is .Some(effect) {
         match move effect {
             .Order { slot, order } => send(office.desks[slot], move order)
             .Write { slot, tab, root, prepared } => office.desks[slot].write(tab, root, move prepared)
             .Stop { slot } => office.desks[slot].ask_stop()
             .Save { prefs } => { let _ = office.prefs.send(move prefs) }
+            .Paste => if ui.engine.host_clipboard_read(window) is .Some(text) { a.on_paste(text) }
+            .Copy { text } => { let _ = ui.engine.host_clipboard_write(window, text) }
             .Quit => return true
         }
     }

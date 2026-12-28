@@ -1,0 +1,453 @@
+/// Changing the repository: what is asked, reviewed and written, and what is said about it. Every change goes through the shared
+/// `prepare` and `apply`, and none is ever repeated or taken back by the app.
+namespace jjdesktop
+
+/// How long a review must have been on screen before it can be applied.
+pub const REVIEW_NS: u64 = 500_000_000
+
+/// Whether something lies over the graph or is being chosen in it. The graph stays as it is meanwhile.
+pub fn Tab.is_occupied(t: Tab) -> bool { !(t.sheet is .Nothing) || t.choice.is_some() }
+
+/// Whether the tab has text that closing it would lose, or a write under way.
+pub fn Tab.is_unsaved(t: Tab) -> bool { t.sheet is .Describe { .. } && t.draft.is_changed() }
+
+fn Tab.is_writing(t: Tab) -> bool { t.is_busy && t.work is .Write }
+
+/// Whether a fetch or push runs, which can be asked to stop.
+pub fn Tab.is_network_busy(t: Tab) -> bool {
+    if !t.is_writing() { return false }
+    match t.writing { .Some(action) => jjevolved.model.is_network(action), .None => false }
+}
+
+/// Starts work whose answer has `t.request`. A check under way is dropped.
+fn Tab.begin(mut t: Tab, work: Work, message: str) {
+    t.request += 1
+    t.is_checking = false
+    t.is_busy = true
+    t.work = work
+    t.tell(message, false)
+}
+
+/// Says something where it is seen: in the open sheet, or else in the status line.
+fn Tab.tell(mut t: Tab, message: str, is_error: bool) {
+    if t.sheet is .Nothing | .Text { .. } { return t.say(message, is_error) }
+    t.list.note = message.clone()
+    t.list.is_error = is_error
+}
+
+/// Works out what `action` would do, and then shows it.
+fn Tab.prepare(mut t: Tab, action: jjevolved.model.Mutation) {
+    if t.is_busy || t.operation.is_empty() { return }
+    t.begin(.Prepare, "Preparing the review…")
+    let request = t.request
+    t.run(.Prepare { request, action: action.clone() })
+}
+
+/// Applies `action` without a review, unless its preparation asks for one.
+fn Tab.apply_now(mut t: Tab, action: jjevolved.model.Mutation) {
+    if t.is_busy || t.operation.is_empty() { return }
+    t.begin(.PrepareNow, jjevolved.app.network_label(action) ?? "Applying…")
+    let request = t.request
+    t.run(.Prepare { request, action: action.clone() })
+}
+
+fn Tab.close_sheet(mut t: Tab) {
+    t.sheet = .Nothing
+    t.list = ListBox {}
+    t.page_scroll = 0.0
+}
+
+/// Shows text in full over the workspace.
+fn Tab.show_text(mut t: Tab, title: str, text: str) {
+    t.close_sheet()
+    t.page_head = []
+    t.set_page(jjevolved.preview.parse(text.clone()))
+    t.sheet = .Text { title: title.clone() }
+}
+
+fn Tab.set_page(mut t: Tab, move diff: jjevolved.preview.Diff) {
+    t.page = move diff
+    t.page_rows = DiffRows { starts: [0], cols: std.u64.MAX }
+    t.page_scroll = 0.0
+    t.fit()
+}
+
+fn Tab.start_new(mut t: Tab) { if t.selection() is .Some(parent) { t.apply_now(.New { parent }) } }
+
+fn Tab.start_edit(mut t: Tab) {
+    let .Some(revision) = t.selection() else { return }
+    if revision.is_working_copy { return t.say("This is the working copy already.", false) }
+    t.apply_now(.Edit { revision })
+}
+
+fn Tab.start_abandon(mut t: Tab) { if t.selection() is .Some(revision) { t.prepare(.Abandon { revision }) } }
+
+fn Tab.start_undo(mut t: Tab) {
+    if t.is_busy || t.operation.is_empty() { return }
+    t.begin(.Prepare, "Reading the latest operation…")
+    let request = t.request
+    t.run(.PrepareUndo { request })
+}
+
+/// Reads what would move along, then lets the user choose where to.
+fn Tab.start_rebase(mut t: Tab, descendants: bool) {
+    if t.is_busy || t.operation.is_empty() { return }
+    let .Some(revision) = t.selection() else { return }
+    t.begin(.Scope, "Reading the descendants…")
+    t.wants_descendants = descendants
+    t.source = .Some(revision.clone())
+    let request = t.request
+    t.run(.Scope { request, revision })
+}
+
+fn Tab.start_squash(mut t: Tab, is_into_parent: bool) {
+    if t.is_busy || t.operation.is_empty() { return }
+    let .Some(source) = t.selection() else { return }
+    if !is_into_parent {
+        t.request += 1
+        t.is_checking = false
+        t.choice = .Some(jjevolved.app.Choice { source, is_squash: true, scope: [] })
+        t.pane = .History
+        return t.say("", false)
+    }
+    if source.parents.len() != 1 { return t.say("This change has several parents. Choose a destination with Shift+S.", true) }
+    let .Some(parent) = t.snapshot.revisions.find_index({ r => r.commit_id == source.parents[0] }) else { return t.say("The parent isn't in this revset.", true) }
+    let destination = t.snapshot.revisions[parent].clone()
+    t.prepare(.Squash { squash: jjevolved.model.Squash { revision: source, destination } })
+}
+
+fn Tab.on_scoped(mut t: Tab, move scope: Vec<jjevolved.model.Revision>) {
+    t.is_busy = false
+    t.say("", false)
+    let .Some(source) = std.mem.replace(mut t.source, .None) else { return }
+    t.pane = .History
+    t.choice = .Some(jjevolved.app.Choice { source, scope, descendants: t.wants_descendants })
+}
+
+/// Whether the graph marks `r` as moving.
+pub fn Tab.moves(t: Tab, r: jjevolved.model.Revision) -> bool { match t.choice { .Some(c) => c.moves(r), .None => false } }
+
+fn Tab.toggle_scope(mut t: Tab) {
+    let .Some(c) = t.choice.clone() else { return }
+    if c.is_squash { return }
+    c.descendants = !c.descendants
+    t.choice = .Some(c)
+}
+
+fn Tab.next_target(mut t: Tab) {
+    let .Some(c) = t.choice.clone() else { return }
+    if c.is_squash { return }
+    c.target = match c.target { .Onto => .Before, .Before => .After, .After => .Between, .Between => .Onto }
+    c.is_second = false
+    t.choice = .Some(c)
+}
+
+/// Escape while choosing: back to the first of two revisions, or out of it.
+fn Tab.leave_choice(mut t: Tab, now: u64) {
+    let .Some(c) = t.choice.clone() else { return }
+    if c.is_second {
+        c.is_second = false
+        t.choice = .Some(c)
+        return t.say("", false)
+    }
+    t.choice = .None
+    t.say("Cancelled. Nothing was changed.", false)
+    if t.snapshot.revisions.find_index({ r => r.commit_id == c.source.commit_id }) is .Some(at) { t.select(at, now) }
+}
+
+/// Enter while choosing: the selected revision is the destination.
+fn Tab.choose_here(mut t: Tab) { if t.selection() is .Some(destination) { t.choose_destination(destination) } }
+
+fn Tab.choose_destination(mut t: Tab, destination: jjevolved.model.Revision) {
+    let .Some(c) = t.choice.clone() else { return }
+    if t.is_busy { return }
+    if c.moves(destination) { return t.tell("That is among what moves. Choose another destination.", true) }
+    let revision = c.source.clone()
+    if c.is_squash { return t.prepare(.Squash { squash: jjevolved.model.Squash { revision, destination: destination.clone() } }) }
+    if !(c.target is .Between) {
+        return t.prepare(.Rebase { rebase: jjevolved.model.Rebase { revision, destination: destination.clone(), descendants: c.descendants, target: c.target } })
+    }
+    if !c.is_second {
+        c.after = .Some(destination.clone())
+        c.is_second = true
+        t.choice = .Some(c)
+        return t.tell("", false)
+    }
+    let .Some(after) = c.after.clone() else { return }
+    // Tab may have added it since.
+    if c.moves(after) {
+        c.is_second = false
+        c.after = .None
+        t.choice = .Some(c)
+        return t.tell("The first revision would move too. Choose another one.", true)
+    }
+    c.before = .Some(destination.clone())
+    t.choice = .Some(c.clone())
+    t.prepare(.Rebase { rebase: jjevolved.model.Rebase { revision, destination: after, descendants: c.descendants, target: c.target, insert_before: .Some(destination.clone()) } })
+}
+
+fn Tab.on_prepared(mut t: Tab, move prepared: jjevolved.model.PreparedMutation) {
+    if !t.is_busy { return }
+    // One with a caution stops for a review, though it was to be applied at once.
+    if t.work is .PrepareNow && prepared.caution.is_none() { return t.write(move prepared) }
+    if !(t.work is .Prepare | .PrepareNow) { return }
+    t.is_busy = false
+    let back = t.choice.clone()
+    t.leave_list()
+    t.close_sheet()
+    t.say("", false)
+    t.page_head = head_rows(prepared)
+    t.page_prefixes = []
+    for r in t.snapshot.revisions { t.page_prefixes.push(jjevolved.model.ChangePrefix { change_id: r.change_id.clone(), prefix: r.change_prefix.clone() }) }
+    t.set_page(jjevolved.preview.parse(prepared.summary.clone()))
+    t.review_id += 1
+    t.sheet = .Review { review: Review { action: prepared.action.clone(), prepared: .Some(prepared), back } }
+}
+
+/// What a review shows above the summary: what happens to files on disk, new conflicts, and the two graphs.
+fn head_rows(p: jjevolved.model.PreparedMutation) -> Vec<HeadRow> {
+    let out: Vec<HeadRow> = []
+    if p.caution is .Some(text) { out.push(.Warning { text: jjevolved.repository.terminal_text(text) }) }
+    for text in jjevolved.history.disk_warning(p.disk) { out.push(.Warning { text: text.clone() }) }
+    list_disk(mut out, "Deleted from disk", p.disk.deleted)
+    list_disk(mut out, if p.disk.is_snapshot { "Changed back" } else { "Changed" }, p.disk.reverted)
+    list_disk(mut out, "Brought back", p.disk.restored)
+    if !out.is_empty() { out.push(.Blank) }
+    let .Some(trees) = p.trees else { return out }
+    if trees.new_conflicts > 0 {
+        out.push(.Warning { text: "Creates conflicts in ${trees.new_conflicts} change${if trees.new_conflicts == 1 { "" } else { "s" }}" })
+        out.push(.Blank)
+    }
+    out.push(.TreeTitles { after: if p.action is .Squash { .. } { "After squash" } else { "After rebase" } })
+    let before = trees.before.trim_end().split("\n")
+    let after = trees.after.trim_end().split("\n")
+    for i in 0..std.num.max(before.len(), after.len()) {
+        out.push(.Trees { before: if i < before.len() { jjevolved.preview.clean(before[i]) } else { "" }, after: if i < after.len() { jjevolved.preview.clean(after[i]) } else { "" } })
+    }
+    out.push(.Blank)
+    out
+}
+
+/// How many files each list names.
+const LISTED: u64 = 20
+
+fn list_disk(mut out: Vec<HeadRow>, title: str, paths: Vec<str>) {
+    if paths.is_empty() { return }
+    out.push(.Title { text: "$title (${paths.len()})" })
+    for i in 0..std.num.min(LISTED, paths.len()) { out.push(.File { text: jjevolved.preview.clean(paths[i]) }) }
+    if paths.len() > LISTED { out.push(.Title { text: "… and ${paths.len() - LISTED} more" }) }
+}
+
+/// Reading the scope or preparing failed, so nothing was changed.
+fn Tab.on_not_prepared(mut t: Tab, message: str) {
+    t.is_busy = false
+    t.source = .None
+    t.last_error = message.clone()
+    if t.sheet.clone() is .Review { review } {
+        review.prepared = .None
+        t.sheet = .Review { review }
+    }
+    t.tell(message, true)
+}
+
+/// Applies what the review shows. `is_held` is for a key that was down already. The review gives up what it holds, so
+/// that it can't be applied twice.
+/// `seen_ns` is when the review was first drawn, or 0.
+fn Tab.confirm_review(mut t: Tab, is_held: bool, seen_ns: u64, now: u64) {
+    if t.is_busy || is_held { return }
+    let .Review { review } = t.sheet.clone() else { return }
+    if seen_ns == 0 || now < seen_ns + REVIEW_NS { return }
+    let .Some(prepared) = review.prepared.clone() else { return t.tell("Review the action again before applying it. Refresh the preview first.", true) }
+    review.prepared = .None
+    t.sheet = .Review { review }
+    t.write(move prepared)
+}
+
+/// The only place a write starts.
+fn Tab.write(mut t: Tab, move prepared: jjevolved.model.PreparedMutation) {
+    t.begin(.Write, jjevolved.app.network_label(prepared.action) ?? "Applying…")
+    t.writing = .Some(prepared.action.clone())
+    t.written_files = prepared.disk.count() > 0
+    t.is_cancelling = false
+    let slot = t.slot
+    let tab = t.id
+    let root = t.root.clone()
+    t.effects.push(.Write { slot, tab, root, prepared })
+}
+
+/// Escape while a fetch or push runs. How it ended is still said.
+fn Tab.stop_network(mut t: Tab) {
+    if t.is_cancelling { return }
+    t.is_cancelling = true
+    let slot = t.slot
+    t.effects.push(.Stop { slot })
+    t.tell("Stopping…", false)
+}
+
+fn Tab.on_written(mut t: Tab, failure: Option<jjevolved.model.ApplyError>, applied: jjevolved.model.Applied, now: u64) {
+    if !t.is_writing() { return }
+    t.is_busy = false
+    t.is_cancelling = false
+    let writing = std.mem.replace(mut t.writing, .None)
+    let limit = t.limit
+    if failure is .Some(error) {
+        let text = jjevolved.app.write_failure(error)
+        t.sync = .None
+        t.last_error = text.clone()
+        t.hold(text, true)
+        match t.sheet.clone() {
+            // The text stays until it is saved or dropped.
+            .Describe { .. } => t.tell("Not saved. ${jjevolved.app.sentences(text)}", true)
+            .Review { review } => {
+                t.close_sheet()
+                t.choice = review.back.clone()
+            }
+            _ => t.tell(jjevolved.app.sentences(text), true)
+        }
+        if error is .KeptEdit { .. } && !(t.sheet is .Describe { .. }) { t.close_all() }
+        return t.load(.AfterFailedWrite, limit, now)
+    }
+    let is_fetch = writing is .Some(.Fetch { .. })
+    if !is_fetch { t.sync = .None }
+    let is_network = match writing { .Some(action) => jjevolved.model.is_network(action), .None => false }
+    t.close_all()
+    t.report = ""
+    if !applied.report.is_empty() {
+        // A warning outlasts the refresh and everything after it, until it is dismissed.
+        if applied.warning || applied.kept_edit.is_some() || !is_network {
+            t.hold(applied.report, false)
+            t.last_error = applied.report.clone()
+        } else { t.report = jjevolved.app.sentences(applied.report) }
+    }
+    t.written = writing
+    // These are about the working copy, which another revset may lack.
+    if t.written is .Some(.Undo { .. } | .New { .. } | .Edit { .. }) && t.default_revset is .Some(revset) && revset != t.revset {
+        t.revset = revset.clone()
+        limit = PAGE
+    }
+    t.load(.AfterWrite, limit, now)
+}
+
+/// Closes the sheet and those it came from, and stops choosing.
+fn Tab.close_all(mut t: Tab) {
+    t.close_sheet()
+    t.choice = .None
+    t.trail = []
+}
+
+/// The history was read again after a write that worked: selects what it was about and says what was done.
+fn Tab.finish_written(mut t: Tab) {
+    let .Some(action) = std.mem.replace(mut t.written, .None) else { return }
+    match action {
+        .Rebase { rebase } => { let _ = t.select_change(rebase.revision) }
+        .Undo { .. } | .New { .. } | .Edit { .. } => if t.snapshot.revisions.find_index({ r => r.is_working_copy }) is .Some(at) { t.selected = at }
+        .Describe { revision, .. } | .BookmarkCreate { revision, .. } | .BookmarkMove { revision, .. } | .Publish { revision, .. } => { let _ = t.select_change(revision) }
+        .Squash { squash } => { let _ = t.select_change(squash.destination) }
+        _ => {}
+    }
+    t.reveal_selection()
+    let done = jjevolved.app.done_text(action)
+    if action is .Undo { .. } && t.written_files { done = "Undid the last operation. Undo again brings the files back." }
+    t.say(if t.report.is_empty() { done } else { t.report }, false)
+}
+
+/// Selects a change again after it was rewritten.
+fn Tab.select_change(mut t: Tab, r: jjevolved.model.Revision) -> bool {
+    let .Some(at) = t.snapshot.revisions.find_index({ x => x.change_id == r.change_id }) else { return false }
+    t.selected = at
+    true
+}
+
+fn Tab.start_describe(mut t: Tab) {
+    if t.is_busy || t.operation.is_empty() { return }
+    let .Some(revision) = t.selection() else { return }
+    // The graph stays as it is behind the editor, so a check under way is dropped.
+    t.request += 1
+    t.is_checking = false
+    t.close_sheet()
+    t.draft = jjevolved.history.Editor.new(jjevolved.model.stored_description(revision))
+    t.sheet = .Describe { revision, is_discarding: false }
+    if t.draft.drops() { t.tell(jjevolved.history.DROPS_NOTE, false) }
+}
+
+fn Tab.save_description(mut t: Tab) {
+    let .Describe { revision, .. } = t.sheet.clone() else { return }
+    if t.is_busy { return }
+    if !t.draft.is_changed() {
+        t.close_sheet()
+        return t.say("The description is unchanged.", false)
+    }
+    t.sheet = .Describe { revision: revision.clone(), is_discarding: false }
+    let description = t.draft.value()
+    t.apply_now(.Describe { revision, description })
+}
+
+/// Saving failed, and the history was read again. While the change still has the description the editor opened, it can be
+/// saved again, though not by itself.
+fn Tab.follow_described(mut t: Tab) {
+    let .Describe { revision, .. } = t.sheet.clone() else { return }
+    let found = t.snapshot.revisions.find_index({ r => r.change_id == revision.change_id })
+    let .Some(at) = found else { return t.tell("Not saved, and the change isn't in this revset anymore. Copy the text before closing.", true) }
+    let now = t.snapshot.revisions[at].clone()
+    if now.commit_id == revision.commit_id { return }
+    if jjevolved.model.stored_description(now) == jjevolved.model.stored_description(revision) {
+        t.sheet = .Describe { revision: now, is_discarding: false }
+        return t.tell("Not saved: the change was updated meanwhile. Save again to write this text.", true)
+    }
+    t.tell("Not saved: the change has another description now. Copy the text before closing.", true)
+}
+
+/// Escape: one step back from whatever is open. True when there was something.
+fn Tab.go_back(mut t: Tab, now: u64) -> bool {
+    if t.is_network_busy() {
+        t.stop_network()
+        return true
+    }
+    if t.is_writing() { return true }
+    match t.sheet.clone() {
+        .Nothing => {
+            if t.choice.is_none() { return false }
+            if t.is_busy { t.drop_request() }
+            t.leave_choice(now)
+        }
+        .Describe { revision, is_discarding } => {
+            if t.draft.is_changed() && !is_discarding {
+                t.sheet = .Describe { revision, is_discarding: true }
+                t.tell("The text isn't saved. Escape again drops it.", true)
+                return true
+            }
+            t.close_sheet()
+            t.say("", false)
+        }
+        .Review { review } => {
+            if t.is_busy { t.drop_request() }
+            t.close_sheet()
+            t.choice = review.back.clone()
+            if t.sync.is_some() {
+                let remote = match std.mem.replace(mut t.sync, .None) { .Some(sync) => sync.remote.clone(), .None => "" }
+                t.say("Fetched from $remote. The rebase onto trunk() was skipped.", false)
+            } else { t.reopen_list() }
+        }
+        _ => {
+            if t.is_busy { t.drop_request() }
+            t.close_sheet()
+            t.reopen_list()
+        }
+    }
+    true
+}
+
+/// Forgets what was being read or prepared. Never used for a write.
+fn Tab.drop_request(mut t: Tab) {
+    t.request += 1
+    t.is_busy = false
+    t.say("", false)
+}
+
+/// Typing on after an Escape means that the text is wanted.
+fn Tab.keep_writing(mut t: Tab) {
+    if t.sheet.clone() is .Describe { revision, is_discarding } && is_discarding {
+        t.sheet = .Describe { revision, is_discarding: false }
+        t.tell("", false)
+    }
+}

@@ -1,0 +1,8 @@
+/// Menus and lists over the workspace.
+namespace jjdesktop
+
+/// Remembers the open list, so that Escape in what is about to cover it goes back to it.
+fn Tab.leave_list(mut t: Tab) { t.list.at = 0 }
+
+/// Opens the list below again. False when there is none.
+fn Tab.reopen_list(mut t: Tab) -> bool { !t.trail.is_empty() }

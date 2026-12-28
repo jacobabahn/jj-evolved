@@ -118,7 +118,7 @@ test "an answer for an older question or a closed tab changes nothing" {
 test "a click selects a revision, and the inspector can take the whole width" {
     let a = sample_app(20)
     let w = drawn(a)
-    let row = ui.key("root").child("body").child("graph")
+    let row = ui.key("root").child("main").child("body").child("graph")
     assert w.rect_of(row) is .Some(r) && r.w == a.layout().graph_w
     a.on(.SelectRevision { at: 7 }, 0)
     assert a.tabs[0].selected == 7
@@ -131,9 +131,161 @@ test "a click selects a revision, and the inspector can take the whole width" {
 test "a folder that can't be opened says so until it is dismissed" {
     let a = App.new(PrefsFile { prefs: Prefs {}, error: "" }, ["/nowhere"], 0)
     a.on_letter(Letter { tab: 1, news: .NotOpened { message: "There is no jj repository in \"/nowhere\"" } }, 0)
-    assert a.tabs[0].notice is .Some(n) && n.text.contains("/nowhere")
+    assert !a.tabs[0].notices.is_empty() && a.tabs[0].notices[0].text.contains("/nowhere")
     a.on(.Tick, 100 * SECOND)
-    assert a.tabs[0].notice.is_some()
+    assert !a.tabs[0].notices.is_empty()
     a.on(.Do { act: .DismissNotice }, 0)
-    assert a.tabs[0].notice.is_none()
+    assert a.tabs[0].notices.is_empty()
+}
+
+fn sample_prepared(move action: jjevolved.model.Mutation) -> jjevolved.model.PreparedMutation {
+    jjevolved.model.PreparedMutation { action, operation_id: "op1", summary: "What it does", trees: .None }
+}
+
+/// Answers the last question the state asked of the history task.
+fn answer(mut a: App, reply: |u64| -> jjevolved.app.Reply, now: u64) {
+    let request = a.tabs[0].request
+    a.on_letter(Letter { tab: 1, news: .Reply { reply: reply(request) } }, now)
+}
+
+fn writes_asked(a: App) -> u64 {
+    let n: u64 = 0
+    for e in a.effects { if e is .Write { .. } { n += 1 } }
+    n
+}
+
+const CONFIRM: ui.Mods = ui.Mods { cmd: true }
+
+fn confirm_key(mut a: App, is_repeat: bool, now: u64) { a.on(.Key { key: .Enter, mods: CONFIRM, is_repeat }, now) }
+
+/// The window with a review of abandoning the first revision open.
+fn sample_review() -> App {
+    let a = sample_app(5)
+    press(mut a, "a", 0)
+    assert a.tabs[0].work is .Prepare
+    answer(mut a, { request => .Prepared { request, prepared: sample_prepared(.Abandon { revision: sample_revision(0) }) } }, 0)
+    a
+}
+
+test "a review is applied once, after it was seen, and never by a held key" {
+    let a = sample_review()
+    let far = std.perf.now_ns() + 100 * SECOND
+    // It hasn't been drawn.
+    confirm_key(mut a, false, far)
+    assert writes_asked(a) == 0
+    let w = drawn(a)
+    let now = std.perf.now_ns()
+    confirm_key(mut a, false, now)
+    confirm_key(mut a, true, far)
+    a.on(.Key { key: .Enter, mods: ui.Mods {}, is_repeat: false }, far)
+    assert writes_asked(a) == 0
+    confirm_key(mut a, false, far)
+    confirm_key(mut a, false, far + SECOND)
+    assert writes_asked(a) == 1
+    // The whole panel was inside the window, with its button.
+    let panel = ui.key("root").child("sheet").child("panel")
+    let .Some(r) = w.rect_of(panel) else { assert false; return }
+    assert r.x >= 0.0 && r.y >= 0.0 && r.x + r.w <= a.width && r.y + r.h <= a.height && r.h > 60.0
+    let .Some(b) = w.rect_of(panel.child("foot").child("apply")) else { assert false; return }
+    assert b.y + b.h <= a.height && b.w > 20.0
+}
+
+test "a review drawn before isn't taken for the one that replaced it" {
+    let a = sample_review()
+    let _ = drawn(a)
+    let far = std.perf.now_ns() + 100 * SECOND
+    press(mut a, "p", far)
+    answer(mut a, { request => .Prepared { request, prepared: sample_prepared(.Abandon { revision: sample_revision(0) }) } }, far)
+    confirm_key(mut a, false, far)
+    assert writes_asked(a) == 0
+}
+
+test "what a write came to stays until it is dismissed" {
+    for is_unknown in [false, true] {
+        let a = sample_review()
+        let _ = drawn(a)
+        let far = std.perf.now_ns() + 100 * SECOND
+        confirm_key(mut a, false, far)
+        let reply: jjevolved.app.Reply = if is_unknown { .Written { failure: .Some(.Unknown { message: "jj was stopped" }) } }
+            else { .Written { failure: .None, applied: jjevolved.model.Applied { warning: true, report: "Careful with this" } } }
+        a.on_letter(Letter { tab: 1, news: .Reply { reply } }, far)
+        a.on_letter(sample_loaded(a.tabs[0].request, 5, "op2"), far)
+        for i in 1..60 {
+            a.on(.Tick, far + i * 2 * SECOND)
+            let request = a.tabs[0].request
+            a.on_letter(Letter { tab: 1, news: .Reply { reply: .Unchanged { request } } }, far + i * 2 * SECOND)
+        }
+        press(mut a, "j", far + 200 * SECOND)
+        assert a.tabs[0].notices.len() == 1
+        assert a.tabs[0].notices[0].text.contains(if is_unknown { "The result is unknown" } else { "Careful with this" })
+        // Nothing was written again.
+        assert writes_asked(a) == 1
+        a.on(.Do { act: .DismissNotice }, far + 300 * SECOND)
+        assert a.tabs[0].notices.is_empty()
+    }
+}
+
+test "a description that couldn't be saved is still there" {
+    let a = sample_app(5)
+    press_key(mut a, .Enter, 0)
+    a.on(.Text { text: " and more" }, 0)
+    assert a.tabs[0].draft.value() == "change 0 and more"
+    confirm_key(mut a, false, SECOND)
+    assert a.tabs[0].work is .PrepareNow
+    answer(mut a, { request => .Failed { request, message: "The change is immutable" } }, SECOND)
+    assert a.tabs[0].sheet is .Describe { .. } && a.tabs[0].draft.value() == "change 0 and more"
+    assert a.tabs[0].list.note.contains("immutable") && a.tabs[0].list.is_error
+    confirm_key(mut a, false, 2 * SECOND)
+    answer(mut a, { request => .Prepared { request, prepared: sample_prepared(.Describe { revision: sample_revision(0), description: "x" }) } }, 2 * SECOND)
+    assert writes_asked(a) == 1
+    a.on_letter(Letter { tab: 1, news: .Reply { reply: .Written { failure: .Some(.Failed { message: "disk full" }) } } }, 2 * SECOND)
+    a.on_letter(sample_loaded(a.tabs[0].request, 5, "op2"), 2 * SECOND)
+    assert a.tabs[0].sheet is .Describe { .. } && a.tabs[0].draft.value() == "change 0 and more"
+    // One Escape asks, and typing takes that back.
+    press_key(mut a, .Escape, 3 * SECOND)
+    assert a.tabs[0].sheet is .Describe { .. }
+    a.on(.Text { text: "!" }, 3 * SECOND)
+    press_key(mut a, .Escape, 4 * SECOND)
+    assert a.tabs[0].sheet is .Describe { .. }
+    // Closing the window asks too.
+    a.on(.Close, 4 * SECOND)
+    assert !a.is_quitting
+    press_key(mut a, .Escape, 5 * SECOND)
+    assert a.tabs[0].sheet is .Nothing
+}
+
+test "choosing a destination: scope, target, two revisions, and back" {
+    let a = sample_app(8)
+    a.on(.SelectRevision { at: 2 }, 0)
+    press(mut a, "r", 0)
+    answer(mut a, { request => .Scoped { request, scope: [sample_revision(2), sample_revision(1)] } }, 0)
+    assert a.tabs[0].moves(sample_revision(2)) && !a.tabs[0].moves(sample_revision(1))
+    press_key(mut a, .Tab, 0)
+    assert a.tabs[0].moves(sample_revision(1))
+    // It can't go onto itself, and keys for other actions do nothing.
+    press_key(mut a, .Enter, 0)
+    assert !a.tabs[0].is_busy && a.tabs[0].is_error
+    press(mut a, "a", 0)
+    assert !a.tabs[0].is_busy
+    for i in 0..3 { press(mut a, "m", i * SECOND) }
+    a.on(.SelectRevision { at: 5 }, 0)
+    press_key(mut a, .Enter, 0)
+    a.on(.SelectRevision { at: 4 }, 0)
+    a.effects = []
+    press_key(mut a, .Enter, 0)
+    let is_asked = false
+    for e in a.effects {
+        if e is .Order { order: .Job { job: .Prepare { action: .Rebase { rebase }, .. }, .. }, .. } {
+            is_asked = rebase.target is .Between && rebase.destination.commit_id == sample_revision(5).commit_id && rebase.descendants
+        }
+    }
+    assert is_asked
+    answer(mut a, { request => .Prepared { request, prepared: sample_prepared(.New { parent: sample_revision(0) }) } }, 0)
+    assert a.tabs[0].sheet is .Review { .. }
+    press_key(mut a, .Escape, 0)
+    assert a.tabs[0].choice.is_some() && a.tabs[0].sheet is .Nothing
+    press_key(mut a, .Escape, 0)
+    press_key(mut a, .Escape, 0)
+    assert a.tabs[0].choice.is_none() && a.tabs[0].selected == 2
+    assert writes_asked(a) == 0
 }

@@ -29,7 +29,14 @@ fn Tab.fit(mut t: Tab) {
     t.diff_scroll = clamp_scroll(t.diff_scroll, t.rows.count().to_f32() * LINE_H, t.view.diff_h)
     t.scroll = clamp_scroll(t.scroll, t.snapshot.graph.len().to_f32() * ROW_H, t.view.body_h)
     t.files_scroll = clamp_scroll(t.files_scroll, (t.files.len() + 1).to_f32() * FILE_H, t.view.files_h)
+    if !(t.sheet is .Nothing) {
+        if t.page_rows.cols != t.view.page_cols { t.page_rows = DiffRows.of(t.page, t.view.page_cols) }
+        t.page_scroll = clamp_scroll(t.page_scroll, t.page_height(), t.view.page_h)
+    }
 }
+
+/// The height of what a sheet shows: a review's own lines and the text under them.
+fn Tab.page_height(t: Tab) -> f32 { (t.page_head.len() + t.page_rows.count()).to_f32() * LINE_H }
 
 fn clamp_scroll(at: f32, content: f32, view: f32) -> f32 { std.num.max(0.0, std.num.min(at, content - view)) }
 
@@ -44,7 +51,7 @@ fn Tab.say(mut t: Tab, message: str, is_error: bool) {
 }
 
 /// Says something that stays until it is dismissed.
-fn Tab.hold(mut t: Tab, text: str, is_error: bool) { t.notice = .Some(Notice { text: jjevolved.app.sentences(text), is_error }) }
+fn Tab.hold(mut t: Tab, text: str, is_error: bool) { t.notices.push(Notice { text: text.clone(), is_error }) }
 
 pub fn Tab.selection(t: Tab) -> Option<jjevolved.model.Revision> { t.snapshot.revisions.get_cloned(t.selected) }
 
@@ -138,7 +145,8 @@ fn Tab.load(mut t: Tab, work: Work, limit: u64, now: u64) {
     t.work = work
     t.last_snapshot_ns = now
     t.wants_snapshot = false
-    t.say(if work is .More { "Loading more history…" } else { "Loading history…" }, false)
+    // What a sheet says about a failed write stays.
+    t.say(match work { .More => "Loading more history…", .AfterWrite | .AfterFailedWrite => "Refreshing…", _ => "Loading history…" }, false)
     let request = t.request
     let revset: Option<str> = if t.revset.is_empty() { .None } else { .Some(t.revset.clone()) }
     t.run(.Load { request, revset, limit, keep: jjevolved.app.Kept {} })
@@ -200,9 +208,26 @@ fn Tab.on_reply(mut t: Tab, move reply: jjevolved.app.Reply, now: u64) {
                 t.check_error = message
                 return
             }
+            match t.work {
+                .Prepare | .PrepareNow | .Scope | .Read => return t.on_not_prepared(message)
+                .AfterWrite => {
+                    t.written = .None
+                    t.hold("The operation succeeded, but reading the history again failed. Refresh, and don't repeat the action. $message", true)
+                }
+                _ => {}
+            }
             t.is_busy = false
+            t.last_error = message.clone()
             t.say(message, true)
         }
+        .Prepared { request, prepared } => if request == t.request { t.on_prepared(move prepared) }
+        .Scoped { request, scope } => if request == t.request && t.work is .Scope { t.on_scoped(move scope) }
+        .StatusRead { request, text, is_error } => if request == t.request && t.work is .Read {
+            t.is_busy = false
+            t.say("", false)
+            t.show_text(if is_error { "The status couldn't be read" } else { "Working copy" }, text)
+        }
+        .Written { failure, applied } => t.on_written(failure, applied, now)
         .Filed { request, revision, files } => {
             if request != t.files_request { return }
             // The same file stays open when the change was rewritten.
@@ -243,6 +268,7 @@ fn Tab.on_loaded(
     mut t: Tab, revset: str, limit: u64, operation: str, move snapshot: jjevolved.model.Snapshot, bookmarks: Option<Vec<jjevolved.model.Bookmark>>, now: u64,
 ) {
     let is_first = t.snapshot.revisions.is_empty()
+    let work = t.work
     let was_checking = t.is_checking
     let before = t.selection()
     let offset = t.headings.get_cloned(t.selected) ?? 0
@@ -273,6 +299,8 @@ fn Tab.on_loaded(
     } else { t.labels = .None }
     if !was_checking || t.is_error { t.say("", false) }
     if is_first { t.reveal_selection() }
+    if work is .AfterWrite && !was_checking { t.finish_written() }
+    if work is .AfterFailedWrite && !was_checking { t.follow_described() }
     // A diff's header names the bookmarks and the parents, which can change without the commit.
     let now_selected = t.selection()
     let is_same = before is .Some(x) && now_selected is .Some(y) && x.commit_id == y.commit_id && x.bookmarks == y.bookmarks
@@ -309,7 +337,7 @@ fn Tab.scroll_to_end(mut t: Tab, is_end: bool) {
 
 /// Escape: leaves whatever is open, one step at a time.
 fn Tab.cancel(mut t: Tab) {
-    if t.notice.is_some() { t.notice = .None } else if !(t.pane is .History) { t.pane = .History } else if t.is_error { t.say("", false) }
+    if !t.notices.is_empty() { let _ = try t.notices.remove(0) } else if !(t.pane is .History) { t.pane = .History } else if t.is_error { t.say("", false) }
 }
 
 /// Selects the first parent, or the nearest child, that is loaded.

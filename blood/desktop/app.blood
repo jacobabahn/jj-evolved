@@ -26,7 +26,8 @@ fn App.open(mut a: App, path: str, now: u64) {
     let slot: u64 = 0
     while a.tabs.any({ t => t.slot == slot }) { slot += 1 }
     if slot >= SLOTS {
-        a.open_error = "At most $SLOTS workspaces can be open. Close a tab first."
+        a.list.note = "At most $SLOTS workspaces can be open. Close a tab first."
+        a.list.is_error = true
         return
     }
     let id = a.next_tab
@@ -38,8 +39,17 @@ fn App.open(mut a: App, path: str, now: u64) {
 
 fn App.close_tab(mut a: App, at: u64) {
     if at >= a.tabs.len() { return }
+    if a.tabs[at].is_unsaved() && !a.is_leaving {
+        a.at = at
+        a.is_leaving = true
+        return a.tabs[at].tell("The text isn't saved. Close the tab again to drop it.", true)
+    }
+    a.is_leaving = false
+    if a.tabs[at].is_writing() {
+        a.at = at
+        return a.tabs[at].tell("Wait for the operation to finish before closing this tab.", true)
+    }
     let slot = a.tabs[at].slot
-    a.effects.push(.Stop { slot })
     let _ = try a.tabs.remove(at)
     a.order(slot, .Close)
     if a.at > at || a.at >= a.tabs.len() && a.at > 0 { a.at -= 1 }
@@ -48,9 +58,8 @@ fn App.close_tab(mut a: App, at: u64) {
 
 fn App.start_opening(mut a: App) {
     a.is_opening = true
-    a.open_error = ""
-    a.choice = 0
-    a.field = ui.TextField {}
+    a.list = ListBox {}
+    a.offer_paths()
     a.wants_focus = true
 }
 
@@ -59,29 +68,30 @@ fn App.stop_opening(mut a: App) {
     a.wants_focus = true
 }
 
-/// The folders offered while a path is typed: those opened last that contain it.
-pub fn App.offered(a: App) -> Vec<str> {
-    let typed = jjevolved.ui.lower(a.field.value)
-    let out: Vec<str> = []
-    for path in a.prefs.recent { if jjevolved.ui.lower(path).contains(typed) { out.push(path.clone()) } }
-    out
+/// Offers the folders opened last that contain what is typed.
+fn App.offer_paths(mut a: App) {
+    let typed = jjevolved.ui.lower(a.list.field.value)
+    a.list.items = []
+    a.list.at = 0
+    for i in 0..a.prefs.recent.len() {
+        let path = a.prefs.recent[i].clone()
+        if jjevolved.ui.lower(path).contains(typed) { a.list.items.push(Item { id: i, name: jjevolved.preview.clean(path) }) }
+    }
 }
 
-fn App.finish_opening(mut a: App, now: u64) {
-    let typed = a.field.value.clone()
-    let offered = a.offered()
+fn App.finish_opening(mut a: App, is_chosen: bool, now: u64) {
+    let typed = a.list.field.value.clone()
     // A path is taken as it is typed. Anything else picks from the list.
     let is_path = typed.starts_with("/") || typed.starts_with("~") || typed.starts_with(".")
-    let path = if is_path && a.choice == 0 { typed } else if a.choice < offered.len() { offered[a.choice].clone() } else { typed }
+    let path = if !is_chosen && a.list.at == 0 && is_path || a.list.at >= a.list.items.len() { typed } else { a.prefs.recent[a.list.items[a.list.at].id].clone() }
     if path.is_empty() { return }
-    let before = a.tabs.len()
-    a.open_error = ""
+    a.list.note = ""
     a.open(path, now)
-    if a.open_error.is_empty() || a.tabs.len() > before { a.stop_opening() }
+    if a.list.note.is_empty() { a.stop_opening() }
 }
 
 pub fn App.layout(a: App) -> Layout {
-    let has_notice = a.has_tab() && a.tabs[a.at].notice.is_some()
+    let has_notice = a.has_tab() && !a.tabs[a.at].notices.is_empty()
     let body_h = std.num.max(60.0, a.height - TABS_H - BAR_H - STATUS_H - (if has_notice { NOTICE_H } else { 0.0 }))
     let is_shown = a.is_inspector_shown || a.is_expanded
     let graph_w = if a.is_expanded { 0.0 } else if !is_shown { a.width } else {
@@ -98,7 +108,7 @@ pub fn App.layout(a: App) -> Layout {
 }
 
 /// Whether the tab may refresh by itself.
-fn App.is_live(a: App) -> bool { a.has_tab() && !a.is_opening && !a.tabs[a.at].is_busy && !a.tabs[a.at].is_checking && !a.tabs[a.at].operation.is_empty() }
+fn App.is_live(a: App) -> bool { a.has_tab() && !a.is_opening && !a.tabs[a.at].is_occupied() && !a.tabs[a.at].is_busy && !a.tabs[a.at].is_checking && !a.tabs[a.at].operation.is_empty() }
 
 /// Looks for changes made elsewhere. Only the tab on screen of a window in use does.
 pub fn App.on_tick(mut a: App, now: u64) {
@@ -167,6 +177,7 @@ pub fn App.on(mut a: App, move msg: Msg, now: u64) {
         .Key { key, mods, is_repeat } => a.on_key(key, mods, is_repeat, now)
         .KeyUp { .. } => a.held_text = ""
         .Text { text } => {
+            a.is_leaving = false
             let is_held = a.is_held(text, now)
             a.on_text(text, is_held, now)
         }
@@ -202,19 +213,35 @@ pub fn App.on(mut a: App, move msg: Msg, now: u64) {
             a.save()
         }
         .Edited { change } => {
-            let _ = a.field.apply_change(change)
-            a.choice = 0
-            a.open_error = ""
+            if a.is_opening {
+                let _ = a.list.field.apply_change(change)
+                a.offer_paths()
+            }
         }
-        .Choose { at } => if a.is_opening {
-            a.choice = at
-            a.field = ui.TextField {}
-            a.finish_opening(now)
+        .Choose { at } => {
+            a.wants_focus = true
+            if a.is_opening {
+                a.list.at = at
+                a.finish_opening(true, now)
+            }
+        }
+        .Focused { is_own } => a.has_keys = is_own
+        .Place { row, col } => if a.has_tab() {
+            a.wants_focus = true
+            a.tabs[a.at].draft.place(row, col)
         }
         .Resized { info } => a.on_resized(info, now)
         .Tick => a.on_tick(now)
         .Due => a.on_due(now)
         .Close => {
+            if a.tabs.any({ t => t.is_unsaved() }) && !a.is_leaving {
+                a.is_leaving = true
+                if a.tabs.find_index({ t => t.is_unsaved() }) is .Some(at) {
+                    a.at = at
+                    a.tabs[at].tell("The text isn't saved. Close the window again to drop it.", true)
+                }
+                return a.settle()
+            }
             a.is_quitting = true
             a.prefs.width = a.width.to_f64()
             a.prefs.height = a.height.to_f64()
@@ -259,7 +286,7 @@ fn App.on_wheel(mut a: App, pane: Pane, dx: f32, dy: f32, now: u64) {
             a.tabs[a.at].diff_scroll += dy
             if !a.prefs.is_wrapped { a.tabs[a.at].diff_x = std.num.max(0.0, a.tabs[a.at].diff_x + dx) }
         }
-        .Sheet => {}
+        .Sheet => if a.tabs[a.at].sheet is .Describe { .. } { a.tabs[a.at].draft.scroll_by((dy / LINE_H).to_i64()) } else { a.tabs[a.at].page_scroll += dy }
     }
 }
 
@@ -267,6 +294,7 @@ fn App.on_wheel(mut a: App, pane: Pane, dx: f32, dy: f32, now: u64) {
 fn App.on_key(mut a: App, key: ui.KeyIn, mods: ui.Mods, is_repeat: bool, now: u64) {
     if a.is_opening { return a.on_opening_key(key, now) }
     if !a.has_tab() && !(mods.cmd && key is .Char { .. }) { return }
+    if a.has_tab() && !(a.tabs[a.at].sheet is .Nothing) { return a.on_sheet_key(key, mods, is_repeat, now) }
     let plain = mods == ui.Mods {}
     if mods.cmd && key is .Char { ch } {
         match ch | 32 {
@@ -274,6 +302,7 @@ fn App.on_key(mut a: App, key: ui.KeyIn, mods: ui.Mods, is_repeat: bool, now: u6
             'w' => if !is_repeat { a.act(.CloseTab, now) }
             'r' => if !is_repeat { a.act(.Refresh, now) }
             'l' => if !is_repeat { a.act(.LoadMore, now) }
+            'e' => if !is_repeat { a.act(.LastError, now) }
             'd' => a.scroll_diff(0.5)
             'u' => a.scroll_diff(-0.5)
             _ => {}
@@ -292,7 +321,10 @@ fn App.on_key(mut a: App, key: ui.KeyIn, mods: ui.Mods, is_repeat: bool, now: u6
     if key is .Tab && (mods.ctrl || mods.cmd) { return a.act(if mods.shift { .PreviousTab } else { .NextTab }, now) }
     if !a.has_tab() || !plain { return }
     let is_files = a.tabs[a.at].pane is .Files
+    let is_choosing = a.tabs[a.at].choice.is_some()
     match key {
+        .Enter => if !is_repeat { a.act(if is_choosing { .ChooseHere } else { .Describe }, now) }
+        .Tab => if !is_repeat { a.act(.ToggleScope, now) }
         .Down => if is_files { a.tabs[a.at].step_file(true) } else { a.tabs[a.at].move_by(1, now) }
         .Up => if is_files { a.tabs[a.at].step_file(false) } else { a.tabs[a.at].move_by(-1, now) }
         .Right => a.act(.ShowFiles, now)
@@ -307,12 +339,12 @@ fn App.on_key(mut a: App, key: ui.KeyIn, mods: ui.Mods, is_repeat: bool, now: u6
 }
 
 fn App.on_opening_key(mut a: App, key: ui.KeyIn, now: u64) {
-    let n = a.offered().len()
+    let n = a.list.items.len()
     match key {
         .Escape => if a.has_tab() { a.stop_opening() }
-        .Enter => a.finish_opening(now)
-        .Down => if a.choice + 1 < n { a.choice += 1 }
-        .Up => if a.choice > 0 { a.choice -= 1 }
+        .Enter => a.finish_opening(false, now)
+        .Down => if a.list.at + 1 < n { a.list.at += 1 }
+        .Up => if a.list.at > 0 { a.list.at -= 1 }
         _ => {}
     }
 }
@@ -320,6 +352,9 @@ fn App.on_opening_key(mut a: App, key: ui.KeyIn, now: u64) {
 /// The keys that type something. `is_held` is for one that was down already.
 fn App.on_text(mut a: App, text: str, is_held: bool, now: u64) {
     if a.is_opening || !a.has_tab() || text.is_empty() { return }
+    if !(a.tabs[a.at].sheet is .Nothing) { return a.on_sheet_text(text, is_held, now) }
+    // While a destination is chosen, only the keys that move and choose do something.
+    if a.tabs[a.at].choice.is_some() && !(text == "j" || text == "k" || text == "@" || text == "[" || text == "]" || text == "m" || text == "p") { return }
     let is_files = a.tabs[a.at].pane is .Files
     match text {
         "j" => if is_files { a.tabs[a.at].step_file(true) } else { a.tabs[a.at].move_by(1, now) }
@@ -327,6 +362,14 @@ fn App.on_text(mut a: App, text: str, is_held: bool, now: u64) {
         "@" => a.act(.GoToWorkingCopy, now)
         "[" => a.act(.GoToParent, now)
         "]" => a.act(.GoToChild, now)
+        "m" => if !is_held { a.act(.NextTarget, now) }
+        "n" => if !is_held { a.act(.New, now) }
+        "e" => if !is_held { a.act(.Edit, now) }
+        "r" => if !is_held { a.act(.Rebase, now) }
+        "S" => if !is_held { a.act(.Squash, now) }
+        "a" => if !is_held { a.act(.Abandon, now) }
+        "u" => if !is_held { a.act(.Undo, now) }
+        "w" => if !is_held { a.act(.Status, now) }
         "p" => if !is_held { a.act(.ToggleInspector, now) }
         "d" => if !is_held { a.act(.ExpandInspector, now) }
         _ => {}
@@ -363,8 +406,21 @@ pub fn App.act(mut a: App, act: Act, now: u64) {
             a.tabs[a.at].diff_x = 0.0
             a.save()
         }
-        .DismissNotice => a.tabs[a.at].notice = .None
-        .Cancel => if a.is_expanded { a.is_expanded = false } else { a.tabs[a.at].cancel() }
+        .DismissNotice => { let _ = try a.tabs[a.at].notices.remove(0) }
+        .Cancel => if !a.tabs[a.at].go_back(now) {
+            if a.is_expanded { a.is_expanded = false } else { a.tabs[a.at].cancel() }
+        }
+        .ShowNotice => if a.tabs[a.at].notices.get_cloned(0) is .Some(n) && !a.tabs[a.at].is_occupied() { a.tabs[a.at].show_text(if n.is_error { "What went wrong" } else { "What happened" }, n.text) }
+        .New | .Edit | .Describe | .Rebase | .RebaseDescendants | .Squash | .SquashIntoParent | .Abandon | .Undo | .LastError | .Status => {
+            // One thing at a time, and never from behind a sheet.
+            if !a.tabs[a.at].is_occupied() { a.change(act) }
+        }
+        .ChooseHere => a.tabs[a.at].choose_here()
+        .ToggleScope => a.tabs[a.at].toggle_scope()
+        .NextTarget => a.tabs[a.at].next_target()
+        .Confirm => a.confirm(false, now)
+        .RefreshPreview => if a.tabs[a.at].sheet is .Review { review } { let action = review.action.clone(); a.tabs[a.at].prepare(action) }
+        .ToggleRemotes => if a.tabs[a.at].sheet is .Review { review } && jjevolved.app.other_deletion(review.action) is .Some(other) { a.tabs[a.at].prepare(other) }
         _ => {}
     }
 }
@@ -380,10 +436,127 @@ fn App.settle(mut a: App) {
     // Which files there are changes the sizes, and the sizes decide what is asked for.
     if a.has_tab() {
         let l = a.layout()
-        a.tabs[a.at].view = View { body_h: l.body_h, files_h: l.files_h, diff_h: l.diff_h, cols: l.cols, is_wrapped }
+        let page_w = std.num.min(PAGE_W, a.width - 40.0) - 34.0
+        let page_h = std.num.max(LINE_H * 4.0, a.height - 230.0)
+        let page_code = page_w - gutter_width(gutter_digits(a.tabs[a.at].page), a.char_w) - 14.0
+        a.tabs[a.at].view = View {
+            body_h: l.body_h, files_h: l.files_h, diff_h: l.diff_h, cols: l.cols, is_wrapped, page_w, page_h
+            page_cols: std.num.max(20, (page_code / a.char_w).to_u64())
+        }
+        if a.tabs[a.at].sheet is .Describe { .. } { a.tabs[a.at].draft.resize((page_w / a.char_w).to_u64().to_u16() - 3, (page_h * 0.7 / LINE_H).to_u64().to_u16()) }
         a.tabs[a.at].fit()
     }
     for i in 0..a.tabs.len() {
         while (try a.tabs[i].effects.remove(0)).ok() is .Some(effect) { a.effects.push(move effect) }
     }
+}
+
+priv fn App.change(mut a: App, act: Act) {
+    match act {
+        .New => a.tabs[a.at].start_new()
+        .Edit => a.tabs[a.at].start_edit()
+        .Describe => {
+            a.tabs[a.at].start_describe()
+            a.wants_focus = true
+        }
+        .Rebase => a.tabs[a.at].start_rebase(false)
+        .RebaseDescendants => a.tabs[a.at].start_rebase(true)
+        .Squash => a.tabs[a.at].start_squash(false)
+        .SquashIntoParent => a.tabs[a.at].start_squash(true)
+        .Abandon => a.tabs[a.at].start_abandon()
+        .Undo => a.tabs[a.at].start_undo()
+        .LastError => if a.tabs[a.at].last_error.is_empty() { a.tabs[a.at].say("Nothing went wrong in this workspace so far.", false) } else { let text = a.tabs[a.at].last_error.clone(); a.tabs[a.at].show_text("The last error", text) }
+        .Status => if !a.tabs[a.at].is_busy {
+            a.tabs[a.at].begin(.Read, "Reading the working copy…")
+            let request = a.tabs[a.at].request
+            a.tabs[a.at].run(.Status { request })
+        }
+        _ => {}
+    }
+}
+
+/// Mod+Enter, or the main button of a sheet.
+priv fn App.confirm(mut a: App, is_held: bool, now: u64) {
+    match a.tabs[a.at].sheet {
+        .Describe { .. } => if !is_held { a.tabs[a.at].save_description() }
+        .Review { .. } => {
+            let seen = if a.seen_review.load(.Acquire) == a.shown_review() { a.seen_ns.load(.Acquire) } else { 0 }
+            a.tabs[a.at].confirm_review(is_held, seen, now)
+        }
+        _ => {}
+    }
+}
+
+/// Names the review on screen among those of all tabs.
+pub fn App.shown_review(a: App) -> u64 { a.tabs[a.at].id * 1_000_000 + a.tabs[a.at].review_id }
+
+/// What typed text goes to.
+pub fn App.typing(a: App) -> Typing {
+    if a.is_opening { return .Line }
+    if !a.has_tab() { return .Nothing }
+    match a.tabs[a.at].sheet { .Describe { .. } => .Text, _ => .Nothing }
+}
+
+fn App.on_sheet_key(mut a: App, key: ui.KeyIn, mods: ui.Mods, is_repeat: bool, now: u64) {
+    if key is .Escape { return if !is_repeat { a.act(.Cancel, now) } }
+    if key is .Enter && mods.cmd { return a.confirm(is_repeat, now) }
+    if a.tabs[a.at].sheet is .Describe { .. } { return a.on_editor_key(key, mods, now) }
+    let page = a.tabs[a.at].view.page_h - LINE_H * 2.0
+    match key {
+        .Down => a.tabs[a.at].page_scroll += LINE_H * 2.0
+        .Up => a.tabs[a.at].page_scroll -= LINE_H * 2.0
+        .PageDown => a.tabs[a.at].page_scroll += page
+        .PageUp => a.tabs[a.at].page_scroll -= page
+        .Home => a.tabs[a.at].page_scroll = 0.0
+        .End => a.tabs[a.at].page_scroll = a.tabs[a.at].page_height()
+        _ => {}
+    }
+}
+
+fn App.on_sheet_text(mut a: App, text: str, is_held: bool, now: u64) {
+    if a.tabs[a.at].sheet is .Describe { .. } {
+        if a.tabs[a.at].is_busy { return }
+        a.tabs[a.at].keep_writing()
+        let _ = a.tabs[a.at].draft.paste(text)
+        return
+    }
+    if is_held && !(text == "j" || text == "k") { return }
+    match text {
+        "j" => a.tabs[a.at].page_scroll += LINE_H * 2.0
+        "k" => a.tabs[a.at].page_scroll -= LINE_H * 2.0
+        "p" => a.act(.RefreshPreview, now)
+        "r" => a.act(.ToggleRemotes, now)
+        _ => {}
+    }
+}
+
+/// Keys in the description. The text is the same editor the terminal client has.
+priv fn App.on_editor_key(mut a: App, key: ui.KeyIn, mods: ui.Mods, now: u64) {
+    if a.tabs[a.at].is_busy { return }
+    let is_mac = is_mac()
+    let bits: u8 = (if mods.shift { terminal.MOD_SHIFT } else { 0 }) | (if mods.opt { terminal.MOD_ALT } else { 0 })
+        | (if mods.ctrl { terminal.MOD_CTRL } else { 0 }) | (if mods.cmd { if is_mac { terminal.MOD_SUPER } else { terminal.MOD_CTRL } } else { 0 })
+    let code: u32 = match key {
+        .Enter => terminal.KEY_ENTER, .Backspace => terminal.KEY_BACKSPACE, .Delete => terminal.KEY_DELETE, .Left => terminal.KEY_LEFT
+        .Right => terminal.KEY_RIGHT, .Up => terminal.KEY_UP, .Down => terminal.KEY_DOWN, .Home => terminal.KEY_HOME, .End => terminal.KEY_END
+        .Space => ' '
+        .Char { ch } => {
+            if mods.cmd && ch | 32 == 'v' { return a.effects.push(.Paste) }
+            if mods.cmd && ch | 32 == 'c' { return a.effects.push(.Copy { text: a.tabs[a.at].draft.value() }) }
+            if mods.cmd && ch | 32 == 's' { return a.confirm(false, now) }
+            // The same on every system.
+            if mods.cmd && ch | 32 == 'z' { bits = (bits & terminal.MOD_SHIFT) | terminal.MOD_SUPER }
+            ch
+        }
+        _ => return
+    }
+    a.tabs[a.at].keep_writing()
+    let _ = a.tabs[a.at].draft.on_key(code, bits)
+}
+
+/// Text from the clipboard, for the description.
+pub fn App.on_paste(mut a: App, text: str) {
+    if !a.has_tab() || !(a.tabs[a.at].sheet is .Describe { .. }) || a.tabs[a.at].is_busy { return }
+    a.tabs[a.at].keep_writing()
+    if a.tabs[a.at].draft.paste(text) { a.tabs[a.at].tell(jjevolved.history.PASTE_DROPS_NOTE, false) }
 }
