@@ -105,6 +105,7 @@ priv fn files_shortcuts(s: State, files: Files) -> Vec<jjevolved.ui.ShortcutLine
         draw_shortcut("Esc/h/l", if s.graph.files.filter().is_empty() { "collapse" } else { "clear filter" }), draw_shortcut("Space", "select")
     ]
     if !s.graph.files.marked().is_empty() { bottom.push(draw_shortcut("c", "clear")) }
+    bottom.push(draw_shortcut("m", "actions · ${if s.graph.files.targets() is .Some(targets) { targets.label.clone() } else { "no file" }}"))
     [
         jjevolved.ui.ShortcutLine { left: top }
         jjevolved.ui.ShortcutLine { left: bottom, right: [draw_shortcut("?", "help"), draw_shortcut("q", "quit")] }
@@ -138,13 +139,18 @@ priv fn mode_shortcut_lines(s: State) -> Vec<jjevolved.ui.ShortcutLine> {
         .Files { files } => return files_shortcuts(s, files)
         .Pick { pick } => {
             let close: str = if s.trail.is_empty() { "close" } else { "back" }
+            if s.has_abouts() && s.menu.rows.is_empty() {
+                out.push(jjevolved.ui.ShortcutLine { left: [draw_shortcut("j/k", "scroll"), draw_shortcut("PgDn/PgUp", "page")], right: [draw_shortcut("Esc", close)] })
+                return out
+            }
             if pick.kind is .Menu && !s.menu.notice.is_empty() {
                 out.push(jjevolved.ui.ShortcutLine { left: [draw_shortcut("Enter", "dismiss")], right: [draw_shortcut("Esc", close)] })
                 return out
             }
             let left: Vec<jjevolved.ui.Shortcut> = [draw_shortcut(if pick.is_filtering { "^N/^P" } else { "j/k" }, "choose"), draw_shortcut("Enter", "select")]
             if pick.kind is .Actions && !pick.is_filtering { left.push(draw_shortcut("/", "filter")) }
-            if pick.kind is .Revisions { .. } { left.push(draw_shortcut("PgDn/PgUp", "scroll preview")) }
+            if s.split.is_some() && s.menu.acts.any({ a => a is .FilesChosen }) { left.push(draw_shortcut("c", "continue")) }
+            if s.is_listing_revisions() { left.push(draw_shortcut("PgDn/PgUp", "scroll preview")) }
             out.push(jjevolved.ui.ShortcutLine { left, right: [draw_shortcut("Esc", if pick.is_filtering { "clear" } else { close })] })
             return out
         }
@@ -223,7 +229,7 @@ priv fn mode_shortcut_lines(s: State) -> Vec<jjevolved.ui.ShortcutLine> {
     let top: Vec<jjevolved.ui.Shortcut> = [
         draw_shortcut("j/k", "move"),
     ]
-    if s.revset_view.is_some() { top.push(draw_shortcut("^O", "return")) }
+    if s.revset_view.is_some() || !s.file_returns.is_empty() { top.push(draw_shortcut("^O", "return")) }
     top.push(draw_shortcut("L", "revset"))
     top.push(draw_shortcut("/", "search"))
     if s.is_preview_shown {

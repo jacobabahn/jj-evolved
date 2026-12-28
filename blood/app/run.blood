@@ -27,7 +27,7 @@ priv struct Tasks {
 /// Why the app's screen was closed.
 priv enum Closed {
     Quit { status: u8 }
-    Edit { revision: jjevolved.model.Revision, reviewed: str }
+    Edit { tool: jjevolved.model.Tool, reviewed: str }
 }
 
 /// Shows the repository at `root` until the user quits. Returns the exit status.
@@ -49,8 +49,8 @@ pub fn run(root: str) -> u8 needs {
     let helper = jjevolved.repository.Helper.open(root)
     let status = scope {
         let history = fork { history_task(root, helper, tasks, waker) }
-        let diff = fork { diff_task(helper, tasks, waker) }
-        let other_diff = fork { diff_task(helper, tasks, waker) }
+        let diff = fork { diff_task(root, helper, tasks, waker) }
+        let other_diff = fork { diff_task(root, helper, tasks, waker) }
         let write = fork { write_task(root, tasks, waker) }
         let status = run_screens(root, helper, tasks, wake, signals)
         // A diff notices within 40 ms and stops its jj. Anything else is left behind instead of waited for.
@@ -117,11 +117,11 @@ priv fn run_screens(root: str, helper: jjevolved.repository.Helper, tasks: Tasks
                 std.sys.Stdio.eprintln("jj-evolved-blood: ${s.unseen_failure}")
                 return if status == 0 { 1 } else { status }
             }
-            .Edit { revision, reviewed } => {
+            .Edit { tool, reviewed } => {
                 // It would only wait, and the editor may be open for long.
                 helper.stop()
                 let failure: Option<str> = try {
-                    let report = jjevolved.repository.edit_description(root, revision, reviewed)?
+                    let report = jjevolved.repository.run_tool(root, tool, reviewed)?
                     if report.is_empty() { .None } else { .Some(report) }
                 } catch { jjevolved.model.JjError { message } => .Some(message) }
                 // Those were typed at the editor.
@@ -190,7 +190,7 @@ priv fn use_screen(
         while !(pastes.is_open() && s.effects.len() > 0 && s.effects[0] is .Edit { .. }) && (try s.effects.remove(0)).ok() is .Some(effect) {
             match move effect {
                 .Run { job } => send_job(tasks, move job)
-                .Edit { revision, reviewed } => return .Edit { revision, reviewed }
+                .Edit { tool, reviewed } => return .Edit { tool, reviewed }
                 .Write { prepared } => {
                     tasks.is_cancelled.store(false, .Release)
                     tasks.is_network.store(jjevolved.model.is_network(prepared.action), .Release)
@@ -351,7 +351,7 @@ priv fn ending_signal(signals: std.sys.SignalWatcher, ignore_keys: bool) -> Opti
 }
 
 priv fn send_job(tasks: Tasks, move job: Job) {
-    if job is .Diff { .. } {
+    if job is .Diff { .. } | .About { .. } {
         let _ = tasks.diffs.send(move job)
     } else {
         let _ = tasks.history.send(move job)
@@ -370,6 +370,7 @@ priv fn history_task(root: str, helper: jjevolved.repository.Helper, tasks: Task
             .Prepare { request, .. } => request
             .PrepareUndo { request } => request
             .Files { request, .. } => request
+            .About { request, .. } => request
             .Candidates { request, .. } => request
             .Reveal { request, .. } => request
             .Resolve { request, .. } => request
@@ -413,9 +414,9 @@ priv fn answer(root: str, helper: jjevolved.repository.Helper, job: Job) -> Repl
             if operation == seen { return .Unchanged { request } }
             load(helper, request, revset, limit, operation, keep, false)?
         }
-        .Confirm { request, revision } => {
-            let reviewed = jjevolved.repository.check_current(root, revision)?
-            .Confirmed { request, revision: revision.clone(), reviewed }
+        .Confirm { request, tool } => {
+            let (whole, reviewed) = jjevolved.repository.check_tool(helper, tool)?
+            .Confirmed { request, tool: whole, reviewed }
         }
         .Scope { request, revision } => .Scoped { request, scope: jjevolved.repository.rebase_scope(helper, revision)? }
         .Prepare { request, action } => .Prepared { request, prepared: jjevolved.repository.prepare(helper, action)? }
@@ -441,7 +442,7 @@ priv fn answer(root: str, helper: jjevolved.repository.Helper, job: Job) -> Repl
         .Files { request, revision } => .Filed { request, revision: revision.clone(), files: helper.files(revision.commit_id)? }
         .Menu { request, what } => .MenuAnswered { request, act: answer_menu(root, helper, what)? }
         .Form { form, ask } => answer_form(helper, form, ask)
-        .Diff { .. } => fail jjevolved.model.JjError { message: "A diff isn't a history job." }
+        .Diff { .. } | .About { .. } => fail jjevolved.model.JjError { message: "A diff isn't a history job." }
     }
 }
 
@@ -489,13 +490,18 @@ priv fn write_task(root: str, tasks: Tasks, waker: terminal.Waker) needs { std.s
 }
 
 /// Reads the newest diff asked for, and skips the older ones still waiting.
-priv fn diff_task(helper: jjevolved.repository.Helper, tasks: Tasks, waker: terminal.Waker) needs { std.sys.Process, std.sys.Env, terminal.TermWakeSys } {
+priv fn diff_task(root: str, helper: jjevolved.repository.Helper, tasks: Tasks, waker: terminal.Waker) needs { std.sys.Process, std.sys.Env, terminal.TermWakeSys } {
     while (try tasks.diffs.recv()).ok() is .Some(job) {
-        let .Diff { request, revision, path, style } = job else { continue }
+        let request = match job {
+            .Diff { request, .. } | .About { request, .. } => request
+            _ => continue
+        }
         if tasks.newest.load(.Acquire) != request { continue }
         let _ = tasks.reading.fetch_add(1, .AcqRel)
         let began = std.perf.now_ns()
         let reply: Reply = try {
+            if job is .About { about, .. } { .Diffed { request, commit_id: "", diff: jjevolved.preview.parse(read_about(root, about)?) } } else {
+            let .Diff { revision, path, style, .. } = job else { continue }
             let paths: Vec<str> = if path is .Some(p) { [p.clone()] } else { [] }
             let text = helper.diff_files(revision.commit_id, paths, { =>
                 tasks.is_quitting.load(.Acquire) || tasks.newest.load(.Acquire) != request && std.perf.now_ns() - began >= STALE_NS
@@ -505,6 +511,7 @@ priv fn diff_task(helper: jjevolved.repository.Helper, tasks: Tasks, waker: term
                 .Related => jjevolved.preview.parse("${revision.description}\n\n$text")
                 .Destination => jjevolved.preview.parse(move text)
             } }
+            }
         } catch { jjevolved.model.JjError { message } => .DiffFailed { request, message } }
         let _ = tasks.reading.fetch_sub(1, .AcqRel)
         let _ = tasks.inbox.send(move reply)

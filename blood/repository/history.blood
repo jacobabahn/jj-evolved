@@ -1,0 +1,89 @@
+/// The operation log, and the earlier versions of a change.
+namespace jjevolved.repository
+
+@derive(std.Json)
+priv struct OperationRecord { id: str, description: str, time: str, current: bool }
+
+/// The latest operations, newest first. Their text is on one line each and safe to show.
+pub fn operations(root: str, limit: u64) -> Vec<jjevolved.model.Operation> needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    let template = "'{\"id\":' ++ json(id) ++ ',\"description\":' ++ json(description) ++ ',\"time\":' ++ json(time.end().ago()) ++ ',\"current\":' ++ json(current_operation) ++ '}\n'"
+    let found: Vec<jjevolved.model.Operation> = []
+    for line in run(root, ["--ignore-working-copy", "--at-op=@", "op", "log", "--no-graph", "--limit", "$limit", "-T", template])?.split("\n") {
+        if line.is_empty() { continue }
+        let o = std.json.decode<OperationRecord>(line) catch { std.json.Bad { .. } => fail jj_error("Unexpected jj template record.") }
+        if o.id.len() != 128 || !is_hex(o.id) { fail jj_error("Unexpected jj template record.") }
+        found.push(jjevolved.model.Operation { id: o.id.clone(), description: short_operation_ids(terminal_text(o.description)), time: terminal_text(o.time), is_current: o.current })
+    }
+    found
+}
+
+/// The operation an undo takes back.
+pub fn latest_operation(root: str) -> jjevolved.model.Operation needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    let found = operations(root, 1)?
+    if found.is_empty() { fail jj_error("No operation to undo.") }
+    found[0].clone()
+}
+
+/// What an operation was and what it changed.
+pub fn operation_text(root: str, id: str) -> str needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    // What it did is asked for apart from its header, which has the command as it was typed: that can hold a password,
+    // or lines like a diff's.
+    let show: Vec<str> = ["--ignore-working-copy", "--at-op=@", "op", "show", id.clone()]
+    let changes = show.clone()
+    show.push("--no-op-diff")
+    changes.append_move(["-T", "\"\"", "--no-graph", "--config", ONE_LINE_COMMITS])
+    let odd = odd_files_of_operation(root, id)?
+    // Which of its commits' files each part of the diff is about isn't known, so a name with lines of its own can't be told from the diff.
+    let has_lines = has_line_breaks(odd)
+    if !has_lines { changes.append_move(["--git", "-p"]) }
+    let shown = run_all(root, [show, changes])?
+    let text = "${operation_header(readable_operation(root, id, shown[0])?)}\n${with_quoted_names(shown[1], odd).0}"
+    if has_lines { text.push(hidden_changes(odd)) }
+    terminal_text(text)
+}
+
+priv fn has_line_breaks(odd: Vec<OddFile>) -> bool { odd.any({ f => f.path.contains("\n") || f.source.contains("\n") }) }
+
+priv fn hidden_changes(odd: Vec<OddFile>) -> str {
+    "\nThe changes inside files are not shown, because files with these names are among them:\n${odd_names(odd)}"
+}
+
+priv fn is_hex(text: str) -> bool {
+    for i in 0..text.len() { if !is_hex_digit(text.byte(i)) { return false } }
+    !text.is_empty()
+}
+
+@derive(std.Json)
+priv struct VersionRecord { id: str, description: str, operation: str, time: str }
+
+/// The versions of a change as of `operation_id`, newest first, and whether there are more than `limit`.
+pub fn evolution(root: str, revision: jjevolved.model.Revision, operation_id: str, limit: u64) -> (Vec<jjevolved.model.Version>, bool) needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    let template = "'{\"id\":' ++ json(commit.commit_id()) ++ ',\"description\":' ++ json(commit.description()) ++ ',\"operation\":' ++ json(operation.description()) ++ ',\"time\":' ++ json(operation.time().end().ago()) ++ '}\n'"
+    let output = run(root, ["--ignore-working-copy", "--at-op", operation_id.clone(), "evolog", "--config", "ui.log-word-wrap=false", "--no-graph", "-r", revision.commit_id.clone(), "--limit", "${limit + 1}", "-T", template])?
+    let versions: Vec<jjevolved.model.Version> = []
+    for line in output.split("\n") {
+        if line.is_empty() { continue }
+        let v = std.json.decode<VersionRecord>(line) catch { std.json.Bad { .. } => fail jj_error("Unexpected jj template record.") }
+        if !valid_commit_id(v.id) { fail jj_error("Unexpected commit ID in jj evolution output.") }
+        versions.push(jjevolved.model.Version {
+            commit_id: v.id.clone(), description: terminal_text(v.description), operation: short_operation_ids(terminal_text(v.operation)), time: terminal_text(v.time)
+        })
+    }
+    let has_more = versions.len() > limit
+    versions.truncate(limit)
+    (versions, has_more)
+}
+
+/// What a version changed against the one before it.
+pub fn version_text(root: str, version: jjevolved.model.Version, operation_id: str) -> str needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    let entry: Vec<str> = ["--ignore-working-copy", "--at-op", operation_id.clone(), "evolog", "--no-graph", "-r", version.commit_id.clone(), "--limit", "1"]
+    let names = entry.clone()
+    let files = ODD_FILES_OF_COMMIT
+    names.append_move(["-T", "${files.replace("self.diff()", "self.commit().diff()")} ++ self.predecessors().map(|p| ${files.replace("self.diff()", "p.diff()")}).join('')"])
+    let odd = parse_odd_files(run(root, names)?)?
+    let head = "${whole_description(version.description)}\n\nCommit ${version.commit_id}\n${quoted(version.operation)}\n${version.time}\n\nChanges introduced in this version:\n"
+    if has_line_breaks(odd) { return terminal_text("$head${hidden_changes(odd)}") }
+    entry.append_move(["--git", "--patch", "-T", "\"\""])
+    let patch = with_quoted_names(run(root, entry)?, odd).0
+    terminal_text("$head${if patch.trim().is_empty() { "No content or description changes in this version." } else { patch }}")
+}

@@ -109,7 +109,7 @@ test "form: once the files are listed again it says that S can be pressed" {
     let files: Vec<jjevolved.model.ChangedFile> = []
     for path in ["a.txt", "b.txt", "c.txt"] { files.push(jjevolved.model.ChangedFile { path: path.clone(), status: .Modified }) }
     s.on_reply(.Filed { request: s.files_request, revision: next.revisions[1].clone(), files }, 0)
-    assert s.message == "The files of the rewritten change are listed. Press S again to squash." && !s.is_error && s.graph.files.marked() == ["a.txt"]
+    assert s.message == "The files of the rewritten change are listed." && !s.is_error && s.graph.files.marked() == ["a.txt"]
 }
 
 test "form: Enter applies the review once and then shows the destination" {

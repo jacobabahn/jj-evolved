@@ -201,7 +201,7 @@ test "the editor's operation is identifiable even after jj reconciles a concurre
             let marker = write_marker()
             std.sys.write_text("${dir.path()}/editor", "#!/bin/sh\nset -e\n$during\necho written > \"$$1\"\n")?
             let status = sh(root, "chmod +x ../editor; JJ_EDITOR=../editor jj --no-pager $marker describe --editor '${visible(selected.commit_id)}' || echo $?")?
-            let report = check_editor_write(root, reviewed, selected, marker, status.contains("255"))?
+            let report = check_editor_write(root, reviewed, .Describe { revision: selected.clone() }, marker, status.contains("255"))?
             if status.contains("255") { assert report.contains("update-stale") }
             if during == ":" { assert report.is_empty() }
             else {

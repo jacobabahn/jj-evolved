@@ -15,14 +15,16 @@ priv fn env_with(changes: [(str, str)]) -> Vec<str> needs { std.sys.Env } {
 }
 
 /// A jj that never prompts and ends after `timeout_ns`.
-priv fn jj_command(root: str, args: [str], timeout_ns: u64) -> std.sys.Command needs { std.sys.Env } {
+priv fn jj_command(root: str, args: [str], timeout_ns: u64, env: Vec<(str, str)> = []) -> std.sys.Command needs { std.sys.Env } {
     let cmd = std.sys.command("jj")
     std.sys.arg(mut cmd, "--no-pager")
     std.sys.arg(mut cmd, "--color=never")
     for a in args { std.sys.arg(mut cmd, a) }
     std.sys.in_dir(mut cmd, root)
     std.sys.timeout(mut cmd, timeout_ns)
-    cmd.env = .Some(env_with([("JJ_INTERACTIVE", "0"), ("GIT_TERMINAL_PROMPT", "0")]))
+    let changes: Vec<(str, str)> = [("JJ_INTERACTIVE", "0"), ("GIT_TERMINAL_PROMPT", "0")]
+    for (name, value) in env { changes.push((name.clone(), value.clone())) }
+    cmd.env = .Some(env_with(changes))
     cmd
 }
 

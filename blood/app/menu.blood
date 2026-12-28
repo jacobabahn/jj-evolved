@@ -33,19 +33,28 @@ fn State.choose_act(mut s: State, row: Option<u64>, now: u64) {
 }
 
 /// Does what was chosen in a menu, or what reading for one came to. Writing goes by `apply_now` or a review, like all else.
-priv fn State.act(mut s: State, act: MenuAct) {
+fn State.act(mut s: State, act: MenuAct) {
     match act {
         .Nothing => {}
-        .Open { title, rows, acts, has_source } => {
+        .Open { title, rows, acts, has_source, previews, is_longer, selected } => {
             // What is opened from a list about the whole repository is about that too.
             let is_below = s.mode is .Pick { pick: Pick { kind: .Menu, .. } }
             let keeps = has_source && (!is_below || s.menu.has_source)
-            s.leave_level()
-            s.open_menu(Menu { title: title.clone(), rows: rows.clone(), acts: acts.clone(), has_source: keeps })
+            if !is_longer { s.leave_level() }
+            s.open_menu(Menu { title: title.clone(), rows: rows.clone(), acts: acts.clone(), previews: previews.clone(), has_source: keeps }, selected)
         }
         .Notice { title, text } => {
             s.leave_level()
             s.open_menu(Menu { title: title.clone(), notice: text.clone() })
+        }
+        .Details { title, about } => {
+            let keeps = s.menu.has_source
+            s.leave_level()
+            s.open_menu(Menu { title: title.clone(), previews: [about.clone()], has_source: keeps })
+        }
+        .SquashFiles { files } => {
+            s.leave_level()
+            s.start_form(files.clone())
         }
         .Confirm { action } => s.prepare(action)
         .Apply { action } => {
@@ -65,7 +74,15 @@ priv fn State.act(mut s: State, act: MenuAct) {
             s.leave_level()
             s.open_naming(Naming { goal: .Rename { name: name.clone() } }, name)
         }
-        .AskTarget { .. } => s.start_target()
+        .AskTarget { goal } => s.start_target(goal)
+        .ChooseFiles { choice } => s.choose_split_files(choice)
+        .TickFile { at } => s.tick_file(at)
+        .FilesChosen => s.accept_split_files()
+        .AskSecond { text } => {
+            s.leave_level()
+            s.open_naming(Naming { goal: .SplitSecond }, text)
+        }
+        .Tool { tool } => s.start_tool(tool)
         .Read { what } => s.read_menu(what)
         .Say { text } => {
             let sync = std.mem.replace(mut s.sync, .None)
@@ -74,12 +91,14 @@ priv fn State.act(mut s: State, act: MenuAct) {
     }
 }
 
-priv fn State.open_menu(mut s: State, move menu: Menu) {
-    s.open_picker(menu.title, menu.rows.clone(), .Menu)
+priv fn State.open_menu(mut s: State, move menu: Menu, selected: u64 = 0) {
     s.menu = move menu
+    s.open_picker(s.menu.title.clone(), s.menu.rows.clone(), .Menu)
+    if selected != 0 { s.picker.select(selected) }
+    if s.has_abouts() { s.preview_entry() }
 }
 
-priv fn State.open_naming(mut s: State, move naming: Naming, text: str) {
+fn State.open_naming(mut s: State, move naming: Naming, text: str) {
     s.request += 1
     s.is_checking = false
     s.field = jjevolved.ui.Field.line(text)
@@ -99,12 +118,13 @@ fn State.leave_level(mut s: State) {
                 .Revisions { .. } => return
             }
         }
+        .Files { files } => .Files { files: Files { revision: files.revision.clone() } }
         .Naming { naming } => .Naming { naming: naming.clone(), text: s.field.text() }
         .SetBookmark { revision } => .SetBookmark { revision: revision.clone(), text: s.graph.names.text() }
         .Destinations { list } => {
             if list.choice.is_some() { return }
             let at = s.picker.selection() ?? 0
-            .Targets { name: list.bookmark.clone(), revisions: s.candidates.clone(), commit_id: if at < s.listed.len() { s.listed[at].commit_id.clone() } else { "" } }
+            .Targets { goal: list.goal.clone(), revisions: s.candidates.clone(), commit_id: if at < s.listed.len() { s.listed[at].commit_id.clone() } else { "" } }
         }
         _ => return
     }
@@ -124,8 +144,7 @@ fn State.go_back(mut s: State) -> bool {
             s.picker.select(entry)
         }
         .Menu { menu, entry } => {
-            s.open_menu(menu.clone())
-            s.picker.select(entry)
+            s.open_menu(menu.clone(), entry)
         }
         .Naming { naming, text } => s.open_naming(naming.clone(), text)
         .SetBookmark { revision, text } => if !s.open_set_bookmark(revision, text) {
@@ -133,9 +152,16 @@ fn State.go_back(mut s: State) -> bool {
             s.report("The change isn't in the graph anymore.", true)
             s.return_to_diff()
         }
-        .Targets { name, revisions, commit_id } => {
+        .Files { files } => {
+            s.mode = .Files { files: files.clone() }
+            s.report("", false)
+            s.fit_panes()
+            s.return_to_diff()
+            s.follow_files()
+        }
+        .Targets { goal, revisions, commit_id } => {
             let at = revisions.find_index({ r => r.commit_id == commit_id }) ?? 0
-            s.open_targets(name, revisions, at)
+            s.open_targets(goal, revisions, at)
         }
     }
     true
@@ -159,9 +185,11 @@ fn State.on_naming_key(mut s: State, naming: Naming, code: u32, mods: u8, is_rep
         // Publishing needs no review, so an Enter still down from the menu mustn't accept the suggested name.
         if is_repeat { return }
         let name = s.field.text().trim().clone()
-        if name.is_empty() { return s.report("Type a bookmark name.", true) }
+        if name.is_empty() && naming.goal is .Publish { .. } | .Rename { .. } { return s.report("Type a bookmark name.", true) }
         return match naming.goal {
             .Publish { remote, revision } => s.act(publish_act(remote, name, revision))
+            .SplitFirst => s.accept_split_first(name)
+            .SplitSecond => s.accept_split_second(name)
             .Rename { name: old } => if name == old { s.report("That is its name already.", true) } else { s.prepare(.BookmarkRename { name: old.clone(), new_name: name }) }
         }
     }
@@ -210,7 +238,7 @@ fn draw_naming(s: State, mut v: tui.View<Msg>, naming: Naming) {
     let theme = s.theme
     let lines = message_lines(s.message, width.to_u64())
     let color = if s.is_error { theme.conflict } else { theme.muted }
-    let title: str = match naming.goal { .Publish { remote, .. } => "Bookmark to push to ${jjevolved.ui.clean(remote)}", .Rename { .. } => "New bookmark name" }
+    let title: str = match naming.goal { .Publish { remote, .. } => "Bookmark to push to ${jjevolved.ui.clean(remote)}", .Rename { .. } => "New bookmark name", .SplitFirst => "First change description", .SplitSecond => "Second change description" }
     draw_overlay(s, mut v, "naming", title, naming_height(naming)) { mut v =>
         if naming.goal is .Publish { revision, .. } {
             draw_source_lines(mut v, revision, false, theme, width)

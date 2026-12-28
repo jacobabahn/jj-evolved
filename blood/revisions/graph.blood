@@ -187,6 +187,9 @@ pub fn GraphView.collapse(mut g: GraphView, height: u64) {
 /// Whether changed files are open under a revision in the graph.
 pub fn GraphView.is_expanded(g: GraphView) -> bool { g.expanded.is_some() && g.files_at is .Some(_) }
 
+/// Whether changed files are open, also when the graph doesn't have their revision just now.
+pub fn GraphView.has_files(g: GraphView) -> bool { g.expanded.is_some() }
+
 /// The rows between the graph's own: the files, or the names offered.
 priv fn graph_inner_rows(g: GraphView, height: u64) -> u64 {
     if g.files_at.is_none() { 0 } else if g.named.is_some() { g.names.rows() } else { g.files.rows(height) }

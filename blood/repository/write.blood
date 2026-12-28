@@ -9,8 +9,8 @@ priv const SIGTERM: i32 = 15
 priv const SIGKILL: i32 = 9
 
 /// Runs a local write once. It can't be cancelled.
-priv fn run_write(root: str, args: [str], timeout_ns: u64, grace_ns: u64) needs { std.sys.Process, std.sys.Env, std.sys.ProcSys } fails { jjevolved.model.ApplyError } {
-    let _ = run_once(root, args, timeout_ns, grace_ns, { => false }) catch {
+priv fn run_write(root: str, args: [str], timeout_ns: u64, grace_ns: u64, env: Vec<(str, str)> = []) needs { std.sys.Process, std.sys.Env, std.sys.ProcSys } fails { jjevolved.model.ApplyError } {
+    let _ = run_once(root, args, timeout_ns, grace_ns, { => false }, env) catch {
         e => fail with_advice(e)
     }
 }
@@ -24,10 +24,10 @@ priv fn with_advice(e: jjevolved.model.ApplyError) -> jjevolved.model.ApplyError
 
 /// Runs jj once and answers what it printed, stdout first and without the passwords in URLs. After `timeout_ns`, or once `is_cancelled` answers true, its
 /// process group gets SIGTERM, and SIGKILL only after another `grace_ns`. `Refused` means that jj was never started.
-priv fn run_once(root: str, args: [str], timeout_ns: u64, grace_ns: u64, is_cancelled: () -> bool) -> str needs { std.sys.Process, std.sys.Env, std.sys.ProcSys } fails { jjevolved.model.ApplyError } {
+priv fn run_once(root: str, args: [str], timeout_ns: u64, grace_ns: u64, is_cancelled: () -> bool, env: Vec<(str, str)> = []) -> str needs { std.sys.Process, std.sys.Env, std.sys.ProcSys } fails { jjevolved.model.ApplyError } {
     if is_cancelled() { fail .Refused { message: "Cancelled." } }
     // Without a limit of its own: std's sends SIGKILL at once.
-    let cmd = jj_command(root, args, 0)
+    let cmd = jj_command(root, args, 0, env)
     if !std.sys.allows_native_spawn() {
         let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { kind, .. } => fail not_started(root, kind) }
         return result_of(out, "")?

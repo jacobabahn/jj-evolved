@@ -32,8 +32,12 @@ priv fn gt_text(act: MenuAct) -> str {
         .Sync { remote, .. } => "sync $remote"
         .AskPublish { name, .. } => "ask $name"
         .AskRename { name } => "rename $name"
-        .AskTarget { name } => "move $name"
+        .AskTarget { goal } => match goal { .Bookmark { name } => "move $name", .Restore { label, .. } => "restore $label", .SquashTool { .. } => "squash in editor" }
         .Say { text } => "say $text"
+        .Details { title, .. } => "details of $title"
+        .ChooseFiles { .. } | .TickFile { .. } | .FilesChosen | .AskSecond { .. } => "split"
+        .Tool { tool } => jjevolved.model.tool_name(tool)
+        .SquashFiles { files } => "squash ${std.text.join(files, " ")}"
         .Read { what } => match what { .PublishName { remote, .. } => "name $remote", .Stack { .. } => "stack", .Remotes => "remotes", .PushTo { remote } => "push to $remote", _ => "read" }
     }
 }

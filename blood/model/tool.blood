@@ -1,0 +1,30 @@
+/// Work that is handed to a program on the user's own terminal.
+namespace jjevolved.model
+
+pub enum Tool {
+    /// Writes a description in the user's editor.
+    Describe { revision: Revision }
+    /// Chooses in jj's diff editor what goes into the first change. Empty `files` means every file.
+    Split { revision: Revision, files: Vec<str> }
+    /// Chooses in jj's diff editor what moves into `destination`.
+    Squash { revision: Revision, destination: Revision, files: Vec<str> }
+    /// Resolves conflicts in jj's merge tool.
+    Resolve { revision: Revision }
+    /// Shows the change in the Hunk viewer.
+    Hunk { revision: Revision }
+}
+
+/// What the program is called in messages.
+pub fn tool_name(tool: Tool) -> str {
+    match tool {
+        .Describe { .. } => "JJ's description editor"
+        .Split { .. } => "JJ's diff editor for split"
+        .Squash { .. } => "JJ's diff editor for squash"
+        .Resolve { .. } => "JJ's merge tool"
+        .Hunk { .. } => "Hunk"
+    }
+}
+
+pub fn tool_revision(tool: Tool) -> Revision {
+    match tool { .Describe { revision } | .Split { revision, .. } | .Squash { revision, .. } | .Resolve { revision } | .Hunk { revision } => revision.clone() }
+}

@@ -1,0 +1,222 @@
+/// Going back to earlier states, and moving or restoring the content of files: the operation log, the versions of a change,
+/// the menu for chosen files, and the history of a file.
+namespace jjevolved.app
+
+/// How many operations or versions are listed at first, and how many more each time.
+priv const OLDER: u64 = 50
+
+/// What a list shows below its rows about one of them.
+pub enum About {
+    Nothing
+    Text { text: str }
+    Operation { id: str }
+    Version { version: jjevolved.model.Version, operation_id: str }
+    File { revision: jjevolved.model.Revision, path: str }
+}
+
+/// Where a list of all revisions leads.
+pub enum TargetGoal {
+    /// Moves the local bookmark `name` there.
+    Bookmark { name: str }
+    /// Restores `files` of `revision` from there. `label` names them.
+    Restore { revision: jjevolved.model.Revision, files: Vec<str>, label: str }
+    /// Squashes there what is chosen in jj's diff editor, among `files` or all without any.
+    SquashTool { revision: jjevolved.model.Revision, files: Vec<str>, label: str }
+}
+
+/// The files of a change as they were listed when the history of one was opened, to go back to.
+pub struct FileReturn {
+    pub revset: str
+    pub limit: u64
+    pub revision: jjevolved.model.Revision
+    pub files: jjevolved.revisions.FileList
+}
+
+/// What is said and done for `goal`.
+fn goal_title(goal: TargetGoal) -> str {
+    match goal {
+        .Bookmark { .. } => "Bookmark target"
+        .Restore { revision, label, .. } => "Restore $label of ${change_start(revision)} from"
+        .SquashTool { label, .. } => if label.is_empty() { "Squash in diff editor into" } else { "Squash $label in diff editor into" }
+    }
+}
+
+fn goal_act(goal: TargetGoal, target: jjevolved.model.Revision) -> MenuAct {
+    match goal {
+        .Bookmark { name } => .Confirm { action: .BookmarkMove { name: name.clone(), revision: target.clone() } }
+        .Restore { revision, files, .. } => .Confirm { action: .RestoreFiles { revision: revision.clone(), from: .Some(target.clone()), files: files.clone() } }
+        .SquashTool { revision, files, .. } => .Tool { tool: .Squash { revision: revision.clone(), destination: target.clone(), files: files.clone() } }
+    }
+}
+
+/// Reads what is shown about an entry.
+fn read_about(root: str, about: About) -> str needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    match about {
+        .Nothing | .File { .. } => ""
+        .Text { text } => text.clone()
+        .Operation { id } => jjevolved.repository.operation_text(root, id)?
+        .Version { version, operation_id } => jjevolved.repository.version_text(root, version, operation_id)?
+    }
+}
+
+fn operations_menu(operations: [jjevolved.model.Operation], limit: u64) -> MenuAct {
+    if operations.is_empty() { return .Notice { title: "Operation history", text: "This repository has no operations." } }
+    let entries: Vec<Entry> = []
+    for o in operations {
+        let id = o.id[0..12].clone()
+        let about = About.Operation { id: o.id.clone() }
+        let under: Vec<Entry> = [
+            Entry { name: "Inspect operation", description: id.clone(), about: about.clone(), does: .Details { title: "Operation $id", about: about.clone() } }
+            Entry { name: "Restore this operation", description: "Restore repository state and local bookmarks", about: about.clone(), does: .Confirm { action: .RestoreOperation { operation: o.clone() } } }
+        ]
+        entries.push(Entry {
+            name: "${if o.is_current { "@ " } else { "" }}${draw_first_line(o.description)}", description: "$id ${o.time}", about, does: open("Operation actions", under, false)
+        })
+    }
+    if operations.len() == limit {
+        entries.push(older_entry("operations", limit, .Operations { limit: limit + OLDER }))
+    }
+    let first: u64 = if limit > OLDER { limit - OLDER } else { 0 }
+    reopened(open("Operation history", entries, false), limit > OLDER, first)
+}
+
+fn evolution_menu(revision: jjevolved.model.Revision, versions: [jjevolved.model.Version], has_more: bool, limit: u64, operation_id: str) -> MenuAct {
+    if versions.is_empty() { return .Notice { title: "Change evolution", text: "No evolution history is available for this revision." } }
+    let entries: Vec<Entry> = []
+    for v in versions {
+        let line = draw_first_line(v.description)
+        let id = v.commit_id[0..std.num.min(12, v.commit_id.len())].clone()
+        let about = About.Version { version: v.clone(), operation_id: operation_id.clone() }
+        entries.push(Entry {
+            name: "${if v.commit_id == revision.commit_id { "Selected · " } else { "" }}$id ${if line.is_empty() { "(no description)" } else { line }}"
+            description: "${v.operation} · ${v.time}", about: about.clone(), does: .Details { title: "Version $id", about }
+        })
+    }
+    if has_more { entries.push(older_entry("versions", limit, .Evolution { revision: revision.clone(), limit: limit + OLDER, operation_id: .Some(operation_id.clone()) })) }
+    let first: u64 = if limit > OLDER { limit - OLDER } else { 0 }
+    reopened(open("Change evolution", entries), limit > OLDER, first)
+}
+
+priv fn older_entry(what: str, limit: u64, read: MenuRead) -> Entry {
+    let description = "Show up to ${limit + OLDER} $what"
+    Entry { name: "Load older $what", description: description.clone(), about: .Text { text: description }, does: .Read { what: read.clone() } }
+}
+
+/// `act`, a list, in place of the shorter one it was asked for from.
+priv fn reopened(act: MenuAct, is_longer: bool, at: u64) -> MenuAct {
+    let .Open { title, rows, acts, has_source, previews, .. } = act else { return act.clone() }
+    .Open { title: title.clone(), rows: rows.clone(), acts: acts.clone(), has_source, previews: previews.clone(), is_longer, selected: at }
+}
+
+fn first_operations() -> MenuRead { .Operations { limit: OLDER } }
+
+fn first_versions(revision: jjevolved.model.Revision) -> MenuRead { .Evolution { revision: revision.clone(), limit: OLDER, operation_id: .None } }
+
+/// Whether the open list says something about its entries below them.
+fn State.has_abouts(s: State) -> bool { s.mode is .Pick { pick: Pick { kind: .Menu, .. } } && s.menu.previews.any({ a => !(a is .Nothing) }) }
+
+/// Reads what the open list shows about the selected entry. A list without rows is about one thing.
+fn State.preview_entry(mut s: State) {
+    s.diff_request += 1
+    s.waiting_diff = .None
+    let about = s.menu.previews.get_cloned(if s.menu.rows.is_empty() { 0 } else { s.picker.selection() ?? 0 }) ?? About.Nothing
+    s.pick_title = if s.menu.rows.is_empty() { "Details" } else { "Selection preview" }
+    let shown: str = match about {
+        .Nothing => ""
+        .Text { text } => text.clone()
+        _ => "Loading…"
+    }
+    s.pick_view.set_content(jjevolved.preview.parse(shown), false)
+    match about {
+        .Nothing | .Text { .. } => {}
+        .File { revision, path } => s.effects.push(.Run(.Diff { request: s.diff_request, revision: revision.clone(), path: .Some(path.clone()) }))
+        _ => s.effects.push(.Run(.About { request: s.diff_request, about: about.clone() }))
+    }
+}
+
+/// The files that an action from the list of files is about. Without any it says why.
+fn State.chosen_files(mut s: State) -> Option<(Files, jjevolved.revisions.FileTargets)> {
+    let .Files { files } = s.mode.clone() else { return .None }
+    if s.is_busy || !s.has_current_files(files) { return .None }
+    let .Some(targets) = s.graph.files.targets() else {
+        s.report(if s.graph.files.count() == 0 { "No file to act on: the change is empty." } else { "No file to act on: no changed files match ${std.json.encode<str>(s.graph.files.filter())}." }, true)
+        return .None
+    }
+    .Some((files, targets))
+}
+
+/// `A` in the files list.
+fn State.absorb_files(mut s: State) {
+    if s.chosen_files() is .Some((files, targets)) { s.prepare(.Absorb { revision: files.revision.clone(), files: targets.paths.clone() }) }
+}
+
+/// `r` in the files list.
+fn State.restore_files(mut s: State) {
+    if s.chosen_files() is .Some((files, targets)) { s.prepare(.RestoreFiles { revision: files.revision.clone(), from: .None, files: targets.paths.clone() }) }
+}
+
+/// `m` in the files list: everything that can be done with the chosen files.
+fn State.open_file_menu(mut s: State) {
+    let .Some((files, targets)) = s.chosen_files() else { return }
+    let r = files.revision.clone()
+    let label = targets.label.clone()
+    let names: Vec<str> = []
+    for path in targets.paths { names.push("  ${jjevolved.repository.shown_path(path)}") }
+    let about = About.Text { text: "${if names.len() == 1 { "File" } else { "Files" }}:\n${std.text.join(names, "\n")}" }
+    let entries: Vec<Entry> = [
+        Entry { key: "s", name: "Split · $label", description: "Put these files in a first change; the split file chooser opens with them ticked", about: about.clone(), does: .Read { what: .SplitFiles { revision: r.clone(), chosen: targets.paths.clone(), label: label.clone() } } }
+        Entry { key: "—", name: "Split in diff editor · $label", description: "Choose hunks of only these files in JJ's configured diff editor", about: about.clone(), does: .Tool { tool: .Split { revision: r.clone(), files: targets.paths.clone() } } }
+        Entry { key: "S", name: "Squash · $label", description: "Open the squash form with these files as its files", about: about.clone(), does: .SquashFiles { files: targets.paths.clone() } }
+        Entry { key: "—", name: "Squash in diff editor · $label", description: "Choose a destination, then hunks of only these files in JJ's configured diff editor", about: about.clone(), does: .AskTarget { goal: .SquashTool { revision: r.clone(), files: targets.paths.clone(), label: label.clone() } } }
+        Entry { key: "A", name: "Absorb · $label", description: "Preview moving only these files' edits into mutable ancestors", about: about.clone(), does: .Confirm { action: .Absorb { revision: r.clone(), files: targets.paths.clone() } } }
+        Entry { key: "r", name: "Restore from parent · $label", description: "Preview undoing this change's own edits to these files", about: about.clone(), does: .Confirm { action: .RestoreFiles { revision: r.clone(), from: .None, files: targets.paths.clone() } } }
+        Entry { key: "—", name: "Restore from another revision · $label", description: "Choose a revision, then preview giving these files its content here", about, does: .AskTarget { goal: .Restore { revision: r, files: targets.paths.clone(), label: label.clone() } } }
+    ]
+    s.act(open("File actions · $label", entries))
+}
+
+/// The list of files behind what is open.
+fn State.files_behind(s: State) -> Option<Files> {
+    if s.mode is .Files { files } { return .Some(files.clone()) }
+    if s.mode is .Form { form } && form.back is .Some(files) { return .Some(files.clone()) }
+    for level in s.trail { if level is .Files { files } { return .Some(files.clone()) } }
+    .None
+}
+
+/// `H` in the files list: shows the revisions that change the selected file.
+fn State.show_file_history(mut s: State, now: u64) {
+    if s.is_busy { return }
+    let .Files { files } = s.mode.clone() else { return }
+    let .Some(path) = s.graph.files.selected_path() else {
+        s.report(if s.graph.files.count() == 0 { "No file to show history for: the change is empty." } else { "No file to show history for: no changed files match ${std.json.encode<str>(s.graph.files.filter())}." }, true)
+        return
+    }
+    let history = "files(${jjevolved.repository.literal_path(path)})"
+    s.file_return = if history == s.revset { .None } else { .Some(FileReturn { revset: s.revset.clone(), limit: s.limit, revision: files.revision.clone(), files: s.graph.files.clone() }) }
+    s.report("Loading history of ${jjevolved.repository.shown_path(path)}…", false)
+    s.load_revset(.History, .Some(history), PAGE, now)
+}
+
+/// ^O from the history of a file: the revset from before, with the files as they were.
+fn State.leave_file_history(mut s: State, now: u64) {
+    if s.is_busy { return }
+    if s.file_returns.is_empty() { return }
+    let last = s.file_returns[s.file_returns.len() - 1].clone()
+    s.report("Loading revset…", false)
+    s.load_revset(.LeaveHistory, .Some(last.revset.clone()), last.limit, now)
+}
+
+/// The revset before the history was loaded again: lists the files as they were. False when their change is gone.
+fn State.reopen_files(mut s: State) -> bool {
+    let .Ok(last) = try s.file_returns.pop() else { return false }
+    let height = s.rows_inside()
+    let .Some(at) = s.graph.snapshot.revisions.find_index({ r => r.change_id == last.revision.change_id }) else { return false }
+    s.graph.select(at, height)
+    let commit = s.graph.snapshot.revisions[at].commit_id.clone()
+    let _ = s.graph.expand(commit, [], height)
+    s.graph.files = last.files.clone()
+    s.focus = Pane.Revisions
+    s.mode = .Files { files: Files { revision: last.revision.clone() } }
+    s.fit_panes()
+    true
+}

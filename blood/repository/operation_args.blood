@@ -30,7 +30,7 @@ priv fn readable_args(args: str) -> str {
     for _ in 0..3 {
         let flag = ""
         for word in ["new ", "edit ", "abandon ", "describe --editor ", "describe ", "squash --from ", "--into ",
-                     "rebase --source ", "rebase --revisions ", "--onto ", "--insert-before ", "--insert-after "] {
+                     "absorb --from ", "restore --from ", "restore --changes-in ", "split --revision ", "rebase --source ", "rebase --revisions ", "--onto ", "--insert-before ", "--insert-after "] {
             if args[at..].starts_with(word) { flag = word.clone(); break }
         }
         if flag.is_empty() { break }

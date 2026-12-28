@@ -86,8 +86,15 @@ fn State.browse(mut s: State) {
     s.mode = .Browse
     s.trail = []
     s.sync = .None
+    s.split = .None
     s.graph.unmark()
     let height = s.rows_inside()
+    if s.graph.has_files() {
+        // A reply that is still coming is for a list that is closed.
+        s.files_request += 1
+        s.is_reading_files = false
+        s.graph.collapse(height)
+    }
     s.graph.close_names(height)
     s.fit_panes()
 }
@@ -163,7 +170,7 @@ fn State.on_not_prepared(mut s: State, message: str) {
         }
     }
     s.report(message, true)
-    if s.mode is .Destinations { .. } { s.fit_pick() }
+    if s.is_listing_revisions() { s.fit_pick() }
 }
 
 fn State.on_choose_key(mut s: State, choice: Choice, code: u32, now: u64) {
@@ -413,7 +420,7 @@ fn State.on_written(mut s: State, failure: Option<jjevolved.model.ApplyError>, a
     // These are about the working copy, which another revset may lack.
     let revset = s.default_revset.clone()
     let is_default = revset is .Some(known) && known == s.revset
-    if s.written is .Some(.Undo { .. } | .New { .. } | .Edit { .. }) && !is_default {
+    if s.written is .Some(.Undo { .. } | .New { .. } | .Edit { .. } | .RestoreOperation { .. }) && !is_default {
         s.load_revset(.AfterWrite, revset, PAGE, now)
     } else { s.load(.AfterWrite, limit, now) }
     s.report("Refreshing…", false)
@@ -458,6 +465,10 @@ fn State.finish_written(mut s: State) {
         // Normally the change is gone. Then the first revision is selected, as in the original.
         .Abandon { revision } => if !s.select_change(revision, height) { s.graph.select(0, height) }
         .BookmarkCreate { revision, .. } | .BookmarkMove { revision, .. } | .Publish { revision, .. } => { let _ = s.select_change(revision, height) }
+        // Absorbing the last edit of a change abandons it. The first revision is selected then, as after an abandon.
+        .Absorb { revision, .. } => if !s.select_change(revision, height) { s.graph.select(0, height) }
+        .RestoreFiles { revision, .. } | .Split { revision, .. } => { let _ = s.select_change(revision, height) }
+        .RestoreOperation { .. } => { let _ = s.graph.select_working_copy(height) }
         .BookmarkRename { .. } | .BookmarkDelete { .. } | .Track { .. } | .Untrack { .. } | .Fetch { .. } | .FetchAll { .. } | .Push { .. } => {}
     }
     let applied = std.mem.replace(mut s.applied, jjevolved.model.Applied {})
@@ -520,6 +531,10 @@ fn done_text(action: jjevolved.model.Mutation) -> str {
             let along: str = if rebase.descendants { " and its descendants" } else { "" }
             "Rebased ${jjevolved.model.short_change_id(rebase.revision)}$along ${jjevolved.model.rebase_target_text(rebase)}."
         }
+        .Absorb { revision, .. } => "Absorbed edits of ${jjevolved.model.short_change_id(revision)}."
+        .RestoreFiles { revision, .. } => "Restored files in ${jjevolved.model.short_change_id(revision)}."
+        .Split { revision, .. } => "Split ${jjevolved.model.short_change_id(revision)}."
+        .RestoreOperation { operation } => "Restored the repository to operation ${operation.id[0..12]}."
         .BookmarkCreate { name, .. } => "Created bookmark $name."
         .BookmarkMove { name, revision } => "Moved bookmark $name to ${jjevolved.model.short_change_id(revision)}."
         .BookmarkRename { name, new_name } => "Renamed bookmark $name to $new_name."
@@ -583,8 +598,7 @@ pub fn State.choice(s: State) -> Option<Choice> {
 
 /// The left pane's title.
 pub fn State.graph_title(s: State) -> str {
-    if s.mode is .Files { files } { return "Revisions · files of ${change_start(files.revision)}" }
-    if s.mode is .Form { form } && form.back is .Some(files) { return "Revisions · files of ${change_start(files.revision)}" }
+    if s.files_behind() is .Some(files) { return "Revisions · files of ${change_start(files.revision)}" }
     if s.mode is .SetBookmark { .. } { return "Set bookmark" }
     let .Some(choice) = s.choice() else { return "Revisions" }
     if choice.is_squash { return "Squash: choose destination" }

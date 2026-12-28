@@ -103,6 +103,10 @@ priv fn review_title(action: jjevolved.model.Mutation) -> str {
             .After => "Rebase preview · insert after"
             .Between => "Rebase preview · between two revisions"
         }
+        .Absorb { .. } => "Absorb preview"
+        .RestoreFiles { .. } => "Restore files preview"
+        .Split { .. } => "Split preview"
+        .RestoreOperation { .. } => "Restore operation preview"
         .BookmarkCreate { .. } => "Bookmark create preview"
         .BookmarkMove { .. } => "Bookmark move preview"
         .BookmarkRename { .. } => "Bookmark rename preview"

@@ -44,12 +44,14 @@ priv fn recovery(head: WriteHead) -> str {
 
 priv const DISK_ADVICE: str = "Files may not match @. Run jj status. If jj says the workspace is stale, run jj workspace update-stale."
 
-priv fn check_editor_write(root: str, reviewed: str, revision: jjevolved.model.Revision, marker: str, failed: bool = false) -> str needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+priv fn check_editor_write(root: str, reviewed: str, tool: jjevolved.model.Tool, marker: str, failed: bool = false) -> str needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
     try {
         let head = write_head(root, reviewed, marker, true)?
-        if !head.wrote {
-            if failed { return "" }
-            return ""
+        if !head.wrote { return "" }
+        let why = if head.concurrent { "Another jj command changed the repository while the editor was open." } else { "jj reported an error after writing." }
+        let advice = if failed { "\n$DISK_ADVICE" } else { "" }
+        let .Describe { revision } = tool else {
+            return if head.concurrent || failed { "Done with a warning. $why\n${recovery(head)}$advice" } else { "" }
         }
         let change = "change_id(${revision.change_id})"
         let written = run(root, ["--ignore-working-copy", "--at-op", head.operation.clone(), "log", "--no-graph", "-r", "$change ~ at_operation($reviewed, $change)", "-T", "commit_id"])?
@@ -57,8 +59,6 @@ priv fn check_editor_write(root: str, reviewed: str, revision: jjevolved.model.R
         if !head.concurrent && !failed { return "" }
         let now = run(root, ["--ignore-working-copy", "--at-op", head.id.clone(), "log", "--no-graph", "-r", "present($change)", "-T", "commit_id.short(12) ++ \"\\n\""])?
         let state = if now.lines().len() > 1 { "The change is divergent." } else { "The change is not divergent." }
-        let why = if head.concurrent { "Another jj command changed the repository while the editor was open." } else { "jj reported an error after writing." }
-        let advice = if failed { "\n$DISK_ADVICE" } else { "" }
         "Done with a warning. $why\nCommit ${written[0..12]} of change ${revision.change_id[0..8]} holds the edited description. $state Visible commits: ${std.text.join(now.lines(), ", ")}.\n${recovery(head)}$advice"
     } catch {
         jjevolved.model.JjError { .. } => fail jj_error("The editor result couldn't be checked. Check jj op log and the graph before trying again.")
@@ -70,6 +70,7 @@ priv fn source_of(action: jjevolved.model.Mutation) -> Option<jjevolved.model.Re
         .Describe { revision, .. } | .Edit { revision } | .Abandon { revision } => .Some(revision.clone())
         .Rebase { rebase } => .Some(rebase.revision.clone())
         .Squash { squash } => .Some(squash.revision.clone())
+        .Absorb { revision, .. } | .RestoreFiles { revision, .. } | .Split { revision, .. } => .Some(revision.clone())
         _ => .None
     }
 }
@@ -106,6 +107,8 @@ priv fn check_write(root: str, p: jjevolved.model.PreparedMutation, marker: str,
         // as well as the review, while still checking for divergence caused by a late snapshot.
         let revset = if p.action is .Undo { .. } {
             "@ | (divergent() ~ at_operation(${p.operation_id}, divergent()) ~ at_operation(${p.operation_id}-, divergent()))"
+        } else if p.action is .RestoreOperation { operation } {
+            "@ | (divergent() ~ at_operation(${p.operation_id}, divergent()) ~ at_operation(${operation.id}, divergent()))"
         } else { "@" }
         let source = source_of(p.action)
         if source is .Some(r) { revset = "$revset | present(change_id(${r.change_id}))" }
@@ -118,7 +121,7 @@ priv fn check_write(root: str, p: jjevolved.model.PreparedMutation, marker: str,
         let destinations: Vec<str> = []
         for row in out.lines() {
             let r = parse_revision(decode_raw(row)?)?
-            if p.action is .Undo { .. } && !r.is_working_copy { undo_diverged = true }
+            if p.action is .Undo { .. } | .RestoreOperation { .. } && !r.is_working_copy { undo_diverged = true }
             if r.is_working_copy { current = r.commit_id.clone(); parents = r.parents.clone() }
             if source is .Some(s) && s.change_id == r.change_id { versions.push(r.clone()) }
             if p.action is .Squash { squash } && squash.destination.change_id == r.change_id { destinations.push(r.commit_id.clone()) }
@@ -177,6 +180,24 @@ priv fn check_write(root: str, p: jjevolved.model.PreparedMutation, marker: str,
                     }
                 }
             }
+            .Absorb { revision, .. } => {
+                if !head.wrote && !head.concurrent { fail jjevolved.model.ApplyError.Failed { message: "Nothing was absorbed: jj found no edits to move." } }
+                if !versions.is_empty() { detail = "${detail}Source ${versions[0].commit_id[0..12]} remains.\n" }
+                if versions.any({ r => r.commit_id == revision.commit_id }) { unexpected = true }
+            }
+            .RestoreFiles { revision, .. } => {
+                if !head.wrote && !head.concurrent { fail jjevolved.model.ApplyError.Failed { message: "Nothing was restored: the files already match the source." } }
+                if versions.is_empty() || versions.any({ r => r.commit_id == revision.commit_id }) { unexpected = true; detail = "${detail}The change wasn't rewritten.\n" }
+            }
+            .Split { revision, description, .. } => {
+                if !head.wrote && !head.concurrent { fail jjevolved.model.ApplyError.Failed { message: "Nothing was split." } }
+                // The first part keeps the change ID.
+                if versions.len() != 1 || versions[0].commit_id == revision.commit_id || jjevolved.model.stored_description(versions[0]).trim() != description.trim() {
+                    unexpected = true
+                    detail = "${detail}The first change isn't as it was reviewed.\n"
+                }
+            }
+            .RestoreOperation { .. } => if !head.wrote && !head.concurrent { fail jjevolved.model.ApplyError.Failed { message: "Nothing was restored: the repository is as it was then." } }
             _ => ()
         }
         if failure.is_empty() && !head.concurrent && !unexpected { return jjevolved.model.Applied {} }

@@ -185,7 +185,7 @@ test "files: a refresh follows a rewritten change and closes the files of one th
 }
 
 test "files: nothing in the list can change the repository" {
-    for code in [110u32, 101u32, 97u32, 117u32, 114u32, 68u32] {
+    for code in [110u32, 101u32, 97u32, 117u32, 68u32] {
         let s = ft_open("a.txt b.txt")
         s.effects.clear()
         mt_key(mut s, code)

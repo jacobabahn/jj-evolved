@@ -172,6 +172,7 @@ fn State.on_form_answer(mut s: State, form: u64, request: u64, answer: FormAnswe
 /// Escape: back to the files list, or to browsing.
 priv fn State.close_form(mut s: State, now: u64) {
     let .Form { form } = s.mode.clone() else { return }
+    if form.back.is_none() && s.go_back() { return }
     s.mode = if form.back is .Some(files) { .Files { files } } else { .Browse }
     s.report("", false)
     s.fit_panes()

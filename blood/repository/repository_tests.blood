@@ -76,7 +76,7 @@ test "a full page asks whether there is more, and a short one doesn't" {
 
 test "the editor gets the terminal and may prompt" {
     provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/h"), ("JJ_INTERACTIVE", "0")])?) } {
-        let cmd = describe_command("/repo", "abc", "--config=jje.write=1")
+        let cmd = tool_command("/repo", .Describe { revision: revision("abc", "k", "") }, "--config=jje.write=1")
         assert std.text.join(cmd.args, " ") == "--no-pager --config=jje.write=1 describe --editor exactly(abc & ::visible_heads(), 1)"
         assert cmd.cwd == "/repo"
         assert cmd.stdout is .Inherit
@@ -142,10 +142,10 @@ test "a real repository: graph, diff, operations and descriptions" {
         assert stale == "The selected revision has changed. Refresh and select it again."
         let now = snapshot(root, "@", true, 1)?.revisions[0].clone()
         let reviewed = check_current(root, now)?
-        provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("JJ_EDITOR", "sed -i 1s/.*/edited/")?) } { edit_description(root, now, reviewed)? }
+        provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("JJ_EDITOR", "sed -i 1s/.*/edited/")?) } { run_tool(root, .Describe { revision: now }, reviewed)? }
         assert snapshot(root, "@", true, 1)?.revisions[0].description == "edited\n"
         let gave_up = try {
-            provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("JJ_EDITOR", "false")?.set("TMPDIR", dir.path())?) } { edit_description(root, snapshot(root, "@", true, 1)?.revisions[0], op_id(root)?)? }
+            provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("JJ_EDITOR", "false")?.set("TMPDIR", dir.path())?) } { run_tool(root, .Describe { revision: snapshot(root, "@", true, 1)?.revisions[0].clone() }, op_id(root)?)? }
             ""
         } catch {
             jjevolved.model.JjError { message } => message
@@ -205,7 +205,7 @@ test "external description: report concurrent writes even when jj failed after s
             std.sys.write_text(editor, "set -e\n$inject\necho MINE > \"$1\"\n")?
             let report = try {
                 provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("JJ_EDITOR", "sh $editor")?.set("TMPDIR", dir.path())?) } {
-                    edit_description(root, r, reviewed)?
+                    run_tool(root, .Describe { revision: r.clone() }, reviewed)?
                 }
             } catch {
                 jjevolved.model.JjError { message } => message
