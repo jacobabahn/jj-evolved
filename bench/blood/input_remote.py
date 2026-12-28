@@ -126,7 +126,7 @@ def visit(r, place):
     if place == "actions":
         r.goto("F2")
         a.press("space")
-        shown(r, "Publish change")
+        shown(r, "─ Actions ─")
         a.press("/")
         return shown(r, "clear")
     if place in ("bookmarks", "bookmark", "targets", "target", "rename"):
