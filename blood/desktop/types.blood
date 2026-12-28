@@ -248,7 +248,7 @@ pub struct Tab {
     /// The graph row each revision starts on.
     pub headings: Vec<u64> = []
     /// The labels of each commit that has bookmarks. None until they are read: then jj's own text is shown.
-    pub labels: Option<Map<str, Vec<str>>> = .None
+    pub labels: Option<Map<str, Vec<jjevolved.revisions.Label>>> = .None
     pub bookmarks: Vec<jjevolved.model.Bookmark> = []
     pub selected: u64 = 0
     pub scroll: f32 = 0.0

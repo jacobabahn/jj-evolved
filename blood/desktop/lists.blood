@@ -542,6 +542,7 @@ priv fn Tab.name_it(mut t: Tab, naming: jjevolved.app.Naming) {
             t.apply_now(.Publish { remote: remote.clone(), name, revision: revision.clone() })
         }
         .Rename { name: old } => if name == old { t.tell("That is its name already.", true) } else { t.prepare(.BookmarkRename { name: old.clone(), new_name: name }) }
+        .SplitFirst | .SplitSecond => {}
     }
 }
 
@@ -597,7 +598,7 @@ priv fn Tab.do_menu(mut t: Tab, act: jjevolved.app.MenuAct) {
             t.open_list(.Naming { naming: jjevolved.app.Naming { goal: .Rename { name: name.clone() } } }, "New name for ${jjevolved.preview.clean(name)}", [], name)
             t.list.field.select_all()
         }
-        .AskTarget { name } => {
+        .AskTarget { goal } => if goal is .Bookmark { name } {
             t.leave_list()
             t.start_targets(.Some(name.clone()))
         }
@@ -606,6 +607,7 @@ priv fn Tab.do_menu(mut t: Tab, act: jjevolved.app.MenuAct) {
             let sync = std.mem.replace(mut t.sync, .None)
             t.tell(if sync is .Some(done) { "Fetched from ${done.remote}. $text" } else { text.clone() }, false)
         }
+        _ => {}
     }
 }
 

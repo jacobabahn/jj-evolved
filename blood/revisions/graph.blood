@@ -32,7 +32,7 @@ pub struct GraphView {
 
 /// A bookmark's label in a row.
 pub struct Label {
-    priv text: str
+    pub text: str
     /// The local bookmark's name, or empty for one on a remote, which can't be moved.
     pub name: str
     pub has_conflict: bool = false
@@ -89,7 +89,7 @@ pub fn GraphView.set_navigation(mut g: GraphView, matches: Vec<str>, outside: Ve
 pub fn GraphView.set_bookmarks(mut g: GraphView, bookmarks: Vec<jjevolved.model.Bookmark>) { g.labels = .Some(bookmark_labels(bookmarks)) }
 
 /// The labels for the bookmarks on each commit, by commit ID.
-pub fn bookmark_labels(bookmarks: Vec<jjevolved.model.Bookmark>) -> Map<str, Vec<str>> {
+pub fn bookmark_labels(bookmarks: Vec<jjevolved.model.Bookmark>) -> Map<str, Vec<Label>> {
     // The bookmarks of a name, by their indexes.
     let named: Map<str, Vec<u64>> = Map.new()
     for i in 0..bookmarks.len() {

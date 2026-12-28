@@ -348,7 +348,7 @@ fn draw_revision(t: Tab, r: jjevolved.model.Revision, from: f32, w: f32, cw: f32
     if r.has_conflict { x = put(mut v, "conflict", x, w - x - 12.0, ROW_H, medium(11.5), p.danger) + cw }
     let labels: Vec<str> = []
     if t.labels is .Some(all) {
-        if all.get_cloned(r.commit_id) is .Some(own) { labels = own }
+        if all.get_view(r.commit_id) is .Some(own) { for i in 0..own.len() { labels.push(own[i].text.clone()) } }
     } else if !r.bookmarks.is_empty() { labels.push("[${r.bookmarks}]") }
     if !r.tags.is_empty() { labels.push("[${r.tags}]") }
     for l in labels {
@@ -804,7 +804,8 @@ fn review_title(action: jjevolved.model.Mutation) -> str {
         .Abandon { .. } => "Review: abandon", .Rebase { .. } => "Review: rebase", .Undo { .. } => "Review: undo", .BookmarkCreate { .. } => "Review: new bookmark"
         .BookmarkMove { .. } => "Review: move bookmark", .BookmarkRename { .. } => "Review: rename bookmark", .BookmarkDelete { .. } => "Review: delete bookmark"
         .Track { .. } => "Review: track", .Untrack { .. } => "Review: stop tracking", .Fetch { .. } | .FetchAll { .. } => "Review: fetch"
-        .Push { .. } | .Publish { .. } => "Review: push"
+        .Push { .. } | .Publish { .. } => "Review: push", .Split { .. } => "Review: split", .Absorb { .. } => "Review: absorb"
+        .RestoreFiles { .. } => "Review: restore files", .RestoreOperation { .. } => "Review: restore an operation"
     }
 }
 
