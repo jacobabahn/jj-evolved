@@ -1058,17 +1058,19 @@ def _(t, plan):
     f.truth()
 
 
-@each({k: p for k, p in PLANS.items() if k != "new"}, "immutable", "the change became immutable meanwhile: jj's message shows, nothing changes")
+@each({k: p for k, p in PLANS.items() if k not in ("new", "restore-op")}, "immutable", "the change became immutable meanwhile: jj's message shows, nothing changes")
 def _(t, plan):
     f = begin(t, plan).review()
     t.conf.write_text(S.fixtures.CONFIG_TEXT + f"\n[revset-aliases]\n'immutable_heads()' = '{t.repo.names()[plan.source]}'\n")
     f.fire()
-    f.a.wait(lambda s: "immutable" in message(s), "jj's message")
+    # jj leaves an absorb with nowhere to go alone, without an error.
+    says, status = ("Nothing was absorbed", 0) if isinstance(plan, Absorb) else ("immutable", 1)
+    f.a.wait(lambda s: says in message(s), "jj's message")
     f.a.p.settle()
     if isinstance(plan, Describe):
         f.text_kept("after jj refused")
     t.conf.write_text(S.fixtures.CONFIG_TEXT)
-    expect(len(f.writes()) <= 1 and all(w.status == 1 for w in f.writes()), f"writes: {f.writes()}")
+    expect(len(f.writes()) <= 1 and all(w.status == status for w in f.writes()), f"writes: {f.writes()}")
     f.is_state("before")
     if not isinstance(plan, Describe):
         f.leave()
@@ -1260,7 +1262,7 @@ def _(t, plan):
         f.a.p.settle(0.3)
         f.a.alive()
         expect(not f.writes(), f"pasting {text!r} applied it")
-        expect(in_form(f.s) if isinstance(plan, Form) else reviewing(f.s), f"pasting {text!r} closed the review")
+        expect(in_form(f.s) if isinstance(plan, (Form, RebaseForm)) else reviewing(f.s), f"pasting {text!r} closed the review")
     f.is_state("before")
     f.a.p.pump(1.0 if t.port else 0)
     f.fire()

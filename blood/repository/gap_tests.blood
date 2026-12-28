@@ -34,7 +34,7 @@ priv fn in_gap(kind: str, dirty: bool = false, late_error: bool = false) -> str 
             top = the(root, "@")?
             review(root, .Split { revision: top.clone(), files: ["new"], description: "first", second: if kind == "split" { .None } else { .Some("rest") } })?
         }
-        "restore-op" => {
+        "restore-op" | "restore-op-edit" => {
             let earlier = latest_operation(root)?
             jj(root, ["bookmark", "create", "later"])?
             review(root, .RestoreOperation { operation: earlier })?
@@ -55,7 +55,7 @@ priv fn in_gap(kind: str, dirty: bool = false, late_error: bool = false) -> str 
         assert !output.stderr.contains("Warning: Unknown")
         return try { check_write(root, p, marker, "Concurrent checkout")?.report.clone() } catch { _ => "unexpected failure" }
     }
-    if dirty || kind == "snapshot" { std.sys.write_text("$root/edited", "keep")? }
+    if dirty || kind == "snapshot" || kind == "restore-op-edit" { std.sys.write_text("$root/edited", "keep")? }
     else if kind == "describe" || kind == "abandon" || kind == "restore" || kind.starts_with("split") { jj(root, ["describe", "-m", "outside"])? }
     else if kind == "undo" || kind == "restore-op" { jj(root, ["bookmark", "create", "outside"])? }
     else { jj(root, ["new", "-m", "outside"])? }
@@ -161,6 +161,10 @@ test "a save on the target in the gap protects the edited commit" {
         }
         assert in_gap("undo", true)?.contains("divergent")
     }
+}
+
+test "restoring an operation says when it also put back a file edited after the review" {
+    provide { std.sys.Host, std.sys.ProcSys } { assert in_gap("restore-op-edit")?.contains("Files edited after the review were put back too. Operation ") }
 }
 
 test "a save on the target of a split, absorb or restore in the gap is kept too" {

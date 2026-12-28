@@ -14,6 +14,10 @@ blood build -o ../out/jj-evolved-blood
 
 Set `JJ_EVOLVED_HELPER` to the path of the optional Rust helper, or to `off` to use only the jj command line.
 
+## Settings
+
+Themes, key presets and `keybindings.json` work as in the [usage guide](../docs/usage.md), with `--theme`, `--keys` and the same environment variables. Settings are only read: a theme chosen with `t` and the revsets entered with `L` last until you quit.
+
 ## Test
 
 ```sh
@@ -28,8 +32,8 @@ blood test
 | `repository/` | Runs jj, prepares actions, applies them once and checks the result in jj's operation log |
 | `revisions/` | Graph, files, search and revset completion |
 | `preview/` | Diffs and syntax colours |
-| `history/` | Description editor, squash form and reviews |
-| `ui/` | Text fields, pickers and layout |
+| `history/` | Description editor, squash and rebase form, and reviews |
+| `ui/` | Key bindings, themes, text fields, pickers and layout |
 | `app/` | Terminal input, state, drawing and the main loop |
 | `probe/` | A line protocol for comparing the repository code with the TypeScript version |
 

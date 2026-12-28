@@ -204,7 +204,14 @@ priv fn check_write(root: str, p: jjevolved.model.PreparedMutation, marker: str,
                     detail = "${detail}The first change isn't as it was reviewed.\n"
                 }
             }
-            .RestoreOperation { .. } => if !head.wrote && !head.concurrent { fail jjevolved.model.ApplyError.Failed { message: "Nothing was restored: the repository is as it was then." } }
+            .RestoreOperation { .. } => {
+                if !head.wrote && !head.concurrent { fail jjevolved.model.ApplyError.Failed { message: "Nothing was restored: the repository is as it was then." } }
+                // jj saved edits made since the review first, and then restored the files from before them.
+                if head.wrote && !head.concurrent && head.parent != p.operation_id {
+                    unexpected = true
+                    detail = "${detail}Files edited after the review were put back too. Operation ${head.parent[0..12]} has the edits.\n"
+                }
+            }
             _ => ()
         }
         if failure.is_empty() && !head.concurrent && !unexpected { return jjevolved.model.Applied {} }

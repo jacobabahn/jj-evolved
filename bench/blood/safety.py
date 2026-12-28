@@ -764,6 +764,12 @@ def window(t, what, plan):
     expect(heads == 1, f"{heads} operation heads")
     divergent = t.repo.read("log", "--no-graph", "-r", "divergent()", "-T", 'description.first_line() ++ ", "')
     alive = kept()
+    if not alive and getattr(plan, "verb", "") == "restore operation":
+        # Everything goes back to how it was then, so it says what else went, and an undo brings that back.
+        expect("Done with a warning" in message(f.s), "no word about what else was taken back")
+        t.repo.jj("undo")
+        alive = kept()
+        t.repo.jj("redo")
     if what.startswith("abandon") and not alive:  # a commit named by ID is visible again once something is put on it; nothing is lost
         t.notes.append("the abandoned revision is visible again")
     expect(alive or what.startswith("abandon"), "the change from outside is lost")
