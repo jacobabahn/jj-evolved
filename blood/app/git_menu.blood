@@ -54,6 +54,8 @@ pub enum MenuAct {
     AskSecond { text: str }
     /// Gives the terminal to an editor or viewer.
     Tool { tool: jjevolved.model.Tool }
+    /// Keeps the theme `name`.
+    UseTheme { name: str, label: str }
     /// Opens the squash form for `files` of the selected change.
     SquashFiles { files: Vec<str> }
     Read { what: MenuRead }

@@ -25,7 +25,24 @@ pub struct GraphView {
     priv matches: Set<str> = Set.new()
     priv outside: Set<str> = Set.new()
     /// The labels of each commit that has bookmarks. None until they are known: then jj's own text is shown.
-    priv labels: Option<Map<str, Vec<str>>> = .None
+    priv labels: Option<Map<str, Vec<Label>>> = .None
+    /// What is dragged over the graph.
+    pub drag: Option<Dragged> = .None
+}
+
+/// A bookmark's label in a row.
+pub struct Label {
+    priv text: str
+    /// The local bookmark's name, or empty for one on a remote, which can't be moved.
+    pub name: str
+    pub has_conflict: bool = false
+}
+
+/// A change or, with `bookmark`, a label of it that is dragged, and the commit it would be dropped on, or empty.
+pub struct Dragged {
+    pub commit_id: str
+    pub bookmark: Option<Label> = .None
+    pub drop: str = ""
 }
 
 /// Where the graph was: its selection and its scroll position, for going back to an earlier snapshot.
@@ -77,13 +94,13 @@ pub fn GraphView.set_bookmarks(mut g: GraphView, bookmarks: Vec<jjevolved.model.
         same.push(i)
         named.insert(bookmarks[i].name.clone(), move same)
     }
-    let labels: Map<str, Vec<str>> = Map.new()
+    let labels: Map<str, Vec<Label>> = Map.new()
     for i in 0..bookmarks.len() {
         let same = named.get_view(bookmarks[i].name) ?? continue
         let .Some(label) = bookmark_label(bookmarks, i, same) else { continue }
         for id in bookmarks[i].targets {
             let there = labels.remove(id) ?? []
-            there.push(label.clone())
+            there.push(Label { text: label.clone(), name: if bookmarks[i].remote.is_empty() { bookmarks[i].name.clone() } else { "" }, has_conflict: bookmarks[i].has_conflict })
             labels.insert(id.clone(), move there)
         }
     }
@@ -417,9 +434,13 @@ priv fn graph_draw_text<Msg>(g: GraphView, mut v: tui.View<Msg>, theme: jjevolve
     let is_open = g.is_expanded() && g.expanded == .Some(r.commit_id.clone())
     let is_selected = rev == g.selected && !is_open
     let is_match = g.matches.contains(r.commit_id)
-    let back = if is_selected { theme.selected } else if is_match { theme.matched } else { theme.panel }
+    let is_drop = g.drag is .Some(d) && d.drop == r.commit_id
+    let is_dragged = g.drag is .Some(moved) && moved.bookmark.is_none() && moved.commit_id == r.commit_id
+    let back = if is_drop { theme.drop } else if is_selected { theme.selected } else if is_match { theme.matched } else { theme.panel }
     let line = if is_tight { v.open_rich(height: .fixed(1), background: back) } else { v.open_rich(width: .fixed(width), height: .fixed(1), background: back) }
-    if is_heading && g.marks.contains(r.commit_id) {
+    if is_heading && is_drop {
+        v.span("→", foreground: theme.text, bold: true)
+    } else if is_heading && (is_dragged || g.marks.contains(r.commit_id)) {
         v.span("●", foreground: theme.accent, bold: true)
     } else if is_heading && is_open {
         v.span("▾", foreground: theme.text, bold: true)
@@ -430,10 +451,17 @@ priv fn graph_draw_text<Msg>(g: GraphView, mut v: tui.View<Msg>, theme: jjevolve
     v.span("$marker ", foreground: theme.accent, bold: true)
     jjevolved.ui.graph_spans(mut v, prefix, theme)
     if is_heading {
-        jjevolved.ui.change_id_spans(mut v, jjevolved.model.short_change_id(r), r.change_prefix, theme)
+        if is_dragged { v.span(jjevolved.model.short_change_id(r), foreground: theme.menu_text, background: theme.menu, bold: true) }
+        else { jjevolved.ui.change_id_spans(mut v, jjevolved.model.short_change_id(r), r.change_prefix, theme) }
+        if is_drop && g.drag is .Some(d) && d.bookmark is .Some(b) { v.span(" [${jjevolved.repository.terminal_text(b.name)}${if b.has_conflict { "!" } else { "" }}]", foreground: theme.muted) }
         if g.labels is .Some(labels) {
             if labels.get_view(r.commit_id) is .Some(there) {
-                for i in 0..there.len() { v.span(" ${there[i]}", foreground: theme.bookmark) }
+                for i in 0..there.len() {
+                    let label = there[i].clone()
+                    v.span(" ", foreground: theme.bookmark)
+                    let is_moved = !label.name.is_empty() && g.drag is .Some(d) && d.bookmark is .Some(b) && b.name == label.name
+                    if is_moved { v.span(label.text, foreground: theme.bookmark, background: theme.drop) } else { v.span(label.text, foreground: theme.bookmark) }
+                }
             }
         } else {
             jjevolved.ui.bookmark_spans(mut v, r.bookmarks, theme)
@@ -485,4 +513,41 @@ priv fn graph_heading(g: GraphView, rev: u64, height: u64) -> Option<u64> {
     } else {
         .None
     }
+}
+
+/// The graph's own row on row `y` of a view of `height` rows, with none for the files between.
+priv fn graph_row_at(g: GraphView, y: u64, height: u64) -> Option<u64> {
+    let rows = graph_rows(g, height)
+    let row = graph_clamp_scroll(g.scroll, rows, height) + y
+    let files_at = g.files_at ?? rows
+    let between = graph_inner_rows(g, height)
+    if row >= rows || row >= files_at && row < files_at + between { return .None }
+    .Some(if row < files_at { row } else { row - between })
+}
+
+/// The revision on row `y` of a view of `height` rows.
+pub fn GraphView.revision_at(g: GraphView, y: u64, height: u64) -> Option<u64> {
+    let .Some(at) = graph_row_at(g, y, height) else { return .None }
+    match g.snapshot.graph[at] {
+        .Revision { rev, .. } | .Description { rev, .. } => if rev < g.snapshot.revisions.len() { .Some(rev) } else { .None }
+        .Edge { .. } => .None
+    }
+}
+
+/// The label of a local bookmark at column `x` of row `y`.
+pub fn GraphView.label_at(g: GraphView, x: u64, y: u64, height: u64, method: ui.tokens.WidthMethod) -> Option<Label> {
+    let .Some(at) = graph_row_at(g, y, height) else { return .None }
+    let .Revision { rev, prefix } = g.snapshot.graph[at] else { return .None }
+    if rev >= g.snapshot.revisions.len() { return .None }
+    let r = g.snapshot.revisions[rev]
+    let .Some(labels) = g.labels.clone() else { return .None }
+    let .Some(there) = labels.get_view(r.commit_id) else { return .None }
+    let from = 3 + ui.tokens.str_width_with(prefix, method) + jjevolved.model.short_change_id(r).len()
+    for i in 0..there.len() {
+        let label = there[i].clone()
+        let to = from + 1 + ui.tokens.str_width_with(label.text, method)
+        if x > from && x < to { return if label.name.is_empty() { .None } else { .Some(label.clone()) } }
+        from = to
+    }
+    .None
 }

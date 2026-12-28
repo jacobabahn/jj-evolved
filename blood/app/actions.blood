@@ -6,35 +6,35 @@ namespace jjevolved.app
 priv enum Action { Describe, DescribeInEditor, Edit, New, Rebase, RebaseDescendants, Squash, SquashInEditor, Split, SplitInEditor, Absorb, Abandon, Resolve, SetBookmark, Publish, Git, Files, Hunk, Evolution, Status, Operations, Undo, LoadMore }
 
 /// The menu in order. An entry without an action is a header.
-priv const ACTIONS: [(Option<Action>, str, str, str); 28] = [
-    (.None, "", "Edit", "")
-    (.Some(.Describe), "Enter", "Describe", "Edit the selected change's description in the app")
-    (.Some(.DescribeInEditor), "D", "Describe in editor", "Edit the full multiline description in JJ's configured editor")
-    (.Some(.Edit), "e", "Edit (make working copy)", "Make the selected change the working copy")
-    (.Some(.New), "n", "New child", "Create an empty child of the selected change immediately")
-    (.None, "", "History", "")
-    (.Some(.Rebase), "r", "Rebase", "Choose a destination in the graph, then a preview")
-    (.Some(.RebaseDescendants), "—", "Rebase with descendants", "Move the selected change and its descendants")
-    (.Some(.Squash), "S", "Squash", "Choose destination, files and description in a form")
-    (.Some(.SquashInEditor), "—", "Squash in diff editor", "Choose a destination, then files or hunks in JJ's configured diff editor")
-    (.Some(.Split), "s", "Split (choose files)", "Put selected files in a first change")
-    (.Some(.SplitInEditor), "—", "Split in diff editor", "Choose files or hunks in JJ's configured diff editor")
-    (.Some(.Absorb), "A", "Absorb into ancestors", "Preview automatic fixups into mutable ancestors")
-    (.Some(.Abandon), "a", "Abandon", "Remove the selected change and rebase its descendants")
-    (.Some(.Resolve), "—", "Resolve conflicts", "Open JJ's configured merge tool for this change")
-    (.None, "", "Bookmarks & remotes", "")
-    (.Some(.SetBookmark), "B", "Set bookmark", "Create a bookmark on the selected change, or move an existing one here")
-    (.Some(.Publish), "—", "Publish change", "Push under this change's bookmark, advance the nearest one, or name a new one")
-    (.Some(.Git), "g", "Git", "Push the selected change, fetch, sync its stack with trunk, or browse remotes")
-    (.None, "", "Inspect", "")
-    (.Some(.Files), "l", "Browse changed files", "Preview one file at a time")
-    (.Some(.Hunk), "—", "Open in Hunk", "Review the selected change in the external Hunk viewer")
-    (.Some(.Evolution), "v", "Change evolution", "Browse previous versions and their rewrite diffs")
-    (.None, "", "Repository", "")
-    (.Some(.Status), "w", "Working-copy status", "Show jj status in the preview")
-    (.Some(.Operations), "o", "Operation history", "Inspect an operation or restore its state")
-    (.Some(.Undo), "u", "Undo", "Preview undo of the latest operation")
-    (.Some(.LoadMore), "^L", "Load more revisions", "Load 200 more revisions, keeping selection")
+priv const ACTIONS: [(Option<Action>, Option<jjevolved.ui.KeyAction>, str, str); 28] = [
+    (.None, .None, "Edit", "")
+    (.Some(.Describe), .Some(.Describe), "Describe", "Edit the selected change's description in the app")
+    (.Some(.DescribeInEditor), .Some(.DescribeExternal), "Describe in editor", "Edit the full multiline description in JJ's configured editor")
+    (.Some(.Edit), .Some(.Edit), "Edit (make working copy)", "Make the selected change the working copy")
+    (.Some(.New), .Some(.New), "New child", "Create an empty child of the selected change immediately")
+    (.None, .None, "History", "")
+    (.Some(.Rebase), .Some(.Rebase), "Rebase", "Choose source, destination, scope and preview in a form")
+    (.Some(.RebaseDescendants), .None, "Rebase with descendants", "Move the selected change and its descendants")
+    (.Some(.Squash), .Some(.Squash), "Squash", "Choose destination, files and description in a form")
+    (.Some(.SquashInEditor), .None, "Squash in diff editor", "Choose a destination, then files or hunks in JJ's configured diff editor")
+    (.Some(.Split), .Some(.Split), "Split (choose files)", "Put selected files in a first change")
+    (.Some(.SplitInEditor), .None, "Split in diff editor", "Choose files or hunks in JJ's configured diff editor")
+    (.Some(.Absorb), .Some(.Absorb), "Absorb into ancestors", "Preview automatic fixups into mutable ancestors")
+    (.Some(.Abandon), .Some(.Abandon), "Abandon", "Remove the selected change and rebase its descendants")
+    (.Some(.Resolve), .None, "Resolve conflicts", "Open JJ's configured merge tool for this change")
+    (.None, .None, "Bookmarks & remotes", "")
+    (.Some(.SetBookmark), .Some(.SetBookmark), "Set bookmark", "Create a bookmark on the selected change, or move an existing one here")
+    (.Some(.Publish), .Some(.Publish), "Publish change", "Push under this change's bookmark, advance the nearest one, or name a new one")
+    (.Some(.Git), .Some(.Git), "Git", "Push the selected change, fetch, sync its stack with trunk, or browse remotes")
+    (.None, .None, "Inspect", "")
+    (.Some(.Files), .Some(.Files), "Browse changed files", "Preview one file at a time")
+    (.Some(.Hunk), .None, "Open in Hunk", "Review the selected change in the external Hunk viewer")
+    (.Some(.Evolution), .Some(.Evolution), "Change evolution", "Browse previous versions and their rewrite diffs")
+    (.None, .None, "Repository", "")
+    (.Some(.Status), .Some(.Status), "Working-copy status", "Show jj status in the preview")
+    (.Some(.Operations), .Some(.Operations), "Operation history", "Inspect an operation or restore its state")
+    (.Some(.Undo), .Some(.Undo), "Undo", "Preview undo of the latest operation")
+    (.Some(.LoadMore), .Some(.LoadMore), "Load more revisions", "Load 200 more revisions, keeping selection")
 ]
 
 /// Space: what can be done with the selected change.
@@ -44,7 +44,8 @@ fn State.open_actions(mut s: State) {
     for i in 0..ACTIONS.len() {
         let (action, key, name, description) = ACTIONS[i]
         if action is .Some(.Resolve) && !revision.has_conflict { continue }
-        rows.push(jjevolved.ui.PickRow { id: i, key: key.clone(), name: name.clone(), description: description.clone(), is_header: action.is_none() })
+        let shown: str = if action.is_none() { "" } else if key is .Some(bound) { s.keys.menu_label(.Revisions, bound) } else { "—" }
+        rows.push(jjevolved.ui.PickRow { id: i, key: shown, name: name.clone(), description: description.clone(), is_header: action.is_none() })
     }
     s.open_picker("Actions", move rows, .Actions)
 }
@@ -229,8 +230,8 @@ priv fn State.start_action(mut s: State, action: Action, now: u64) {
         // From here it is reviewed, unlike with its key.
         .Edit => s.prepare(.Edit { revision })
         .New => s.apply_now(.New { parent: revision }, "Creating child change…")
-        .Rebase => s.start_rebase()
-        .RebaseDescendants => s.start_rebase(true)
+        .Rebase => s.start_rebase_form(false)
+        .RebaseDescendants => s.start_rebase_form(true)
         .Squash => s.start_form([])
         .SquashInEditor => s.start_target(.SquashTool { revision, files: [], label: "" })
         .Split => s.start_split()
@@ -284,7 +285,7 @@ fn State.open_aside(mut s: State, aside: Aside, title: str, text: str) {
     s.waiting_diff = .None
     s.shown_change = ""
     s.aside = aside
-    s.show(title, jjevolved.preview.parse("${text.trim_end()}\n\nEsc or d returns to the diff."), false)
+    s.show(title, jjevolved.preview.parse("${text.trim_end()}\n\nEsc or ${s.keys.label(.Revisions, .Diff)} returns to the diff."), false)
 }
 
 /// `[`, `]` and `@`: finds the parents, the children or the working copy, also outside what is loaded.

@@ -12,6 +12,8 @@ pub enum About {
     Operation { id: str }
     Version { version: jjevolved.model.Version, operation_id: str }
     File { revision: jjevolved.model.Revision, path: str }
+    /// The theme itself, tried out on everything.
+    Theme { name: str }
 }
 
 /// Where a list of all revisions leads.
@@ -52,7 +54,7 @@ fn goal_act(goal: TargetGoal, target: jjevolved.model.Revision) -> MenuAct {
 /// Reads what is shown about an entry.
 fn read_about(root: str, about: About) -> str needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
     match about {
-        .Nothing | .File { .. } => ""
+        .Nothing | .File { .. } | .Theme { .. } => ""
         .Text { text } => text.clone()
         .Operation { id } => jjevolved.repository.operation_text(root, id)?
         .Version { version, operation_id } => jjevolved.repository.version_text(root, version, operation_id)?
@@ -124,11 +126,16 @@ fn State.preview_entry(mut s: State) {
     let shown: str = match about {
         .Nothing => ""
         .Text { text } => text.clone()
+        .Theme { name } => {
+            s.theme_name = name.clone()
+            s.paint()
+            THEME_SAMPLE.clone()
+        }
         _ => "Loading…"
     }
     s.pick_view.set_content(jjevolved.preview.parse(shown), false)
     match about {
-        .Nothing | .Text { .. } => {}
+        .Nothing | .Text { .. } | .Theme { .. } => {}
         .File { revision, path } => s.effects.push(.Run(.Diff { request: s.diff_request, revision: revision.clone(), path: .Some(path.clone()) }))
         _ => s.effects.push(.Run(.About { request: s.diff_request, about: about.clone() }))
     }
@@ -164,12 +171,12 @@ fn State.open_file_menu(mut s: State) {
     for path in targets.paths { names.push("  ${jjevolved.repository.shown_path(path)}") }
     let about = About.Text { text: "${if names.len() == 1 { "File" } else { "Files" }}:\n${std.text.join(names, "\n")}" }
     let entries: Vec<Entry> = [
-        Entry { key: "s", name: "Split · $label", description: "Put these files in a first change; the split file chooser opens with them ticked", about: about.clone(), does: .Read { what: .SplitFiles { revision: r.clone(), chosen: targets.paths.clone(), label: label.clone() } } }
+        Entry { key: s.keys.menu_label(.Files, .Split), name: "Split · $label", description: "Put these files in a first change; the split file chooser opens with them ticked", about: about.clone(), does: .Read { what: .SplitFiles { revision: r.clone(), chosen: targets.paths.clone(), label: label.clone() } } }
         Entry { key: "—", name: "Split in diff editor · $label", description: "Choose hunks of only these files in JJ's configured diff editor", about: about.clone(), does: .Tool { tool: .Split { revision: r.clone(), files: targets.paths.clone() } } }
-        Entry { key: "S", name: "Squash · $label", description: "Open the squash form with these files as its files", about: about.clone(), does: .SquashFiles { files: targets.paths.clone() } }
+        Entry { key: s.keys.menu_label(.Files, .Squash), name: "Squash · $label", description: "Open the squash form with these files as its files", about: about.clone(), does: .SquashFiles { files: targets.paths.clone() } }
         Entry { key: "—", name: "Squash in diff editor · $label", description: "Choose a destination, then hunks of only these files in JJ's configured diff editor", about: about.clone(), does: .AskTarget { goal: .SquashTool { revision: r.clone(), files: targets.paths.clone(), label: label.clone() } } }
-        Entry { key: "A", name: "Absorb · $label", description: "Preview moving only these files' edits into mutable ancestors", about: about.clone(), does: .Confirm { action: .Absorb { revision: r.clone(), files: targets.paths.clone() } } }
-        Entry { key: "r", name: "Restore from parent · $label", description: "Preview undoing this change's own edits to these files", about: about.clone(), does: .Confirm { action: .RestoreFiles { revision: r.clone(), from: .None, files: targets.paths.clone() } } }
+        Entry { key: s.keys.menu_label(.Files, .Absorb), name: "Absorb · $label", description: "Preview moving only these files' edits into mutable ancestors", about: about.clone(), does: .Confirm { action: .Absorb { revision: r.clone(), files: targets.paths.clone() } } }
+        Entry { key: s.keys.menu_label(.Files, .RestoreFiles), name: "Restore from parent · $label", description: "Preview undoing this change's own edits to these files", about: about.clone(), does: .Confirm { action: .RestoreFiles { revision: r.clone(), from: .None, files: targets.paths.clone() } } }
         Entry { key: "—", name: "Restore from another revision · $label", description: "Choose a revision, then preview giving these files its content here", about, does: .AskTarget { goal: .Restore { revision: r, files: targets.paths.clone(), label: label.clone() } } }
     ]
     s.act(open("File actions · $label", entries))

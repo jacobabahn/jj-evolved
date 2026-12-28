@@ -7,8 +7,8 @@ priv fn form_revision(id: str, description: str) -> jjevolved.model.Revision {
     }
 }
 
-priv fn form_open(files: Vec<str>) -> SquashForm {
-    let f = SquashForm.new(form_revision("s", "source"), files)
+priv fn form_open(files: Vec<str>) -> HistoryForm {
+    let f = HistoryForm.new(form_revision("s", "source"), files)
     f.width_method = tui.TestApp.new<i32>(1, 1).rt.caps.width_method
     f.resize(60, 16)
     f
@@ -20,7 +20,7 @@ priv fn form_revisions(description: str) -> Vec<jjevolved.model.Revision> {
 }
 
 /// Chooses the row `at` of the destinations, and gives what the form asks for next.
-priv fn form_pick(mut f: SquashForm, description: str, at: u64) -> FormAction {
+priv fn form_pick(mut f: HistoryForm, description: str, at: u64) -> FormAction {
     f.field = 0
     let asked = f.on_key(terminal.KEY_ENTER, 0)
     assert asked is .LoadDestinations { .. }
@@ -30,7 +30,7 @@ priv fn form_pick(mut f: SquashForm, description: str, at: u64) -> FormAction {
 }
 
 priv fn form_squash(a: FormAction) -> jjevolved.model.Squash {
-    if a is .Prepare { squash, .. } { return squash.clone() }
+    if a is .Prepare { action: .Squash { squash }, .. } { return squash.clone() }
     // The form didn't ask for a preview: no test expects this.
     jjevolved.model.Squash { revision: form_revision("", ""), destination: form_revision("", ""), files: ["no preview"], description: .Some("no preview") }
 }
@@ -40,7 +40,7 @@ priv fn form_prepared(squash: jjevolved.model.Squash) -> jjevolved.model.Prepare
 }
 
 /// A form with a destination of this description, and the editor open on it.
-priv fn form_editing(description: str) -> SquashForm {
+priv fn form_editing(description: str) -> HistoryForm {
     let f = form_open([])
     let _ = form_pick(mut f, description, 0)
     f.field = 2
@@ -48,13 +48,13 @@ priv fn form_editing(description: str) -> SquashForm {
     f
 }
 
-priv fn form_type(mut f: SquashForm, text: str) { for c: u32 in text.chars() { let _ = f.on_key(c, 0) } }
+priv fn form_type(mut f: HistoryForm, text: str) { for c: u32 in text.chars() { let _ = f.on_key(c, 0) } }
 
-priv fn form_save(mut f: SquashForm) -> Option<str> { form_squash(f.on_key('s', terminal.MOD_CTRL)).description }
+priv fn form_save(mut f: HistoryForm) -> Option<str> { form_squash(f.on_key('s', terminal.MOD_CTRL)).description }
 
-priv fn form_typing(f: SquashForm) -> bool { f.is_editing() || f.search.is_some() }
+priv fn form_typing(f: HistoryForm) -> bool { f.is_editing() || f.search.is_some() }
 
-priv fn form_rows(f: SquashForm) -> Vec<str> {
+priv fn form_rows(f: HistoryForm) -> Vec<str> {
     let app = tui.TestApp.new<i32>(f.width, f.height)
     let theme = jjevolved.ui.Theme.terminal()
     app.draw { mut v => f.draw(mut v, theme) }
@@ -66,7 +66,7 @@ priv fn form_rows(f: SquashForm) -> Vec<str> {
 /// Descriptions whose shown text isn't what jj has stored, and a plain one.
 const FORM_ODD: Vec<str> = ["plain", "", "a\tb\n", "x\u{1b}[31my\n\nbody\n", "two\n\n\n", "\u{202e}rtl\u{202c}", "\u{feff}👩\u{200d}👧 می\u{200c}خ\u{200f}\n"]
 
-test "SquashForm keeps the stored description while it is unedited" {
+test "HistoryForm keeps the stored description while it is unedited" {
     for text in FORM_ODD {
         let f = form_open([])
         assert form_squash(form_pick(mut f, text, 0)).description == .None
@@ -75,7 +75,7 @@ test "SquashForm keeps the stored description while it is unedited" {
     }
 }
 
-test "SquashForm keeps the stored description when an edit was put back" {
+test "HistoryForm keeps the stored description when an edit was put back" {
     for text in FORM_ODD {
         let typed = form_editing(text)
         form_type(mut typed, "xy")
@@ -95,7 +95,7 @@ test "SquashForm keeps the stored description when an edit was put back" {
     }
 }
 
-test "SquashForm passes on an edited description, also an emptied one" {
+test "HistoryForm passes on an edited description, also an emptied one" {
     let f = form_editing("one\n")
     form_type(mut f, "!")
     assert form_save(mut f) == .Some("one!")
@@ -110,7 +110,7 @@ test "SquashForm passes on an edited description, also an emptied one" {
     assert form_rows(f)[2].contains("Keep destination description")
 }
 
-test "SquashForm takes a description that differs only in invisible characters for an edited one" {
+test "HistoryForm takes a description that differs only in invisible characters for an edited one" {
     for mark in ["\u{200d}", "\u{200c}", "\u{200e}", "\u{200f}", "\u{202a}", "\u{202b}", "\u{202c}", "\u{202d}", "\u{202e}", "\u{2066}", "\u{2067}", "\u{2068}", "\u{2069}", "\u{feff}"] {
         let typed = form_editing("one\n")
         form_type(mut typed, mark)
@@ -126,7 +126,7 @@ test "SquashForm takes a description that differs only in invisible characters f
     }
 }
 
-test "SquashForm asks once before Esc drops an edited description" {
+test "HistoryForm asks once before Esc drops an edited description" {
     let f = form_editing("one")
     form_type(mut f, "!")
     let _ = f.on_key(terminal.KEY_ESCAPE, 0)
@@ -139,7 +139,7 @@ test "SquashForm asks once before Esc drops an edited description" {
     assert form_squash(f.on_key('p', 0)).description == .None
 }
 
-test "SquashForm keeps an edit for another destination, unless it is that one's text" {
+test "HistoryForm keeps an edit for another destination, unless it is that one's text" {
     let f = form_editing("one")
     form_type(mut f, "!")
     assert form_save(mut f) == .Some("one!")
@@ -147,7 +147,7 @@ test "SquashForm keeps an edit for another destination, unless it is that one's 
     assert form_squash(form_pick(mut f, "one!\n", 0)).description == .None
 }
 
-test "SquashForm needs a destination, which is never the source" {
+test "HistoryForm needs a destination, which is never the source" {
     let f = form_open([])
     f.field = 3
     let none = f.on_key(terminal.KEY_ENTER, 0)
@@ -160,7 +160,7 @@ test "SquashForm needs a destination, which is never the source" {
     assert form_rows(f)[0] == " ▶ dkkkkkkk dest" && form_rows(f)[1] == "   ekkkkkkk other" && form_rows(f)[2] == ""
 }
 
-test "SquashForm chooses files by exact path and shows them safely" {
+test "HistoryForm chooses files by exact path and shows them safely" {
     let f = form_open(["b\u{1b}.txt", "gone"])
     let _ = form_pick(mut f, "dest", 0)
     f.field = 1
@@ -182,7 +182,7 @@ test "SquashForm chooses files by exact path and shows them safely" {
     assert form_squash(f.on_key(terminal.KEY_ENTER, 0)).files.is_empty()
 }
 
-test "SquashForm applies what was reviewed, once, and nothing else" {
+test "HistoryForm applies what was reviewed, once, and nothing else" {
     let f = form_open([])
     let squash = form_squash(form_pick(mut f, "dest", 0))
     f.field = 3
@@ -204,7 +204,7 @@ test "SquashForm applies what was reviewed, once, and nothing else" {
     assert after is .Prepare { .. }
 }
 
-test "SquashForm doesn't apply a review there is no room to show" {
+test "HistoryForm doesn't apply a review there is no room to show" {
     let f = form_open([])
     let squash = form_squash(form_pick(mut f, "dest", 0))
     f.set_prepared(f.request, form_prepared(squash))
@@ -217,7 +217,7 @@ test "SquashForm doesn't apply a review there is no room to show" {
     assert shown is .Apply { .. }
 }
 
-test "SquashForm searches by text and lets jj name a revision" {
+test "HistoryForm searches by text and lets jj name a revision" {
     let f = form_open([])
     let _ = f.on_key(terminal.KEY_UP, 0)
     let _ = f.on_key(terminal.KEY_DOWN, 0)
@@ -249,7 +249,7 @@ test "SquashForm searches by text and lets jj name a revision" {
     assert closed is .Close
 }
 
-test "SquashForm drops answers it no longer waits for" {
+test "HistoryForm drops answers it no longer waits for" {
     let f = form_open([])
     let _ = f.on_key(terminal.KEY_ENTER, 0)
     let old = f.request
@@ -265,7 +265,7 @@ priv fn form_same(a: jjevolved.model.Squash, b: jjevolved.model.Squash) -> bool 
     a.destination.commit_id == b.destination.commit_id && a.files == b.files && a.description == b.description
 }
 
-test "SquashForm never applies anything but the latest choices, whatever the keys and answers" (seed: u64) {
+test "HistoryForm never applies anything but the latest choices, whatever the keys and answers" (seed: u64) {
     let rng = std.rand.seeded(seed)
     let f = form_open([])
     let codes: Vec<u32> = [
@@ -286,7 +286,7 @@ test "SquashForm never applies anything but the latest choices, whatever the key
                 .LoadDestinations { request } => f.set_destinations(request, form_revisions("d\te\n"), [])
                 .LoadFiles { request, .. } => f.set_files(request, [jjevolved.model.ChangedFile { path: "a", status: .Added }, jjevolved.model.ChangedFile { path: "b", status: .Added }])
                 .Resolve { request, .. } => action = f.set_resolution(request, .One { revision: form_revision("z", "named") })
-                .Prepare { request, squash } => f.set_prepared(request, form_prepared(squash))
+                .Prepare { request, action: asked_for } => f.set_prepared(request, form_prepared(form_squash(.Prepare { request, action: asked_for.clone() })))
                 _ => {}
             }
         } else {
@@ -296,7 +296,7 @@ test "SquashForm never applies anything but the latest choices, whatever the key
             action = f.on_key(code, if rng.below(6) == 0 { terminal.MOD_CTRL } else { 0 })
         }
         if rng.below(30) == 0 { f.resize((rng.below(70) + 1).to_u16(), rng.below(18).to_u16()) }
-        if action is .Prepare { squash, .. } { if squash.description == .Some(shown_description(squash.destination.description)) { wrong += 1 } }
+        if action is .Prepare { action: .Squash { squash }, .. } { if squash.description == .Some(shown_description(squash.destination.description)) { wrong += 1 } }
         if action is .Apply { prepared } {
             applied += 1
             if prepared.action is .Squash { squash } {
@@ -341,7 +341,7 @@ test "a squash whose description was edited and put back leaves the stored one b
 
         let revisions = jjevolved.repository.snapshot(root, "@ | @-", true, 5)?.revisions
         assert revisions[1].description != stored
-        let f = SquashForm.new(revisions[0], ["a"])
+        let f = HistoryForm.new(revisions[0], ["a"])
         f.resize(80, 20)
         let _ = f.on_key(terminal.KEY_ENTER, 0)
         f.set_destinations(f.request, revisions, [])
@@ -361,4 +361,86 @@ test "a squash whose description was edited and put back leaves the stored one b
         assert form_jj(root, template) == before
         assert form_jj(root, ["file", "list", "-r", "@-"]) == "a\n"
     }
+}
+
+/// Answers whatever the form asks for.
+priv fn form_answered(mut f: HistoryForm, a: FormAction) {
+    match a {
+        .LoadDestinations { request } => f.set_destinations(request, form_revisions("dest"), [])
+        .LoadScope { request, .. } => f.set_scope(request, [form_revision("s", "source"), form_revision("t", "child")])
+        .Prepare { request, action } => f.set_prepared(request, jjevolved.model.PreparedMutation { action: action.clone(), operation_id: "op", summary: "Rebase it", trees: .None })
+        _ => {}
+    }
+}
+
+priv fn form_rebasing(descendants: bool) -> HistoryForm {
+    let f = HistoryForm.rebasing(form_revision("s", "source"), descendants)
+    f.resize(70, 16)
+    let ask = f.load_scope()
+    form_answered(mut f, ask)
+    f
+}
+
+priv fn form_press(mut f: HistoryForm, code: u32) -> FormAction {
+    let a = f.on_key(code, 0)
+    form_answered(mut f, a)
+    a
+}
+
+test "HistoryForm rebases onto, before, after or between, and keeps what was chosen" {
+    let f = form_rebasing(false)
+    assert form_rows(f)[1].contains("▶ Destination: Choose a revision") && form_rows(f)[2].contains("Scope: Only this change")
+    let _ = form_press(mut f, 'm')
+    assert f.message == "Choose a destination first." && form_rows(f)[0].contains("Target: Insert before") && form_rows(f)[1].contains("▶ Insert before:")
+    let _ = form_press(mut f, terminal.KEY_ENTER)
+    assert f.message == "2 destinations for insert before"
+    let first = form_press(mut f, terminal.KEY_ENTER)
+    assert first is .Prepare { action: .Rebase { rebase }, .. } && rebase.target == .Before && rebase.destination.commit_id == "cd" && rebase.insert_before.is_none()
+    assert f.reviewed().is_some()
+    let after = form_press(mut f, 'm')
+    assert after is .Prepare { action: .Rebase { rebase }, .. } && rebase.target == .After
+    // Between needs another one, and what was reviewed is gone.
+    let between = form_press(mut f, 'm')
+    assert between is .None && f.message == "Choose the revision to insert before." && f.reviewed().is_none()
+    assert form_rows(f)[1].contains("▶ After: ") && form_rows(f)[2].contains("Before: Choose a revision")
+    let _ = form_press(mut f, 'j')
+    let _ = form_press(mut f, terminal.KEY_ENTER)
+    assert f.message == "2 destinations for before"
+    let _ = form_press(mut f, 'j')
+    let both = form_press(mut f, terminal.KEY_ENTER)
+    assert both is .Prepare { action: .Rebase { rebase }, .. } && rebase.destination.commit_id == "cd" && rebase.insert_before is .Some(b) && b.commit_id == "ce"
+    let onto = form_press(mut f, 'm')
+    assert onto is .Prepare { action: .Rebase { rebase }, .. } && rebase.target == .Onto && rebase.insert_before.is_none()
+    for _ in 0..3 { let _ = form_press(mut f, 'm') }
+    assert form_rows(f)[2].contains("Before: ekkkkkkk other")
+}
+
+test "HistoryForm lists what moves before a destination is chosen, and applies only the review shown" {
+    let f = form_rebasing(true)
+    let rows = std.text.join(form_rows(f), "\n")
+    assert rows.contains("Scope: Change and descendants (2 changes)") && rows.contains("● Will rebase 2 changes, including the source:") && rows.contains("child")
+    let _ = form_press(mut f, terminal.KEY_ENTER)
+    let asked = form_press(mut f, terminal.KEY_ENTER)
+    assert asked is .Prepare { action: .Rebase { rebase }, .. } && rebase.descendants
+    let _ = form_press(mut f, 'j')
+    let narrowed = form_press(mut f, terminal.KEY_ENTER)
+    assert narrowed is .Prepare { action: .Rebase { rebase }, .. } && !rebase.descendants
+    let _ = form_press(mut f, 'j')
+    assert f.is_at_apply()
+    let applied = f.on_key(terminal.KEY_ENTER, 0)
+    assert applied is .Apply { prepared } && prepared.action is .Rebase { rebase } && !rebase.descendants
+}
+
+test "HistoryForm follows a rebase's changes to their new commits" {
+    let f = form_rebasing(false)
+    let _ = form_press(mut f, terminal.KEY_ENTER)
+    let _ = form_press(mut f, terminal.KEY_ENTER)
+    let now = form_revisions("dest")
+    assert f.follow(now) == ""
+    now[1].commit_id = "cd2"
+    assert f.follow(now) == "Updated meanwhile: press p to preview again."
+    let again = f.on_key('p', 0)
+    assert again is .Prepare { action: .Rebase { rebase }, .. } && rebase.destination.commit_id == "cd2"
+    now[1].change_id = now[0].change_id.clone()
+    assert f.follow(now).starts_with("The change to rebase is gone or has several versions")
 }

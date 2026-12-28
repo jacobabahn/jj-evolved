@@ -29,11 +29,11 @@ fn State.choose_act(mut s: State, row: Option<u64>, now: u64) {
         if !s.go_back() { s.close_boxes(now) }
         return
     }
-    if id < s.menu.acts.len() { s.act(s.menu.acts[id].clone()) }
+    if id < s.menu.acts.len() { s.act(s.menu.acts[id].clone(), now) }
 }
 
 /// Does what was chosen in a menu, or what reading for one came to. Writing goes by `apply_now` or a review, like all else.
-fn State.act(mut s: State, act: MenuAct) {
+fn State.act(mut s: State, act: MenuAct, now: u64 = 0) {
     match act {
         .Nothing => {}
         .Open { title, rows, acts, has_source, previews, is_longer, selected } => {
@@ -83,6 +83,7 @@ fn State.act(mut s: State, act: MenuAct) {
             s.open_naming(Naming { goal: .SplitSecond }, text)
         }
         .Tool { tool } => s.start_tool(tool)
+        .UseTheme { name, label } => s.use_theme(name, label, now)
         .Read { what } => s.read_menu(what)
         .Say { text } => {
             let sync = std.mem.replace(mut s.sync, .None)

@@ -15,6 +15,7 @@ priv fn gt_bookmark(name: str, remote: str, target: str, is_tracked: bool) -> jj
 priv fn gt_text(act: MenuAct) -> str {
     match act {
         .Nothing => "-"
+        .UseTheme { name, .. } => "theme $name"
         .Open { title, rows, acts } => {
             let out: Vec<str> = []
             for r in rows { out.push("${r.key}:${r.name}=${gt_text(acts[r.id])}") }

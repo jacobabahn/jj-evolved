@@ -1,7 +1,7 @@
 namespace jjevolved.ui
 
 /// The colours every pane draws with. A default colour is the terminal's own.
-@derive(Copy)
+@derive(Copy, Eq)
 pub struct Theme {
     pub bg: tui.Color
     pub panel: tui.Color
@@ -16,6 +16,8 @@ pub struct Theme {
     /// The selected row of a menu.
     pub menu: tui.Color
     pub menu_text: tui.Color
+    /// Where something dragged would be dropped.
+    pub drop: tui.Color
     pub commit: tui.Color
     pub change_id: tui.Color
     pub bookmark: tui.Color
@@ -68,7 +70,7 @@ pub fn Theme.terminal(colors: TerminalColors = TerminalColors {}) -> Theme {
     let own = tui.Color.default()
     let t = Theme {
         bg: own, panel: own, text: own, muted: tui.Color.ansi(8), accent: tui.Color.ansi(6), border: tui.Color.ansi(8)
-        selected: own, matched: own, menu: tui.Color.ansi(4), menu_text: tui.Color.ansi(15), commit: tui.Color.ansi(12), change_id: tui.Color.ansi(5), bookmark: tui.Color.ansi(3)
+        selected: own, matched: own, menu: tui.Color.ansi(4), menu_text: tui.Color.ansi(15), drop: own, commit: tui.Color.ansi(12), change_id: tui.Color.ansi(5), bookmark: tui.Color.ansi(3)
         conflict: tui.Color.ansi(1), number: tui.Color.ansi(3), property: tui.Color.ansi(6), operator: own
         hunk: tui.Color.ansi(12), mode: tui.Color.ansi(3)
         added: tui.Color.ansi(2), added_bg: own, added_gutter: tui.Color.ansi(2), added_sign: own
@@ -84,6 +86,70 @@ pub fn Theme.terminal(colors: TerminalColors = TerminalColors {}) -> Theme {
         t.removed_bg = tui.Color.hex(mix(back, red, 20))
     }
     t
+}
+
+/// The themes by the name that options and files have for them, and how the list calls them.
+pub const THEMES: [(str, str); 7] = [
+    ("terminal", "Terminal"), ("dark", "Dark"), ("light", "Light"), ("gruvbox", "Gruvbox Dark"), ("tokyonight", "Tokyo Night"), ("catppuccin", "Catppuccin Mocha"), ("vesper", "Vesper")
+]
+
+/// The colours of each theme after the first, in this order: bg, panel, text, muted, accent, border, selected, menu, menu_text, drop, commit, change_id, bookmark, conflict, number, property, operator, hunk, mode, added, added_bg, added_gutter, added_sign, removed_bg, removed_gutter, removed_sign.
+priv const THEME_COLORS: [[u32; 26]; 6] = [
+    // dark
+    [0x101820, 0x15212c, 0xd6e2eb, 0x91a6b7, 0x6ed6bd, 0x344958, 0x294a51, 0x294a51, 0xffffff, 0x435d38, 0x7dcfff, 0xc4a7e7, 0xe6c384, 0xffad9e, 0xe5a478, 0xa9c7ef, 0xb6c5d3, 0x9ebdf5, 0xe6c384, 0x8cddb0, 0x18382e, 0x3b6a55, 0x8cddb0, 0x402a2b, 0x79514e, 0xffad9e]
+    // light
+    [0xffffff, 0xf1f5f9, 0x172b3a, 0x526575, 0x006b59, 0x94a3b8, 0xcbdff2, 0xcbdff2, 0x172b3a, 0xcce8c2, 0x005a9c, 0x7540a0, 0x825500, 0xb42318, 0x934b12, 0x245780, 0x405466, 0x345da7, 0x825500, 0x176b36, 0xe2f3e5, 0xa5cab1, 0x176b36, 0xfbe5e5, 0xe6aba8, 0xb42318]
+    // gruvbox
+    [0x282828, 0x282828, 0xebdbb2, 0xa89984, 0x8ec07c, 0x665c54, 0x504945, 0x504945, 0xfbf1c7, 0x3c482d, 0x83a598, 0xd3869b, 0xfabd2f, 0xfb4934, 0xfe8019, 0x83a598, 0xa89984, 0x83a598, 0xfabd2f, 0xb8bb26, 0x323b26, 0x5a6126, 0xb8bb26, 0x442b28, 0x7b342c, 0xfb4934]
+    // tokyonight
+    [0x1a1b26, 0x16161e, 0xc0caf5, 0xa9b1d6, 0x7dcfff, 0x414868, 0x292e42, 0x292e42, 0xc0caf5, 0x283b3d, 0x7aa2f7, 0xbb9af7, 0xe0af68, 0xf7768e, 0xff9e64, 0x73daca, 0x89ddff, 0x7aa2f7, 0xe0af68, 0x9ece6a, 0x20332d, 0x46623f, 0x9ece6a, 0x3b2637, 0x733e51, 0xf7768e]
+    // catppuccin
+    [0x1e1e2e, 0x181825, 0xcdd6f4, 0xa6adc8, 0x94e2d5, 0x585b70, 0x45475a, 0x45475a, 0xcdd6f4, 0x34463b, 0x89b4fa, 0xcba6f7, 0xf9e2af, 0xf38ba8, 0xfab387, 0x89dceb, 0xbac2de, 0x89b4fa, 0xf9e2af, 0xa6e3a1, 0x2b3835, 0x506b55, 0xa6e3a1, 0x402d3e, 0x76495e, 0xf38ba8]
+    // vesper
+    [0x101010, 0x161616, 0xffffff, 0xa0a0a0, 0xffc799, 0x505050, 0x232323, 0x232323, 0xffc799, 0x263c35, 0x99ffe4, 0xffc799, 0xffffff, 0xff8080, 0xffc799, 0x99ffe4, 0xa0a0a0, 0xffc799, 0x99ffe4, 0x99ffe4, 0x1b2421, 0x41665c, 0x99ffe4, 0x241919, 0x663838, 0xff8080]
+]
+
+pub fn check_theme(name: str) fails { jjevolved.model.JjError } {
+    if THEMES.any({ t => t.0 == name }) { return }
+    let names: Vec<str> = []
+    for (known, _) in THEMES { names.push(known.clone()) }
+    fail jjevolved.model.JjError { message: "Unknown theme \"$name\". Choose ${std.text.join(names, ", ")}." }
+}
+
+/// The theme called `name`, or the terminal's own for any other name.
+pub fn Theme.named(name: str, colors: TerminalColors = TerminalColors {}) -> Theme {
+    let at = THEMES.find_index({ t => t.0 == name }) ?? 0
+    if at == 0 { return Theme.terminal(colors) }
+    let c = THEME_COLORS[at - 1]
+    Theme {
+        bg: tui.Color.hex(c[0])
+        panel: tui.Color.hex(c[1])
+        text: tui.Color.hex(c[2])
+        muted: tui.Color.hex(c[3])
+        accent: tui.Color.hex(c[4])
+        border: tui.Color.hex(c[5])
+        selected: tui.Color.hex(c[6])
+        menu: tui.Color.hex(c[7])
+        menu_text: tui.Color.hex(c[8])
+        drop: tui.Color.hex(c[9])
+        commit: tui.Color.hex(c[10])
+        change_id: tui.Color.hex(c[11])
+        bookmark: tui.Color.hex(c[12])
+        conflict: tui.Color.hex(c[13])
+        number: tui.Color.hex(c[14])
+        property: tui.Color.hex(c[15])
+        operator: tui.Color.hex(c[16])
+        hunk: tui.Color.hex(c[17])
+        mode: tui.Color.hex(c[18])
+        added: tui.Color.hex(c[19])
+        added_bg: tui.Color.hex(c[20])
+        added_gutter: tui.Color.hex(c[21])
+        added_sign: tui.Color.hex(c[22])
+        removed_bg: tui.Color.hex(c[23])
+        removed_gutter: tui.Color.hex(c[24])
+        removed_sign: tui.Color.hex(c[25])
+        matched: tui.Color.hex(mix(c[1], c[6], 50))
+    }
 }
 
 /// `percent` of the way from one 0xRRGGBB colour to another.

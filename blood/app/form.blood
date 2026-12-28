@@ -1,4 +1,4 @@
-/// The squash form in the app: opening it, reading what it asks for, and applying its review.
+/// The squash and rebase forms in the app: opening it, reading what it asks for, and applying its review.
 namespace jjevolved.app
 
 /// The most revisions a search counts that names several.
@@ -26,6 +26,7 @@ pub struct FormWork {
 
 /// An answer to one of the form's requests.
 pub enum FormAnswer {
+    Scope { scope: Vec<jjevolved.model.Revision> }
     Destinations { revisions: Vec<jjevolved.model.Revision>, bookmarks: Vec<jjevolved.model.Bookmark> }
     Files { files: Vec<jjevolved.model.ChangedFile> }
     Resolved { resolution: jjevolved.model.Resolution }
@@ -34,7 +35,13 @@ pub enum FormAnswer {
 }
 
 /// Opens the form for the selected change, with `files` of it. None of them means every file.
-fn State.start_form(mut s: State, files: Vec<str>) {
+fn State.start_form(mut s: State, files: Vec<str>) { s.open_form(files, .None) }
+
+/// Opens the form that rebases the selected change.
+fn State.start_rebase_form(mut s: State, descendants: bool) { s.open_form([], .Some(descendants)) }
+
+/// `rebases` is whether the descendants come along, or none for a squash.
+priv fn State.open_form(mut s: State, files: Vec<str>, rebases: Option<bool>) {
     if s.is_busy || s.operation.is_empty() { return }
     let .Some(source) = s.graph.snapshot.revisions.get_cloned(s.graph.selected) else {
         s.report("Select a revision first.", true)
@@ -45,7 +52,7 @@ fn State.start_form(mut s: State, files: Vec<str>) {
     s.request += 1
     s.is_checking = false
     s.report("", false)
-    s.form = jjevolved.history.SquashForm.new(source, files)
+    s.form = if rebases is .Some(descendants) { jjevolved.history.HistoryForm.rebasing(source, descendants) } else { jjevolved.history.HistoryForm.new(source, files) }
     s.form.width_method = s.editor.width_method
     s.form_work.id += 1
     s.form_work.waiting = .None
@@ -53,6 +60,13 @@ fn State.start_form(mut s: State, files: Vec<str>) {
     s.mode = .Form { form: OpenForm { back } }
     s.fit_panes()
     s.fit_form()
+    s.ask_scope()
+}
+
+/// Reads what a rebase moves with its descendants.
+priv fn State.ask_scope(mut s: State) {
+    let ask = s.form.load_scope()
+    if !(ask is .None) { s.ask_form(ask) }
 }
 
 /// `S` in the files list: squashes the marked files, or else the selected one.
@@ -139,6 +153,7 @@ priv fn form_request(ask: jjevolved.history.FormAction) -> u64 {
         .LoadFiles { request } => request
         .Resolve { request, .. } => request
         .Prepare { request, .. } => request
+        .LoadScope { request, .. } => request
         .None | .Close | .Apply { .. } => 0
     }
 }
@@ -153,6 +168,7 @@ fn State.on_form_answer(mut s: State, form: u64, request: u64, answer: FormAnswe
             .Destinations { revisions, bookmarks } => s.form.set_destinations(request, revisions, bookmarks)
             .Files { files } => s.form.set_files(request, files)
             .Resolved { resolution } => next = s.form.set_resolution(request, resolution)
+            .Scope { scope } => s.form.set_scope(request, scope)
             .Prepared { prepared } => {
                 s.form.set_prefixes(s.graph.snapshot.revisions)
                 s.form.set_prepared(request, prepared)
@@ -205,6 +221,7 @@ fn State.end_form(mut s: State, failure: Option<jjevolved.model.ApplyError>) {
 fn State.follow_form(mut s: State) {
     if !(s.mode is .Form { .. }) { return }
     let more = s.form.follow(s.graph.snapshot.revisions)
+    s.ask_scope()
     if !more.is_empty() { s.hold("${s.message_shown()} $more") }
 }
 
@@ -215,7 +232,8 @@ fn answer_form(helper: jjevolved.repository.Helper, form: u64, ask: jjevolved.hi
             .LoadDestinations { .. } => .Destinations { revisions: helper.revisions("all()", .None)?, bookmarks: helper.bookmarks()? }
             .LoadFiles { source, .. } => .Files { files: helper.files(source)? }
             .Resolve { query, .. } => .Resolved { resolution: helper.resolve(query, RESOLVE_LIMIT) }
-            .Prepare { squash, .. } => .Prepared { prepared: jjevolved.repository.prepare(helper, .Squash { squash: squash.clone() })? }
+            .Prepare { action, .. } => .Prepared { prepared: jjevolved.repository.prepare(helper, action)? }
+            .LoadScope { source, .. } => .Scope { scope: jjevolved.repository.rebase_scope(helper, source)? }
             .None | .Close | .Apply { .. } => .Failed { message: "The form asked for nothing." }
         }
     } catch { jjevolved.model.JjError { message } => .Failed { message } }
@@ -228,7 +246,8 @@ fn draw_form(s: State, mut v: tui.View<Msg>) {
     let width = s.form.width
     let lines = message_lines(s.form.message, width.to_u64())
     let color = if s.form.is_error { theme.conflict } else { theme.muted }
-    draw_overlay(s, mut v, "squash", "Squash changes · ${change_start(s.form.source)}") { mut v =>
+    let title = if s.form.is_rebase() { "Rebase change" } else { "Squash changes" }
+    draw_overlay(s, mut v, "squash", "$title · ${change_start(s.form.source)}") { mut v =>
         draw_source_lines(mut v, s.form.source, false, theme, width)
         for i in 0..MESSAGE_ROWS {
             let line: str = if i < lines.len() { lines[i].clone() } else { "" }

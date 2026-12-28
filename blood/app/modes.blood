@@ -18,9 +18,8 @@ pub fn State.is_live(s: State) -> bool { s.mode is .Browse | .Files { .. } }
 fn State.is_covered(s: State) -> bool { s.mode is .Review { .. } | .Describe { .. } | .Pick { .. } | .Form { .. } | .Destinations { .. } | .Revset | .Naming { .. } }
 
 /// `r`: reads what would move along, then lets the user choose where to.
-fn State.start_rebase(mut s: State, descendants: bool = false) {
+fn State.start_rebase(mut s: State) {
     let .Some(revision) = s.graph.snapshot.revisions.get_cloned(s.graph.selected) else { return }
-    s.wants_descendants = descendants
     s.begin(.Scope)
     s.report("Loading rebase scope…", false)
     s.source = .Some(revision.clone())
@@ -87,6 +86,7 @@ fn State.browse(mut s: State) {
     s.trail = []
     s.sync = .None
     s.split = .None
+    s.restore_theme()
     s.graph.unmark()
     let height = s.rows_inside()
     if s.graph.has_files() {
@@ -130,7 +130,7 @@ fn State.on_scoped(mut s: State, move scope: Vec<jjevolved.model.Revision>) {
     s.is_busy = false
     let .Some(source) = std.mem.replace(mut s.source, .None) else { return }
     s.help = .None
-    s.choose(Choice { source, scope: move scope, descendants: s.wants_descendants })
+    s.choose(Choice { source, scope: move scope, descendants: false })
 }
 
 fn State.on_prepared(mut s: State, move prepared: jjevolved.model.PreparedMutation, now: u64) {
@@ -184,7 +184,7 @@ fn State.on_choose_key(mut s: State, choice: Choice, code: u32, now: u64) {
         'k' => s.move_by(-1, now)
         '/' => s.start_destinations()
         'm' if !c.is_squash => {
-            c.target = next_target(c.target)
+            c.target = jjevolved.model.next_rebase_target(c.target)
             c.is_second = false
             s.mode = .Choose { choice: c }
         }
@@ -206,15 +206,6 @@ fn State.on_choose_key(mut s: State, choice: Choice, code: u32, now: u64) {
         }
         _ if code == terminal.KEY_ENTER => s.choose_destination(move c, now)
         _ => {}
-    }
-}
-
-priv fn next_target(target: jjevolved.model.RebaseTarget) -> jjevolved.model.RebaseTarget {
-    match target {
-        .Onto => .Before
-        .Before => .After
-        .After => .Between
-        .Between => .Onto
     }
 }
 
@@ -434,9 +425,9 @@ fn State.fail_refresh(mut s: State, message: str) {
     let applied = std.mem.replace(mut s.applied, jjevolved.model.Applied {})
     if applied.report.is_empty() {
         s.sync = .None
-        return s.report("Operation succeeded, but refresh failed. Press ^R; do not repeat the action. $message", true)
+        return s.report("Operation succeeded, but refresh failed. Press ${s.keys.label(.Revisions, .Refresh)}; do not repeat the action. $message", true)
     }
-    applied.report.push("\nReading the history again failed. Press ^R; do not repeat the action. $message")
+    applied.report.push("\nReading the history again failed. Press ${s.keys.label(.Revisions, .Refresh)}; do not repeat the action. $message")
     if applied.kept_edit.is_some() { return s.show_applied(applied) }
     if std.mem.replace(mut s.sync, .None).is_some() { applied.report.push("\nThe stack was not rebased onto trunk().") }
     s.remote_report = sentences(applied.report)

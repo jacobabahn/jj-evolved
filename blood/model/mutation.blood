@@ -192,6 +192,16 @@ pub fn rebase_target_name(t: RebaseTarget) -> str {
     }
 }
 
+/// The same in a word, for the footer.
+pub fn rebase_target_word(t: RebaseTarget) -> str {
+    match t { .Onto => "onto", .Before => "before", .After => "after", .Between => "between" }
+}
+
+/// The target a key goes to from this one.
+pub fn next_rebase_target(t: RebaseTarget) -> RebaseTarget {
+    match t { .Onto => .Before, .Before => .After, .After => .Between, .Between => .Onto }
+}
+
 /// A revision in a review: both IDs and the first line of the description. More lines are only counted, because they could
 /// look like the review's own.
 pub fn label(r: Revision) -> str {

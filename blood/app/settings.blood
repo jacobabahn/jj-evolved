@@ -1,0 +1,68 @@
+/// Trying out and choosing a theme, and what the user's files and options say at the start.
+namespace jjevolved.app
+
+/// What the app starts with.
+pub struct Settings {
+    pub theme: str = "terminal"
+    pub keys: jjevolved.ui.Keymap
+}
+
+priv const THEME_SAMPLE: str = "diff --git a/example.ts b/example.ts\n--- a/example.ts\n+++ b/example.ts\n@@ -1 +1 @@\n-export const greeting = \"Hello\";\n+export const greeting = \"Hello, Jujutsu!\";\n"
+
+/// Draws with the current theme and the colours the terminal has reported.
+pub fn State.paint(mut s: State) { s.theme = jjevolved.ui.Theme.named(s.theme_name, s.colors) }
+
+/// `t`: every theme, each tried out while it is selected.
+fn State.open_themes(mut s: State) {
+    let entries: Vec<Entry> = []
+    let at: u64 = 0
+    for i in 0..jjevolved.ui.THEMES.len() {
+        let (name, label) = jjevolved.ui.THEMES[i]
+        if name == s.theme_name { at = i }
+        entries.push(Entry { name: "$label${if name == s.theme_name { "  (current)" } else { "" }}", about: .Theme { name: name.clone() }, does: .UseTheme { name: name.clone(), label: label.clone() } })
+    }
+    s.theme_before = .Some(s.theme_name.clone())
+    s.act(open("Theme", entries, false))
+    s.picker.select(at)
+    s.preview_entry()
+}
+
+/// Keeps the theme that is being tried out. The choice isn't saved: the file is the other app's.
+fn State.use_theme(mut s: State, name: str, label: str, now: u64) {
+    s.theme_before = .None
+    s.theme_name = name.clone()
+    s.paint()
+    s.close_boxes(now)
+    s.report("Theme: $label, until you quit", false)
+}
+
+/// Puts back the theme from before the list of them was opened.
+fn State.restore_theme(mut s: State) {
+    if std.mem.replace(mut s.theme_before, .None) is .Some(name) {
+        s.theme_name = name.clone()
+        s.paint()
+    }
+}
+
+priv fn config_file(name: str) -> (str, Option<str>) needs { std.sys.Env, std.sys.Fs } fails { jjevolved.model.JjError } {
+    let config = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+    if config.is_empty() { config = "${std.sys.Env.var("HOME") ?? ""}/.config" }
+    let path = "$config/jj-evolved/$name"
+    let text: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { kind, .. } => if kind is .NotFound { .None } else { fail jjevolved.model.JjError { message: "Cannot read $path." } }
+        std.Malformed { .. } => fail jjevolved.model.JjError { message: "Cannot read $path: it is not text." }
+    }
+    (path, text)
+}
+
+/// The options go before the environment, and that before the user's files, which are only read.
+pub fn read_settings(theme: str, keys: str) -> Settings needs { std.sys.Env, std.sys.Fs } fails { jjevolved.model.JjError } {
+    let name = if theme.is_empty() { std.sys.Env.var("JJ_EVOLVED_THEME") ?? "" } else { theme.clone() }
+    if name.is_empty() { name = if config_file("theme")?.1 is .Some(text) { text.trim().clone() } else { "terminal" } }
+    jjevolved.ui.check_theme(name)?
+    let preset = ""
+    if !keys.is_empty() { preset = jjevolved.ui.check_preset(keys, "--keys")? } else if std.sys.Env.var("JJ_EVOLVED_KEYS") is .Some(value) && !value.is_empty() { preset = jjevolved.ui.check_preset(value, "JJ_EVOLVED_KEYS")? }
+    let (path, text) = config_file("keybindings.json")?
+    let keymap = jjevolved.ui.Keymap.parse(text ?? "{}", preset) catch { jjevolved.model.JjError { message } => fail jjevolved.model.JjError { message: "Cannot load keybindings from $path: $message" } }
+    Settings { theme: name, keys: keymap }
+}

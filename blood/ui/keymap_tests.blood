@@ -1,0 +1,84 @@
+namespace jjevolved.ui
+
+priv fn km_refusal(text: str, preset: str = "") -> str { try { let _ = Keymap.parse(text, preset)?; "" } catch { jjevolved.model.JjError { message } => message } }
+
+priv fn km_type(mut m: Keymap, scope: KeyScope, keys: str) -> Fed {
+    let last = Fed.Nothing
+    for key in keys.split(" ") {
+        let (code, mods) = key_event(key)
+        last = m.feed(scope, code, mods)
+    }
+    last
+}
+
+test "the jjui preset takes every key as it is" {
+    let m = Keymap.preset("jjui")
+    for (scope, _, _, names) in KEY_SCOPES {
+        for (_, name, keys, _) in KEY_ACTIONS {
+            if !split_list(names).contains(name) { continue }
+            for key in split_list(keys) {
+                let (code, mods) = key_event(key)
+                assert key_name(code, mods) == key
+                assert m.feed(scope, code, mods) == .Key { code, mods }
+            }
+        }
+    }
+    assert m.feed(.Prompt, 'x', 0) == .Key { code: 'x', mods: 0 }
+    // The unshifted key with Shift is the shifted one.
+    assert m.feed(.Revisions, 's', terminal.MOD_SHIFT) == .Key { code: 's', mods: terminal.MOD_SHIFT }
+}
+
+test "legacy keys become those of jjui, and its unbound actions have none" {
+    let m = Keymap.preset("legacy")
+    assert km_type(mut m, .Revisions, "d") == .Key { code: terminal.KEY_ENTER, mods: 0 }
+    assert km_type(mut m, .Revisions, "return") == .Key { code: 'd', mods: 0 }
+    assert km_type(mut m, .Revisions, "ctrl+f") == .Key { code: '/', mods: 0 }
+    assert km_type(mut m, .Revisions, "/") == .Key { code: 'L', mods: 0 }
+    assert km_type(mut m, .Revisions, "g") == .Nothing && km_type(mut m, .Revisions, "w") == .Nothing && km_type(mut m, .Revisions, "l") == .Nothing
+    // Absorb has `a`, which gives way to nothing in the files, and split has no key there either.
+    assert km_type(mut m, .Files, "a") == .Key { code: 'A', mods: 0 } && km_type(mut m, .Files, "s") == .Nothing
+    assert m.label(.Revisions, .Git) == "unbound" && m.menu_label(.Revisions, .Git) == "—" && m.pair(.Revisions, .PreviewDown, .Down) == "j"
+}
+
+test "a file's bindings apply where they are for, and sequences wait for their last key" {
+    let m = Keymap.parse("{\"bindings\": {\"git\": [\"g g\"], \"theme\": [\"g t\"], \"publish\": [\"g p\", \"f5\"], \"down\": [\"x\", \"down\"]}, \"scopes\": {\"files\": {\"down\": [\"J\"]}, \"prompt\": {\"saveDescription\": [\"ctrl+x ctrl+s\"]}}}")?
+    assert m.name == "custom"
+    assert km_type(mut m, .Revisions, "g") == .Pending
+    assert m.continuations(.Revisions) is .Some((typed, next)) && typed == "g" && next.len() == 3 && next[0].keys == "g" && next[0].label == "git"
+    assert km_type(mut m, .Revisions, "g") == .Key { code: 'g', mods: 0 }
+    assert m.continuations(.Revisions).is_none()
+    assert km_type(mut m, .Revisions, "g t") == .Key { code: 't', mods: 0 }
+    assert km_type(mut m, .Revisions, "g p") == .Key { code: PUBLISH_KEY, mods: 0 } && m.feed(.Revisions, terminal.KEY_F1 + 4, 0) == .Key { code: PUBLISH_KEY, mods: 0 }
+    assert km_type(mut m, .Revisions, "g z") == .Unbound { keys: "g z" }
+    assert km_type(mut m, .Revisions, "g escape") == .Cancelled { keys: "g" }
+    // Going elsewhere drops what was typed.
+    assert km_type(mut m, .Revisions, "g") == .Pending && km_type(mut m, .Files, "t") == .Key { code: 't', mods: 0 }
+    assert km_type(mut m, .Revisions, "j") == .Nothing && km_type(mut m, .Files, "J") == .Key { code: 'j', mods: 0 } && km_type(mut m, .Files, "x") == .Key { code: 'x', mods: 0 }
+    assert km_type(mut m, .Menu, "x") == .Key { code: 'j', mods: 0 } && km_type(mut m, .Menu, "down") == .Key { code: terminal.KEY_DOWN, mods: 0 }
+    assert km_type(mut m, .Prompt, "ctrl+x ctrl+s") == .Key { code: 's', mods: terminal.MOD_CTRL } && km_type(mut m, .Prompt, "ctrl+s") == .Nothing
+    assert m.label(.Prompt, .SaveDescription) == "^X ^S"
+}
+
+test "keys that came later give way to a file's own" {
+    let m = Keymap.parse("{\"bindings\": {\"help\": [\"h\"], \"split\": [\"c\"]}}")?
+    assert m.labels(.Files, .Back) == ["Left"] && m.labels(.Menu, .Back) == ["Left"] && m.label(.Files, .Help) == "h"
+    assert m.labels(.Files, .ClearSelection) == ["c"] && m.labels(.Files, .Split).is_empty() && m.label(.Revisions, .Split) == "c"
+}
+
+test "a file that can't work is refused with the reason" {
+    assert km_refusal("[]") == "Expected an object with a bindings object."
+    assert km_refusal("{") == "The file is not valid JSON."
+    assert km_refusal("{\"x\": 1}") == "Unknown configuration field: x"
+    assert km_refusal("{\"preset\": \"vim\"}") == "Unknown preset \"vim\". Use one of: jjui, legacy."
+    assert km_refusal("{\"bindings\": {\"down\": [\"k\"]}}") == "Key k conflicts between down and up in the revision list. Override both actions to resolve the conflict."
+    assert km_refusal("{\"bindings\": {\"theme\": [\"g t\"]}}") == "Key g (git) starts the sequence g t (theme) in the revision list, so g could never run git on its own. Override one of them."
+    assert km_refusal("{\"bindings\": {\"theme\": [\"ctrl+i\"]}}") == "Key ctrl+i is reserved by the terminal; use a named key where applicable."
+    assert km_refusal("{\"scopes\": {\"menu\": {\"down\": [\"return\"]}}}").starts_with("Key return is reserved in menus")
+    assert km_refusal("{\"scopes\": {\"prompt\": {\"nextCompletion\": [\"n\"]}}}").starts_with("Key n for nextCompletion would stop text prompts")
+    assert km_refusal("{\"scopes\": {\"menu\": {\"quit\": [\"x\"]}}}") == "Action quit does not apply in the menu scope. Actions there: down, up, back, help."
+}
+
+test "keys are joined as the footer writes them" {
+    assert join_keys(["j", "k"]) == "j/k" && join_keys(["'", "\""]) == "' \"" && join_keys(["Tab/x", "y"]) == "Tab/x / y" && both_keys("unbound", "x") == "x"
+    assert binding_label("ctrl+x return") == "^X Enter"
+}

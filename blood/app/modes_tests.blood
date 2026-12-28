@@ -49,7 +49,8 @@ priv fn mt_asked(mut s: State) -> str {
                     .LoadDestinations { .. } => "destinations"
                     .LoadFiles { source, .. } => "form files $source"
                     .Resolve { query, .. } => "resolve $query"
-                    .Prepare { squash, .. } => "prepare ${done_text(.Squash { squash: squash.clone() })}"
+                    .Prepare { action, .. } => "prepare ${done_text(action)}"
+                    .LoadScope { source, .. } => "form scope ${source.commit_id}"
                     _ => "nothing"
                 }
                 .Candidates { revset, .. } => "candidates $revset"
@@ -1393,7 +1394,8 @@ priv fn mt_form_answer(mut w: World, ask: jjevolved.history.FormAction) -> FormA
         .Resolve { .. } => .Resolved { resolution: if w.revisions.is_empty() || mt_chance(mut w, 30) { .Nothing { message: "no such revision" } } else {
             .One { revision: w.revisions[mt_pick_below(mut w, w.revisions.len())].clone() }
         } }
-        .Prepare { squash, .. } => .Prepared { prepared: mt_world_plan(mut w, .Squash { squash: squash.clone() }) }
+        .Prepare { action, .. } => .Prepared { prepared: mt_world_plan(mut w, action.clone()) }
+        .LoadScope { source, .. } => .Scope { scope: [source.clone()] }
         _ => .Failed { message: "nothing was asked for" }
     }
 }

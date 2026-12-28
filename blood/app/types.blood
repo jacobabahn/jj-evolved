@@ -316,6 +316,7 @@ pub struct State {
     pub trail: Vec<Level> = []
     /// The sync under way, up to the end of its review.
     pub sync: Option<Sync> = .None
+    pub drag: Option<Drag> = .None
     /// The change selected in a list of revisions, below the list.
     pub pick_view: jjevolved.preview.PreviewView
     pub pick_title: str = ""
@@ -325,7 +326,6 @@ pub struct State {
     /// What is being navigated to, in words: "parent".
     pub direction: str = ""
     /// Whether the rebase being started takes the descendants along.
-    pub wants_descendants: bool = false
     pub search: Search = Search {}
     /// The revisions that a search or a list of destinations looks through, while either is open.
     pub candidates: Vec<jjevolved.model.Revision> = []
@@ -363,7 +363,7 @@ pub struct State {
     pub mode: Mode = .Browse
     pub review_view: jjevolved.history.ReviewView
     pub editor: jjevolved.history.Editor
-    pub form: jjevolved.history.SquashForm
+    pub form: jjevolved.history.HistoryForm
     pub form_work: FormWork = FormWork {}
     /// The one-line field in the status row.
     pub field: jjevolved.ui.Field
@@ -431,6 +431,10 @@ pub struct State {
     pub rows: u16
     pub colors: jjevolved.ui.TerminalColors = jjevolved.ui.TerminalColors {}
     pub theme: jjevolved.ui.Theme
+    pub theme_name: str = "terminal"
+    /// The theme to go back to, while others are tried out.
+    pub theme_before: Option<str> = .None
+    pub keys: jjevolved.ui.Keymap
     pub effects: Vec<Effect> = []
 }
 
@@ -443,9 +447,9 @@ pub fn State.new(root: str, cols: u16, rows: u16, now: u64) -> State {
         root: root.clone(), graph: jjevolved.revisions.GraphView.new(), preview: jjevolved.preview.PreviewView.new()
         review_view: jjevolved.history.ReviewView.new(), editor: jjevolved.history.Editor.new(""), field: jjevolved.ui.Field.line(""), picker: jjevolved.ui.Picker.new("", [])
         pick_view: jjevolved.preview.PreviewView.new()
-        form: jjevolved.history.SquashForm.new(nothing, [])
+        form: jjevolved.history.HistoryForm.new(nothing, [])
         completions: jjevolved.revisions.Completions.new("", [])
-        cols, rows, theme: jjevolved.ui.Theme.terminal(), last_snapshot_ns: now, last_input_ns: now
+        cols, rows, theme: jjevolved.ui.Theme.terminal(), keys: jjevolved.ui.Keymap.preset("jjui"), last_snapshot_ns: now, last_input_ns: now
     }
 }
 

@@ -11,10 +11,11 @@ pub fn main() -> u8 {
             .Help => print_line(jjevolved.app.usage())
             .Version => print_line("jj-evolved-blood $VERSION")
             .Bad { message } => complain(message)
-            .Run { path } => {
+            .Run { path, theme, keys } => {
+                let settings = try { jjevolved.app.read_settings(theme, keys)? } catch { jjevolved.model.JjError { message } => return complain(message) }
                 let root = try { jjevolved.repository.open(path)? } catch { jjevolved.model.JjError { message } => return complain(message) }
                 if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) { return complain("this needs a terminal") }
-                jjevolved.app.run(root)
+                jjevolved.app.run(root, settings)
             }
         }
     }

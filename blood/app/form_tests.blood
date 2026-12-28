@@ -34,7 +34,7 @@ priv fn sf_destinations(mut s: State, now: u64) {
 
 priv fn sf_prepared(mut s: State, now: u64) -> jjevolved.model.Squash {
     let (form, ask) = sf_asked(mut s)
-    let squash = if ask is .Prepare { squash, .. } { squash.clone() } else { jjevolved.model.Squash { revision: mt_revision("-"), destination: mt_revision("-") } }
+    let squash = if ask is .Prepare { action: .Squash { squash }, .. } { squash.clone() } else { jjevolved.model.Squash { revision: mt_revision("-"), destination: mt_revision("-") } }
     sf_answer(mut s, form, ask, .Prepared { prepared: mt_plan(.Squash { squash: squash.clone() }) }, now)
     squash
 }

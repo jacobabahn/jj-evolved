@@ -31,7 +31,7 @@ priv enum Closed {
 }
 
 /// Shows the repository at `root` until the user quits. Returns the exit status.
-pub fn run(root: str) -> u8 needs {
+pub fn run(root: str, settings: Settings) -> u8 needs {
     std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Signals, std.sys.ProcSys, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, std.os.ExitCleanup
     terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys
 } {
@@ -52,7 +52,7 @@ pub fn run(root: str) -> u8 needs {
         let diff = fork { diff_task(root, helper, tasks, waker) }
         let other_diff = fork { diff_task(root, helper, tasks, waker) }
         let write = fork { write_task(root, tasks, waker) }
-        let status = run_screens(root, helper, tasks, wake, signals)
+        let status = run_screens(root, settings, helper, tasks, wake, signals)
         // A diff notices within 40 ms and stops its jj. Anything else is left behind instead of waited for.
         tasks.is_quitting.store(true, .Release)
         helper.close()
@@ -104,10 +104,13 @@ priv fn finish_write(tasks: Tasks, status: u8) -> u8 needs { std.sys.Stdio, std.
 }
 
 /// Shows the screen, and between two screens the description editor, until the app is done.
-priv fn run_screens(root: str, helper: jjevolved.repository.Helper, tasks: Tasks, wake: terminal.WakeChannel, signals: std.sys.SignalWatcher) -> u8 needs {
+priv fn run_screens(root: str, settings: Settings, helper: jjevolved.repository.Helper, tasks: Tasks, wake: terminal.WakeChannel, signals: std.sys.SignalWatcher) -> u8 needs {
     std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys
 } {
     let s = State.new(from_home(root, std.sys.Env.var("HOME") ?? ""), 80, 24, std.perf.now_ns())
+    s.theme_name = settings.theme.clone()
+    s.keys = settings.keys.clone()
+    s.paint()
     s.recent = jjevolved.repository.recent_revsets(root)
     s.start()
     loop {
@@ -268,8 +271,9 @@ priv fn take_events(
             if !render(s, mut rt, mut h) { return false }
             s.on_drawn(h.now())
         }
+        let before = s.theme
         take_event(mut s, mut rt, ev, h.now())
-        if ev is .Background { .. } | .Foreground { .. } | .Palette { .. } || rt.caps.color != depth {
+        if s.theme != before || ev is .Background { .. } || rt.caps.color != depth {
             depth = rt.caps.color
             rt.set_theme(s.theme.to_tui(depth))
         }
@@ -285,6 +289,7 @@ priv fn take_reply(mut s: State, mut rt: tui.Runtime<Msg>, move reply: Reply, no
 }
 
 priv fn take_event(mut s: State, mut rt: tui.Runtime<Msg>, ev: terminal.Event, now: u64) {
+    if ev is .Mouse { kind, button, col, row, .. } { s.on_drag(kind, button, col, row) }
     match rt.route_event(ev) {
         .Some(at) => if rt.msg_at(at) is .Some(msg) { s.on_msg(msg, now) }
         // `fit` passes sizes on, once, as the runtime has them.

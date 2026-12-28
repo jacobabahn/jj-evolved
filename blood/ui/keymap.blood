@@ -1,0 +1,475 @@
+/// Which keys do what: the two presets, the user's keybindings file, and matching what is typed against them.
+///
+/// The rest of the app only knows the keys of the `jjui` preset. `Keymap.feed` turns what was typed into those.
+namespace jjevolved.ui
+
+/// Everything a key can be bound to, by the name the file uses.
+@derive(Copy, Eq)
+pub enum KeyAction {
+    Down, Up, Focus, PageUp, PageDown, PreviewUp, PreviewDown, PreviewHalfUp, PreviewHalfDown, Status, Refresh, LoadMore, Filter, Search
+    NextMatch, PreviousMatch, WorkingCopy, Parent, Child, Return, ClearSearch, Describe, DescribeExternal, Edit, Rebase, Squash, RebaseScope
+    RebaseTarget, Abandon, Absorb, Split, Evolution, New, Actions, Bookmarks, SetBookmark, Git, Publish, Operations, Undo, Files, Diff
+    TogglePreview, Theme, Help, LastError, Quit, Back, SelectFile, ClearSelection, FilterFiles, FileActions, FileHistory, RestoreFiles
+    NextCompletion, PreviousCompletion, SaveDescription
+}
+
+/// Each action with its keys in `jjui` and in `legacy`, separated by commas. "=" is the same as in `jjui`.
+priv const KEY_ACTIONS: [(KeyAction, str, str, str); 57] = [
+    (KeyAction.Down, "down", "j,down", "=")
+    (KeyAction.Up, "up", "k,up", "=")
+    (KeyAction.Focus, "focus", "tab", "=")
+    (KeyAction.PageUp, "pageUp", "pageup", "=")
+    (KeyAction.PageDown, "pageDown", "pagedown", "=")
+    (KeyAction.PreviewUp, "previewUp", "ctrl+p", "")
+    (KeyAction.PreviewDown, "previewDown", "ctrl+n", "")
+    (KeyAction.PreviewHalfUp, "previewHalfUp", "ctrl+u", "=")
+    (KeyAction.PreviewHalfDown, "previewHalfDown", "ctrl+d", "=")
+    (KeyAction.Status, "status", "w", "s")
+    (KeyAction.Refresh, "refresh", "ctrl+r", "r")
+    (KeyAction.LoadMore, "loadMore", "ctrl+l", "L")
+    (KeyAction.Filter, "filter", "L", "/")
+    (KeyAction.Search, "search", "/", "ctrl+f")
+    (KeyAction.NextMatch, "nextMatch", "'", "ctrl+n")
+    (KeyAction.PreviousMatch, "previousMatch", "\"", "ctrl+p")
+    (KeyAction.WorkingCopy, "workingCopy", "@", "=")
+    (KeyAction.Parent, "parent", "[", "=")
+    (KeyAction.Child, "child", "]", "=")
+    (KeyAction.Return, "return", "ctrl+o", "=")
+    (KeyAction.ClearSearch, "clearSearch", "escape", "=")
+    (KeyAction.Describe, "describe", "return", "d")
+    (KeyAction.DescribeExternal, "describeExternal", "D", "")
+    (KeyAction.Edit, "edit", "e", "=")
+    (KeyAction.Rebase, "rebase", "r", "R")
+    (KeyAction.Squash, "squash", "S", "=")
+    (KeyAction.RebaseScope, "rebaseScope", "tab", "=")
+    (KeyAction.RebaseTarget, "rebaseTarget", "m", "=")
+    (KeyAction.Abandon, "abandon", "a", "")
+    (KeyAction.Absorb, "absorb", "A", "a")
+    (KeyAction.Split, "split", "s", "")
+    (KeyAction.Evolution, "evolution", "v", "=")
+    (KeyAction.New, "new", "n", "=")
+    (KeyAction.Actions, "actions", "space", "=")
+    (KeyAction.Bookmarks, "bookmarks", "b", "=")
+    (KeyAction.SetBookmark, "setBookmark", "B", "=")
+    (KeyAction.Git, "git", "g", "")
+    (KeyAction.Publish, "publish", "", "=")
+    (KeyAction.Operations, "operations", "o", "=")
+    (KeyAction.Undo, "undo", "u", "=")
+    (KeyAction.Files, "files", "l,right", "f")
+    (KeyAction.Diff, "diff", "d", "return")
+    (KeyAction.TogglePreview, "togglePreview", "p", "=")
+    (KeyAction.Theme, "theme", "t", "=")
+    (KeyAction.Help, "help", "?", "=")
+    (KeyAction.LastError, "lastError", "ctrl+e", "=")
+    (KeyAction.Quit, "quit", "q", "=")
+    (KeyAction.Back, "back", "h,left", "=")
+    (KeyAction.SelectFile, "selectFile", "space", "=")
+    (KeyAction.ClearSelection, "clearSelection", "c", "=")
+    (KeyAction.FilterFiles, "filterFiles", "/", "=")
+    (KeyAction.FileActions, "fileActions", "m", "=")
+    (KeyAction.FileHistory, "fileHistory", "H", "=")
+    (KeyAction.RestoreFiles, "restoreFiles", "r", "=")
+    (KeyAction.NextCompletion, "nextCompletion", "tab,ctrl+n", "=")
+    (KeyAction.PreviousCompletion, "previousCompletion", "ctrl+p", "=")
+    (KeyAction.SaveDescription, "saveDescription", "ctrl+s,ctrl+d", "=")
+]
+
+/// Where a binding applies. Each scope listens only to its own actions, so one key can do different things in two of them.
+@derive(Copy, Eq)
+pub enum KeyScope { Revisions, Files, Destination, Menu, Prompt }
+
+/// Each scope with its name, what messages call it, and its actions.
+priv const KEY_SCOPES: [(KeyScope, str, str, str); 5] = [
+    (KeyScope.Revisions, "revisions", "revision list", "down,up,focus,pageUp,pageDown,previewUp,previewDown,previewHalfUp,previewHalfDown,status,refresh,loadMore,filter,search,nextMatch,previousMatch,workingCopy,parent,child,return,clearSearch,describe,describeExternal,edit,rebase,squash,abandon,absorb,split,evolution,new,actions,bookmarks,setBookmark,git,publish,operations,undo,files,diff,togglePreview,theme,help,lastError,quit")
+    (KeyScope.Files, "files", "file browser", "down,up,focus,pageUp,pageDown,previewUp,previewDown,previewHalfUp,previewHalfDown,togglePreview,files,back,selectFile,clearSelection,filterFiles,split,squash,absorb,fileActions,fileHistory,restoreFiles,help,quit")
+    (KeyScope.Destination, "destination", "destination choice", "down,up,pageUp,pageDown,search,rebaseScope,rebaseTarget,loadMore,togglePreview")
+    (KeyScope.Menu, "menu", "menus", "down,up,back,help")
+    (KeyScope.Prompt, "prompt", "text prompts", "nextCompletion,previousCompletion,saveDescription")
+]
+
+/// What the app reads as `publish`, which has no key of its own.
+pub const PUBLISH_KEY: u32 = 0x110000
+
+pub const PRESETS: [str; 2] = ["jjui", "legacy"]
+fn preset_list() -> str { "${PRESETS[0]}, ${PRESETS[1]}" }
+priv const MAX_SEQUENCE: u64 = 3
+
+/// Actions whose default keys give way to any other action of the scope that is bound to them. They came later than
+/// people's files, which must go on working.
+priv const YIELDING: [KeyAction; 7] = [KeyAction.Back, KeyAction.SelectFile, KeyAction.ClearSelection, KeyAction.FilterFiles, KeyAction.FileActions, KeyAction.FileHistory, KeyAction.RestoreFiles]
+/// These give way in the file browser only.
+priv const YIELDING_IN_FILES: [KeyAction; 3] = [KeyAction.Split, KeyAction.Squash, KeyAction.Absorb]
+
+pub struct Keymap {
+    /// "jjui", "legacy", or "custom" when the file binds anything.
+    pub name: str
+    /// The keys of every action, by its place in `KEY_ACTIONS`, for each of `KEY_SCOPES`.
+    priv tables: Vec<Vec<Vec<str>>>
+    /// The keys typed so far of a sequence.
+    priv pending: Vec<str> = []
+    priv pending_scope: KeyScope = KeyScope.Revisions
+}
+
+/// What typing a key came to.
+@derive(Eq)
+pub enum Fed {
+    /// The app takes this key, one of the `jjui` preset or one that is never bound.
+    Key { code: u32, mods: u8 }
+    /// It does nothing here.
+    Nothing
+    /// It starts or continues a sequence.
+    Pending
+    /// The keys typed finish no sequence.
+    Unbound { keys: str }
+    /// Escape gave up the keys typed.
+    Cancelled { keys: str }
+}
+
+priv fn key_index(action: KeyAction) -> u64 { KEY_ACTIONS.find_index({ row => row.0 == action }) ?? 0 }
+priv fn key_named(name: str) -> Option<u64> { KEY_ACTIONS.find_index({ row => row.1 == name }) }
+priv fn scope_index(scope: KeyScope) -> u64 { KEY_SCOPES.find_index({ row => row.0 == scope }) ?? 0 }
+
+priv fn split_list(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if text.is_empty() { return out }
+    for part in text.split(",") { out.push(part.clone()) }
+    out
+}
+
+/// The actions of a scope as places in `KEY_ACTIONS`, in the scope's order.
+priv fn scope_actions(scope: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for name in KEY_SCOPES[scope].3.split(",") { if key_named(name) is .Some(i) { out.push(i) } }
+    out
+}
+
+priv fn preset_table(preset: str) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    for (_, _, jjui, legacy) in KEY_ACTIONS { out.push(split_list(if preset == "legacy" && legacy != "=" { legacy } else { jjui })) }
+    out
+}
+
+priv fn bad(message: str) -> jjevolved.model.JjError { jjevolved.model.JjError { message: message.clone() } }
+priv fn quoted(text: str) -> str { std.json.encode<str>(text) }
+
+/// `value` when it names a preset. `source` says where it is from.
+pub fn check_preset(value: str, source: str = "") -> str fails { jjevolved.model.JjError } {
+    if PRESETS.any({ p => p == value }) { return value.clone() }
+    fail bad("Unknown preset ${quoted(value)}${if source.is_empty() { "" } else { " from $source" }}. Use one of: ${preset_list()}.")
+}
+
+pub fn Keymap.preset(name: str) -> Keymap {
+    let table = preset_table(name)
+    let tables: Vec<Vec<Vec<str>>> = []
+    for i in 0..KEY_SCOPES.len() { tables.push(yield_defaults(i, table, [])) }
+    Keymap { name: name.clone(), tables }
+}
+
+/// What an object has, or none for anything else. A repeated key counts once, with its last value.
+priv fn entries(value: std.json.Value) -> Option<Vec<(str, std.json.Value)>> {
+    let .Object { keys, values } = value else { return .None }
+    let out: Vec<(str, std.json.Value)> = []
+    for i in 0..keys.len() {
+        if out.find_index({ row => row.0 == keys[i] }) is .Some(at) { out[at] = (keys[i].clone(), values[i].clone()) } else { out.push((keys[i].clone(), values[i].clone())) }
+    }
+    .Some(out)
+}
+
+/// The keymap that the text of a keybindings file asks for. `preset`, from the command line or the environment, goes before
+/// the file's own.
+pub fn Keymap.parse(text: str, preset: str = "") -> Keymap fails { jjevolved.model.JjError } {
+    let value = std.json.decode<std.json.Value>(text) catch { std.json.Bad { .. } => fail bad("The file is not valid JSON.") }
+    let .Some(fields) = entries(value) else { fail bad("Expected an object with a bindings object.") }
+    let file_preset = "jjui"
+    let bindings: Vec<(str, std.json.Value)> = []
+    let scoped: Vec<(str, std.json.Value)> = []
+    for (field, _) in fields { if field != "bindings" && field != "preset" && field != "scopes" { fail bad("Unknown configuration field: $field") } }
+    for (field, inner) in fields {
+        if field == "preset" { file_preset = if inner is .Str { value: name } { check_preset(name)? } else { fail bad("Unknown preset ${std.json.encode<std.json.Value>(inner)}. Use one of: ${preset_list()}.") } }
+        if field == "bindings" && !(inner is .Null) { bindings = if entries(inner) is .Some(found) { found.clone() } else { fail bad("Expected a bindings object.") } }
+    }
+    let table = preset_table(if preset.is_empty() { file_preset } else { preset })
+    let everywhere: Vec<u64> = []
+    let overrides = bindings.len()
+    for (name, keys) in bindings {
+        let .Some(i) = key_named(name) else { fail bad("Unknown keybinding action: $name") }
+        table[i] = parse_keys(name, keys, "")?
+        if YIELDING.any({ a => a == KEY_ACTIONS[i].0 }) { everywhere.push(i) }
+    }
+    for (field, inner) in fields {
+        if field == "scopes" && !(inner is .Null) { scoped = if entries(inner) is .Some(found) { found.clone() } else { fail bad("Expected a scopes object mapping scope names to bindings.") } }
+    }
+    let tables: Vec<Vec<Vec<str>>> = []
+    let configured: Vec<Vec<u64>> = []
+    for _ in KEY_SCOPES {
+        tables.push(table.clone())
+        configured.push(everywhere.clone())
+    }
+    let scope_names: Vec<str> = []
+    for row in KEY_SCOPES { scope_names.push(row.1.clone()) }
+    for (scope, inner) in scoped {
+        let .Some(at) = KEY_SCOPES.find_index({ row => row.1 == scope }) else { fail bad("Unknown keybinding scope: $scope. Use one of: ${std.text.join(scope_names, ", ")}.") }
+        let .Some(bound) = entries(inner) else { fail bad("Scope $scope must be an object of bindings.") }
+        for (name, keys) in bound {
+            let .Some(i) = key_named(name) else { fail bad("Unknown keybinding action: $name") }
+            if !scope_actions(at).contains(i) { fail bad("Action $name does not apply in the $scope scope. Actions there: ${std.text.join(split_list(KEY_SCOPES[at].3), ", ")}.") }
+            tables[at][i] = parse_keys(name, keys, " in $scope")?
+            configured[at].push(i)
+            overrides += 1
+        }
+    }
+    for at in 0..tables.len() { tables[at] = yield_defaults(at, tables[at], configured[at]) }
+    for at in 0..tables.len() {
+        check_reserved(at, tables[at])?
+        check_conflicts(at, tables[at])?
+    }
+    let name: str = if overrides > 0 { "custom" } else if preset.is_empty() { file_preset } else { preset.clone() }
+    Keymap { name, tables }
+}
+
+priv const NAMED_KEYS: [str; 12] = ["up", "down", "left", "right", "tab", "pageup", "pagedown", "home", "end", "space", "escape", "return"]
+
+priv fn is_function_key(key: str) -> bool {
+    for i in 1..13 { if key == "f$i" { return true } }
+    false
+}
+priv fn is_control_key(key: str) -> bool { key.len() == 6 && key.starts_with("ctrl+") && key.byte(5) >= 'a' && key.byte(5) <= 'z' }
+priv fn is_key(key: str) -> bool {
+    NAMED_KEYS.any({ k => k == key }) || is_function_key(key) || is_control_key(key) || key.len() == 1 && key.byte(0) > ' ' && key.byte(0) < 127
+}
+
+priv fn parse_keys(action: str, keys: std.json.Value, where: str) -> Vec<str> fails { jjevolved.model.JjError } {
+    let not_a_list = "Keybinding $action$where must be an array of keys."
+    let .List { items } = keys else { fail bad(not_a_list) }
+    let out: Vec<str> = []
+    for i in 0..items.len() { if items[i] is .Str { value } { out.push(value.clone()) } else { fail bad(not_a_list) } }
+    for binding in out {
+        let parts: Vec<str> = []
+        for part in binding.split(" ") { parts.push(part.clone()) }
+        if parts.len() > MAX_SEQUENCE { fail bad("Key sequence ${quoted(binding)} for $action is too long; use at most $MAX_SEQUENCE keys.") }
+        for key in parts {
+            if !is_key(key) { fail bad("Invalid key ${quoted(key)} for $action. Use a printable ASCII character, named key, or ctrl+a through ctrl+z; separate the keys of a sequence with single spaces.") }
+            if key == "ctrl+c" || key == "ctrl+i" || key == "ctrl+j" || key == "ctrl+m" || key == "ctrl+h" || key == "ctrl+z" { fail bad("Key $key is reserved by the terminal; use a named key where applicable.") }
+            // Escape gives up a sequence that has started.
+            if key == "escape" && parts.len() > 1 { fail bad("Key sequence ${quoted(binding)} for $action cannot contain escape, which cancels a sequence.") }
+        }
+    }
+    out
+}
+
+/// Control keys that edit text.
+priv const EDITING_KEYS: str = "ctrl+a,ctrl+b,ctrl+e,ctrl+f,ctrl+k,ctrl+u,ctrl+w"
+
+/// Keys a scope keeps for itself.
+priv fn check_reserved(scope: u64, table: Vec<Vec<str>>) fails { jjevolved.model.JjError } {
+    let which = KEY_SCOPES[scope].0
+    for i in scope_actions(scope) {
+        let action = KEY_ACTIONS[i].1
+        for binding in table[i] {
+            for key in binding.split(" ") {
+                if (which == KeyScope.Destination || which == KeyScope.Menu) && (key == "return" || key == "escape") {
+                    fail bad(if which == KeyScope.Destination { "Key $key is reserved for inline destination controls; choose another key for $action." } else { "Key $key is reserved in menus, where Enter chooses and Escape goes back; choose another key for $action." })
+                }
+                if which == KeyScope.Prompt && !(is_control_key(key) && !split_list(EDITING_KEYS).contains(key) || key == "tab" || is_function_key(key)) {
+                    fail bad("Key $key for $action would stop text prompts from accepting it; use tab, f1–f12, or a control key other than ${std.text.join(split_list(EDITING_KEYS), ", ")}.")
+                }
+            }
+        }
+    }
+}
+
+priv fn yields(scope: u64, i: u64) -> bool {
+    let action = KEY_ACTIONS[i].0
+    YIELDING.any({ a => a == action }) || is_yielding_here(scope, i)
+}
+priv fn is_yielding_here(scope: u64, i: u64) -> bool { KEY_SCOPES[scope].0 == KeyScope.Files && YIELDING_IN_FILES.any({ a => a == KEY_ACTIONS[i].0 }) }
+
+/// Takes from the yielding actions of a scope, unless they are `configured`, the keys that its other actions have.
+priv fn yield_defaults(scope: u64, table: Vec<Vec<str>>, configured: Vec<u64>) -> Vec<Vec<str>> {
+    let actions = scope_actions(scope)
+    let yielding: Vec<u64> = []
+    for i in actions { if yields(scope, i) && !configured.contains(i) { yielding.push(i) } }
+    let out = table.clone()
+    give_way(mut out, yielding, actions)
+    // A global binding of an action that gives way only here is meant for elsewhere, so it gives way to the other yielding ones too.
+    let here: Vec<u64> = []
+    for i in yielding { if is_yielding_here(scope, i) { here.push(i) } }
+    give_way(mut out, here, actions)
+    out
+}
+
+priv fn give_way(mut table: Vec<Vec<str>>, yielding: Vec<u64>, actions: Vec<u64>) {
+    let taken: Vec<str> = []
+    for i in actions { if !yielding.contains(i) { for key in table[i] { taken.push(key.clone()) } } }
+    for i in yielding {
+        let kept: Vec<str> = []
+        for key in table[i] { if !taken.any({ other => other == key || other.starts_with("$key ") }) { kept.push(key.clone()) } }
+        table[i] = kept
+    }
+}
+
+/// Two actions of a scope can't share a key, and none can start another's sequence, since it would never run.
+priv fn check_conflicts(scope: u64, table: Vec<Vec<str>>) fails { jjevolved.model.JjError } {
+    let title = KEY_SCOPES[scope].2
+    let actions = scope_actions(scope)
+    let seen: Vec<(str, str)> = []
+    for i in 0..KEY_ACTIONS.len() {
+        if !actions.contains(i) { continue }
+        let action = KEY_ACTIONS[i].1
+        for binding in table[i] {
+            for (other, owner) in seen {
+                if other == binding { fail bad("Key $binding conflicts between $owner and $action in the $title. Override both actions to resolve the conflict.") }
+                let (short, short_action, long, long_action) = if other.len() < binding.len() { (other.clone(), owner.clone(), binding.clone(), action.clone()) } else { (binding.clone(), action.clone(), other.clone(), owner.clone()) }
+                if long.starts_with("$short ") { fail bad("Key $short ($short_action) starts the sequence $long ($long_action) in the $title, so $short could never run $short_action on its own. Override one of them.") }
+            }
+            seen.push((binding.clone(), action.clone()))
+        }
+    }
+}
+
+/// What the file calls the key, or empty for one that nothing can be bound to.
+pub fn key_name(code: u32, mods: u8) -> str {
+    if (mods & (terminal.MOD_ALT | terminal.MOD_SUPER)) != 0 { return "" }
+    let is_shifted = (mods & terminal.MOD_SHIFT) != 0
+    if (mods & terminal.MOD_CTRL) != 0 {
+        let letter = if code >= 'A' && code <= 'Z' { code + 32 } else { code }
+        return if letter >= 'a' && letter <= 'z' { "ctrl+${std.text.from_scalar(letter)}" } else { "" }
+    }
+    // Some terminals send the unshifted key and the modifier.
+    let typed = if !is_shifted { code } else if code >= 'a' && code <= 'z' { code - 32 } else if code == '/' { '?' } else if code == '\'' { '"' } else { code }
+    if typed > ' ' && typed < 127 { return std.text.from_scalar(typed) }
+    if is_shifted { return "" }
+    if typed == ' ' { return "space" }
+    for (name, named) in NAMED_CODES { if named == typed { return name.clone() } }
+    if typed >= terminal.KEY_F1 && typed < terminal.KEY_F1 + 12 { "f${typed - terminal.KEY_F1 + 1}" } else { "" }
+}
+
+priv const NAMED_CODES: [(str, u32); 11] = [
+    ("up", terminal.KEY_UP), ("down", terminal.KEY_DOWN), ("left", terminal.KEY_LEFT), ("right", terminal.KEY_RIGHT), ("tab", terminal.KEY_TAB)
+    ("pageup", terminal.KEY_PAGE_UP), ("pagedown", terminal.KEY_PAGE_DOWN), ("home", terminal.KEY_HOME), ("end", terminal.KEY_END), ("escape", terminal.KEY_ESCAPE), ("return", terminal.KEY_ENTER)
+]
+
+/// The key event that the file's name stands for.
+priv fn key_event(name: str) -> (u32, u8) {
+    if is_control_key(name) { return (name.byte(5).to_u32(), terminal.MOD_CTRL) }
+    if name == "space" { return (' ', 0) }
+    for (known, code) in NAMED_CODES { if known == name { return (code, 0) } }
+    (if name.is_empty() { 0 } else { name.byte(0).to_u32() }, 0)
+}
+
+/// Keys that move in menus and prompts whatever is bound.
+priv fn is_fixed(scope: KeyScope, name: str) -> bool { (scope == KeyScope.Menu || scope == KeyScope.Prompt) && (name == "up" || name == "down") }
+
+/// Takes a key typed in `scope`. A key that only starts a sequence does nothing until the sequence ends or breaks.
+pub fn Keymap.feed(mut m: Keymap, scope: KeyScope, code: u32, mods: u8) -> Fed {
+    if m.pending_scope != scope { m.pending.clear() }
+    m.pending_scope = scope
+    let name = key_name(code, mods)
+    if m.pending.is_empty() && name.is_empty() { return .Key { code, mods } }
+    if name == "escape" && !m.pending.is_empty() { return .Cancelled { keys: m.take_pending() } }
+    if name.is_empty() {
+        let typed = m.take_pending()
+        return .Unbound { keys: "$typed ?" }
+    }
+    m.pending.push(name.clone())
+    let text = std.text.join(m.pending, " ")
+    let at = scope_index(scope)
+    let actions = scope_actions(at)
+    for i in actions {
+        if !m.tables[at][i].contains(text) { continue }
+        m.pending.clear()
+        let defaults = split_list(KEY_ACTIONS[i].2)
+        // What the action's own key does can differ in small ways, such as which way Tab goes with Shift.
+        if defaults.contains(text) { return .Key { code, mods } }
+        if defaults.is_empty() { return .Key { code: PUBLISH_KEY, mods: 0 } }
+        let (own, own_mods) = key_event(defaults[0])
+        return .Key { code: own, mods: own_mods }
+    }
+    for i in actions { if m.tables[at][i].any({ binding => binding.starts_with("$text ") }) { return .Pending } }
+    let count = m.pending.len()
+    let typed = m.take_pending()
+    if count > 1 { return .Unbound { keys: typed } }
+    // The app would take it for the action that has it by default.
+    if !is_fixed(scope, name) { for i in actions { if split_list(KEY_ACTIONS[i].2).contains(name) { return .Nothing } } }
+    .Key { code, mods }
+}
+
+priv fn Keymap.take_pending(mut m: Keymap) -> str {
+    let typed = binding_label(std.text.join(m.pending, " "))
+    m.pending.clear()
+    typed
+}
+
+/// Forgets the keys typed so far.
+pub fn Keymap.forget(mut m: Keymap) { m.pending.clear() }
+
+/// The keys typed so far of a sequence in `scope`, and what can follow: the next keys and the action's name.
+pub fn Keymap.continuations(m: Keymap, scope: KeyScope) -> Option<(str, Vec<Shortcut>)> {
+    if m.pending.is_empty() || m.pending_scope != scope { return .None }
+    let typed = std.text.join(m.pending, " ")
+    let at = scope_index(scope)
+    let next: Vec<Shortcut> = []
+    for i in scope_actions(at) {
+        for binding in m.tables[at][i] { if binding.starts_with("$typed ") { next.push(Shortcut { keys: binding_label(binding[(typed.len() + 1)..].clone()), label: KEY_ACTIONS[i].1.clone() }) } }
+    }
+    .Some((binding_label(typed), next))
+}
+
+/// How a key or sequence is written in help and in the footer: ^R, Enter, g f.
+pub fn binding_label(binding: str) -> str {
+    let out: Vec<str> = []
+    for key in binding.split(" ") {
+        if key.starts_with("ctrl+") {
+            out.push("^${std.text.from_scalar(key.byte(5).to_u32() - 32)}")
+            continue
+        }
+        out.push(match key {
+            "space" => "Space", "return" => "Enter", "escape" => "Esc", "tab" => "Tab", "pageup" => "PgUp", "pagedown" => "PgDn", "left" => "Left", "right" => "Right"
+            _ => key.clone()
+        })
+    }
+    std.text.join(out, " ")
+}
+
+/// Every key of `action` in `scope`, as it is written.
+pub fn Keymap.labels(m: Keymap, scope: KeyScope, action: KeyAction) -> Vec<str> {
+    let out: Vec<str> = []
+    for binding in m.tables[scope_index(scope)][key_index(action)] { out.push(binding_label(binding)) }
+    out
+}
+
+/// The first key of `action`, or "unbound".
+pub fn Keymap.label(m: Keymap, scope: KeyScope, action: KeyAction) -> str {
+    let keys = m.tables[scope_index(scope)][key_index(action)]
+    if keys.is_empty() { "unbound" } else { binding_label(keys[0]) }
+}
+
+/// The first key of `action` for a menu's column of keys.
+pub fn Keymap.menu_label(m: Keymap, scope: KeyScope, action: KeyAction) -> str {
+    let label = m.label(scope, action)
+    if label == "unbound" { "—" } else { label }
+}
+
+/// The first keys of two actions that belong together.
+pub fn Keymap.pair(m: Keymap, scope: KeyScope, first: KeyAction, second: KeyAction) -> str { both_keys(m.label(scope, first), m.label(scope, second)) }
+
+/// Two keys that belong together, leaving out one that is unbound.
+pub fn both_keys(first: str, second: str) -> str {
+    if first == "unbound" { second.clone() } else if second == "unbound" { first.clone() } else { join_keys([first.clone(), second.clone()]) }
+}
+
+/// Punctuation reads badly with a slash between, so it gets spaces. So do labels that have a slash themselves.
+pub fn join_keys(keys: Vec<str>) -> str {
+    if keys.any({ key => key.len() > 1 && key.contains("/") }) { return std.text.join(keys, " / ") }
+    let is_punctuation = !keys.any({ key => key.len() != 1 || key.byte(0) >= 'a' && key.byte(0) <= 'z' || key.byte(0) >= 'A' && key.byte(0) <= 'Z' || key.byte(0) >= '0' && key.byte(0) <= '9' })
+    std.text.join(keys, if is_punctuation { " " } else { "/" })
+}
+
+/// Every binding, one action a line, to compare with the original's.
+pub fn Keymap.dump(m: Keymap) -> str {
+    let out = "${m.name}\n"
+    for at in 0..KEY_SCOPES.len() {
+        for i in scope_actions(at) { out.push("${KEY_SCOPES[at].1}.${KEY_ACTIONS[i].1}=${std.text.join(m.tables[at][i], "|")}\n") }
+    }
+    out
+}
