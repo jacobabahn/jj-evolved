@@ -1,0 +1,223 @@
+/// What jj prints about bookmarks and remotes, and what the app says about it. Nothing here runs a command.
+namespace jjevolved.repository
+
+/// How a push changes a remote bookmark.
+@derive(Copy, Eq)
+priv enum PushKind { Add, Forward, Backward, Sideways, Delete }
+
+/// The commit IDs are as short as jj prints them, and empty where there is none.
+priv struct PushChange { name: str, kind: PushKind, from: str, to: str }
+
+/// A new bookmark's name as a jj argument. jj takes any name in quotes, but Git can't store one that breaks its own
+/// rules, so the bookmark could never be pushed. Such a name is refused.
+priv fn new_bookmark_name(name: str) -> str fails { jjevolved.model.JjError } {
+    let reason = refused_name(name)
+    if !reason.is_empty() { fail jj_error("Git cannot use the bookmark name ${std.json.encode<str>(name)}: $reason.") }
+    jj_string(name)
+}
+
+/// Why Git can't use `name`, or nothing.
+priv fn refused_name(name: str) -> str {
+    if name.is_empty() { return "it is empty" }
+    let bytes: [u8] = name
+    for b in bytes {
+        if b <= 0x20 || b == 0x7F || b == '~' || b == '^' || b == ':' || b == '?' || b == '*' || b == '[' || b == '\\' {
+            return "it contains a space, a control character, or one of ~ ^ : ? * [ \\"
+        }
+    }
+    if name.contains("..") || name.contains("@{") || name == "@" { return "it contains .. or @{, or is @" }
+    if name.starts_with("-") { return "it starts with -" }
+    let is_bad = name.ends_with(".")
+    for part in name.split("/") { is_bad = is_bad || part.is_empty() || part.starts_with(".") || part.ends_with(".lock") }
+    if is_bad { "a part between slashes is empty, starts with a dot or ends with .lock, or the name ends with a dot" } else { "" }
+}
+
+/// A jj string pattern that matches only `name`.
+priv fn exact_name(name: str) -> str { "exact:${jj_string(name)}" }
+
+/// Splits `line` into the name it starts with and what follows `stop`. jj quotes a name that isn't a plain word.
+priv fn take_name(line: str, stop: u8) -> Option<(str, str)> {
+    let is_quoted = line.starts_with("\"")
+    let end: u64 = if is_quoted { 1 } else { 0 }
+    while end < line.len() && line.byte(end) != (if is_quoted { '"' } else { stop }) {
+        end += if is_quoted && line.byte(end) == '\\' { 2 } else { 1 }
+    }
+    if is_quoted { end += 1 }
+    if end == 0 || end >= line.len() || line.byte(end) != stop { return .None }
+    let name = line[0..end].clone()
+    if is_quoted { name = std.json.decode<str>(name) catch { std.json.Bad { .. } => line[1..end - 1].clone() } }
+    .Some((name, line[end + 1..].clone()))
+}
+
+/// Reads the bookmark lines of `jj git push`, with or without --dry-run.
+priv fn push_changes(output: str) -> Vec<PushChange> {
+    let changes: Vec<PushChange> = []
+    for line in output.split("\n") {
+        let text = line.trim()
+        if !text.starts_with("bookmark: ") { continue }
+        let .Some((name, rest)) = take_name(text["bookmark: ".len()..].clone(), ' ') else { continue }
+        let end = rest.find("]") ?? 0
+        if end == 0 || !rest.starts_with("[") { continue }
+        let words: Vec<str> = []
+        let inside = rest[1..end].clone()
+        for w in inside.split(" ") { words.push(w.clone()) }
+        let n = words.len()
+        if n == 3 && words[0] == "add" && words[1] == "to" {
+            changes.push(PushChange { name, kind: .Add, from: "", to: words[2].clone() })
+        } else if n == 3 && words[0] == "delete" && words[1] == "from" {
+            changes.push(PushChange { name, kind: .Delete, from: words[2].clone(), to: "" })
+        } else if n == 6 && words[0] == "move" && words[2] == "from" && words[4] == "to" {
+            let kind: PushKind = match words[1] {
+                "forward" => .Forward
+                "backward" => .Backward
+                "sideways" => .Sideways
+                _ => continue
+            }
+            changes.push(PushChange { name, kind, from: words[3].clone(), to: words[5].clone() })
+        }
+    }
+    changes
+}
+
+priv fn change_of(name: str, output: str) -> Option<PushChange> {
+    for c in push_changes(output) { if c.name == name { return .Some(c.clone()) } }
+    .None
+}
+
+priv fn has_line(output: str, wanted: str) -> bool { output.split("\n").any({ l => l == wanted }) }
+
+/// jj also says "Nothing changed." when no bookmark matched. That push did nothing, so it is a failure and never
+/// "already up to date".
+priv fn check_matched(name: str, remote: str, output: str) fails { jjevolved.model.JjError } {
+    if output.split("\n").any({ l => l.starts_with("Warning: No matching bookmarks") }) {
+        fail jj_error("jj found no bookmark named $name to push to $remote, so nothing was pushed. Reload bookmarks.\n${output.trim()}")
+    }
+}
+
+/// Why a push must stop for a review: it deletes the remote bookmark, or drops commits from it. A dry run that doesn't say
+/// what happens to the bookmark stops too.
+priv fn push_caution(name: str, remote: str, dry_run: str) -> Option<str> fails { jjevolved.model.JjError } {
+    check_matched(name, remote, dry_run)?
+    let .Some(c) = change_of(name, dry_run) else {
+        if has_line(dry_run, "Nothing changed.") { return .None }
+        return .Some("jj's dry run does not say how this push changes $name@$remote; check its output below.")
+    }
+    match c.kind {
+        .Add => .None
+        .Forward => .None
+        .Delete => .Some("This deletes $name on $remote.")
+        .Backward => .Some(drops(name, remote, "backward"))
+        .Sideways => .Some(drops(name, remote, "sideways"))
+    }
+}
+
+priv fn drops(name: str, remote: str, direction: str) -> str {
+    "This moves $name@$remote $direction; commits now on the remote bookmark will no longer be reachable from it."
+}
+
+/// What a finished push did. `verb` is "Pushed" or "Published".
+priv fn push_report(verb: str, name: str, remote: str, output: str) -> str fails { jjevolved.model.JjError } {
+    check_matched(name, remote, output)?
+    let .Some(c) = change_of(name, output) else {
+        return if has_line(output, "Nothing changed.") { "$name is already up to date on $remote" } else { "$verb $name to $remote" }
+    }
+    let from = short_commit(c.from)
+    let to = short_commit(c.to)
+    let how = match c.kind {
+        .Add => "added at $to"
+        .Delete => "deleted (was $from)"
+        .Forward => "moved forward $from → $to"
+        .Backward => "moved backward $from → $to"
+        .Sideways => "moved sideways $from → $to"
+    }
+    "$verb $name to $remote\n$how"
+}
+
+priv fn short_commit(id: str) -> str { id[0..std.num.min(8, id.len())].clone() }
+
+/// Reads the bookmark lines of `jj git fetch`, such as `bookmark: main@origin [updated] tracked`: names and what happened.
+priv fn fetched_bookmarks(output: str) -> Vec<(str, str)> {
+    let found: Vec<(str, str)> = []
+    for line in output.split("\n") {
+        if !line.starts_with("bookmark: ") { continue }
+        let .Some((name, rest)) = take_name(line["bookmark: ".len()..].clone(), '@') else { continue }
+        let .Some((_, state)) = take_name(rest, ' ') else { continue }
+        let end = state.find("]") ?? 0
+        if end > 0 && state.starts_with("[") { found.push((name, state[1..end].clone())) }
+    }
+    found
+}
+
+/// What a fetch from one remote changed.
+priv fn fetch_report(remote: str, output: str) -> str {
+    let changes: Vec<str> = []
+    for b in fetched_bookmarks(output) { changes.push("${b.0} ${b.1}") }
+    changed_report(remote, changes)
+}
+
+/// What a fetch from several changed. The same name can come from more than one, so each is named with its remote.
+priv fn fetch_all_report(results: [(str, str)]) -> str {
+    let changes: Vec<str> = []
+    for r in results {
+        for b in fetched_bookmarks(r.1) { changes.push("${b.0}@${r.0} ${b.1}") }
+    }
+    changed_report("${results.len()} remote${plural_s(results.len())}", changes)
+}
+
+priv fn changed_report(fetched: str, changes: [str]) -> str {
+    if changes.is_empty() { return "Fetched $fetched\nalready up to date" }
+    "Fetched $fetched · ${changes.len()} bookmark${plural_s(changes.len())} changed\n${first_three(changes)}"
+}
+
+/// `report` with a line for the bookmarks a fetch left conflicted, which jj's own output doesn't mention.
+priv fn with_conflicts(report: str, names: [str]) -> str {
+    if names.is_empty() { report.clone() } else { "$report\nnow conflicted: ${first_three(names)}" }
+}
+
+priv fn first_three(items: [str]) -> str {
+    let shown: Vec<str> = []
+    for i in 0..std.num.min(3, items.len()) { shown.push(items[i].clone()) }
+    if items.len() > 3 { shown.push("+${items.len() - 3} more") }
+    std.text.join(shown, ", ")
+}
+
+priv fn joined(items: [str], separator: str) -> str {
+    let all: Vec<str> = []
+    for i in items { all.push(i.clone()) }
+    std.text.join(all, separator)
+}
+
+priv fn plural_s(n: u64) -> str { if n == 1 { "" } else { "s" } }
+
+/// `text` with the secrets in its URLs as `***`: the password in `scheme://user:password@host`, and all of
+/// `https://token@host`, where the name alone can be a secret.
+pub fn mask_passwords(text: str) -> str {
+    let out = ""
+    let rest = text.clone()
+    loop {
+        let at = rest.find("://") ?? rest.len()
+        if at == rest.len() { break }
+        let start = at + 3
+        let end = start
+        let sign: Option<u64> = .None
+        let colon: Option<u64> = .None
+        while end < rest.len() && !ends_authority(rest.byte(end)) {
+            if rest.byte(end) == '@' { sign = .Some(end) }
+            if rest.byte(end) == ':' && colon.is_none() { colon = .Some(end) }
+            end += 1
+        }
+        let is_http = rest[0..at].ends_with("http") || rest[0..at].ends_with("https")
+        if sign is .Some(s) {
+            if colon is .Some(c) && c < s {
+                out.push("${rest[0..c + 1]}***${rest[s..end]}")
+            } else if is_http {
+                out.push("${rest[0..start]}***${rest[s..end]}")
+            } else { out.push(rest[0..end]) }
+        } else { out.push(rest[0..end]) }
+        rest = rest[end..].clone()
+    }
+    out.push(rest)
+    out
+}
+
+priv fn ends_authority(b: u8) -> bool { b <= 0x20 || b == '/' || b == '?' || b == '#' || b == '"' || b == '\'' }

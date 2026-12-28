@@ -1,0 +1,147 @@
+namespace jjevolved.app
+
+priv fn ft_files(names: str) -> Vec<jjevolved.model.ChangedFile> {
+    let out: Vec<jjevolved.model.ChangedFile> = []
+    for name in names.split(" ") {
+        if !name.is_empty() { out.push(jjevolved.model.ChangedFile { path: name.clone(), status: .Modified, source: .None }) }
+    }
+    out
+}
+
+/// What was asked for since the last call, diffs included.
+priv fn ft_asked(mut s: State) -> str {
+    s.on_due(s.diff_at_ns)
+    let out: Vec<str> = []
+    for e in s.effects {
+        if e is .Run(.Diff { revision, path, .. }) { out.push("diff ${revision.commit_id} ${path.clone() ?? "-"}") }
+        if e is .Run(.Files { revision, .. }) { out.push("files ${revision.commit_id}") }
+        if e is .Run(.Check { .. }) { out.push("check") }
+    }
+    s.effects.clear()
+    std.text.join(out, ", ")
+}
+
+priv fn ft_load(mut s: State, names: str, commit: str) {
+    let next = mt_snapshot(names)
+    for i in 0..next.revisions.len() { if next.revisions[i].change_id == "change-b" { next.revisions[i].commit_id = commit.clone() } }
+    let request = s.request
+    s.on_reply(.Loaded { request, revset: "log", limit: 200, operation: "op-$commit", snapshot: next }, 0)
+}
+
+/// The files of b, with the diff of the first one asked for.
+priv fn ft_open(names: str) -> State {
+    let s = mt_ready("a b w")
+    mt_pick(mut s, "b")
+    s.effects.clear()
+    mt_key(mut s, 'l')
+    assert s.is_busy && ft_asked(mut s) == "files cb"
+    let request = s.files_request
+    s.on_reply(.Filed { request, revision: mt_revision("b"), files: ft_files(names) }, 0)
+    s
+}
+
+test "files: listing them puts back what the status row said before" {
+    for earlier in ["", "Abandoned change-a."] {
+        let s = mt_ready("a b w")
+        s.report(earlier, false)
+        mt_key(mut s, 'l')
+        assert s.message == "Loading changed files…"
+        let request = s.files_request
+        s.on_reply(.Filed { request, revision: mt_revision("a"), files: ft_files("a.txt") }, 0)
+        assert mt_mode(s) == "files" && s.message == earlier
+        mt_key(mut s, 'h')
+        assert mt_mode(s) == "browse" && s.message == earlier && !s.is_error
+    }
+}
+
+test "files: l lists the files of the change and shows them one at a time" {
+    let s = ft_open("a.txt dir/b.txt")
+    assert mt_mode(s) == "files" && !s.is_busy && s.graph_title() == "Revisions · files of change-b"
+    assert ft_asked(mut s) == "diff cb a.txt" && s.preview_title == "a.txt"
+    mt_key(mut s, 'j')
+    assert ft_asked(mut s) == "diff cb dir/b.txt" && mt_selected(s) == "cb"
+    let request = s.diff_request
+    s.on_reply(.Diffed { request, commit_id: "cb", diff: jjevolved.preview.parse("diff of b") }, 0)
+    mt_key(mut s, 'j')
+    assert ft_asked(mut s) == ""
+    // One read before is shown at once, and isn't the whole change's.
+    mt_key(mut s, 'k')
+    mt_key(mut s, 'j')
+    assert s.preview.diff.text == "diff of b"
+    mt_key(mut s, 'h')
+    assert mt_mode(s) == "browse" && s.preview_title == "Change preview" && !s.graph.is_expanded() && ft_asked(mut s) == "diff cb -"
+}
+
+test "files: an empty change says so, and files that can't be read leave the graph as it was" {
+    let s = ft_open("")
+    assert mt_mode(s) == "files" && s.preview.diff.text == "Empty change. No changed files." && ft_asked(mut s) == ""
+    let other = mt_ready("a w")
+    mt_key(mut other, 'l')
+    let request = other.files_request
+    other.on_reply(.FilesFailed { request, message: "jj failed" }, 0)
+    assert mt_mode(other) == "browse" && !other.is_busy && other.is_error && other.message == "jj failed"
+}
+
+test "files: the filter follows the typing, Enter keeps it and Escape puts the earlier one back" {
+    let s = ft_open("a.txt dir/b.txt dir/c")
+    s.effects.clear()
+    mt_key(mut s, '/')
+    let typed: Vec<u32> = ['d', 'i', 'r', '/', 'q']
+    for code in typed { mt_key(mut s, code) }
+    assert mt_mode(s) == "filter" && s.graph.files.shown_count() == 0 && s.preview.diff.text == "No changed files match \"dir/q\"."
+    mt_key(mut s, terminal.KEY_BACKSPACE)
+    mt_key(mut s, terminal.KEY_ENTER)
+    assert mt_mode(s) == "files" && s.graph.files.position_text() == "2 of 3 files" && s.preview_title == "dir/b.txt"
+    mt_key(mut s, '/')
+    s.on_paste("c\nx", 0)
+    mt_key(mut s, terminal.KEY_ESCAPE)
+    assert mt_mode(s) == "files" && s.graph.files.filter() == "dir/"
+    // The first Escape clears the filter, the next closes the files.
+    mt_key(mut s, terminal.KEY_ESCAPE)
+    assert mt_mode(s) == "files" && s.graph.files.shown_count() == 3
+    mt_key(mut s, terminal.KEY_ESCAPE)
+    assert mt_mode(s) == "browse"
+}
+
+test "files: Space marks, c clears" {
+    let s = ft_open("a.txt b.txt")
+    mt_key(mut s, ' ')
+    mt_key(mut s, 'j')
+    mt_key(mut s, ' ')
+    assert s.graph.files.marked().len() == 2
+    mt_key(mut s, 'c')
+    assert s.graph.files.marked().is_empty() && s.message == "Unselected 2 files."
+    mt_key(mut s, 'c')
+    assert s.message == "No files are selected."
+}
+
+test "files: a refresh follows a rewritten change and closes the files of one that is gone" {
+    let s = ft_open("a.txt b.txt")
+    mt_key(mut s, 'j')
+    mt_key(mut s, ' ')
+    s.effects.clear()
+    s.on_tick(0)
+    assert ft_asked(mut s).starts_with("check")
+    ft_load(mut s, "a b w", "cb2")
+    assert ft_asked(mut s).contains("files cb2") && mt_mode(s) == "files"
+    let request = s.files_request
+    let r = mt_revision("b")
+    r.commit_id = "cb2"
+    s.on_reply(.Filed { request, revision: r, files: ft_files("a.txt c.txt") }, 0)
+    assert s.message == "1 selected file left the change." && s.preview_title == "a.txt" && ft_asked(mut s) == "diff cb2 a.txt"
+    s.on_tick(9 * SECOND)
+    let late = s.files_request
+    ft_load(mut s, "a w", "cb2")
+    assert mt_mode(s) == "browse" && s.message == "Collapsed changed files: the change left the graph." && !s.graph.is_expanded()
+    s.on_reply(.Filed { request: late, revision: mt_revision("b"), files: ft_files("a.txt") }, 0)
+    assert mt_mode(s) == "browse" && !s.graph.is_expanded()
+}
+
+test "files: nothing in the list can change the repository" {
+    for code in [110u32, 101u32, 97u32, 117u32, 114u32, 68u32] {
+        let s = ft_open("a.txt b.txt")
+        s.effects.clear()
+        mt_key(mut s, code)
+        assert !s.is_busy && mt_mode(s) == "files" && s.effects.is_empty()
+    }
+}

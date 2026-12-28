@@ -1,0 +1,161 @@
+/// Choosing the destination of a rebase or squash from a list of all revisions.
+namespace jjevolved.app
+
+/// `/` while choosing in the graph: reads every revision, then takes a search.
+fn State.start_destinations(mut s: State) {
+    s.begin(.Destinations)
+    s.report("Loading destinations…", false)
+    s.effects.push(.Run(.Candidates { request: s.request, revset: "all()" }))
+}
+
+fn State.open_destinations(mut s: State, move revisions: Vec<jjevolved.model.Revision>) {
+    s.is_busy = false
+    s.report("", false)
+    let .Choose { choice } = s.mode.clone() else { return }
+    s.candidates = []
+    for r in revisions { if r.commit_id != choice.source.commit_id { s.candidates.push(r.clone()) } }
+    s.field = jjevolved.ui.Field.line("")
+    s.picker = jjevolved.ui.Picker.new("Choose destination", [])
+    s.list_destinations(s.candidates.clone())
+    s.mode = .Destinations { list: Destinations { choice } }
+    s.fit_panes()
+}
+
+/// Lists `found`, with the first one selected.
+priv fn State.list_destinations(mut s: State, move found: Vec<jjevolved.model.Revision>) {
+    let rows: Vec<jjevolved.ui.PickRow> = []
+    for i in 0..found.len() {
+        let r = found[i]
+        let line = draw_first_line(r.description)
+        let about = r.commit_id[0..std.num.min(12, r.commit_id.len())].clone()
+        if !r.bookmarks.is_empty() { about.push(" ${r.bookmarks}") }
+        if !r.tags.is_empty() { about.push(" tags ${r.tags}") }
+        rows.push(jjevolved.ui.PickRow { id: i, name: "${change_start(r)} ${if line.is_empty() { "(no description)" } else { line }}", description: about })
+    }
+    s.picker.set_rows(move rows)
+    s.listed = found
+}
+
+fn State.on_destinations_key(mut s: State, move list: Destinations, code: u32, mods: u8, is_held: bool, now: u64) {
+    let is_ctrl = (mods & terminal.MOD_CTRL) != 0
+    if code == terminal.KEY_DOWN || is_ctrl && code == 'n' { return s.picker.step(true) }
+    if code == terminal.KEY_UP || is_ctrl && code == 'p' { return s.picker.step(false) }
+    if code == terminal.KEY_ENTER {
+        if is_held { return }
+        if s.search_at_ns.is_some() {
+            s.search_at_ns = .None
+            s.look_up()
+        }
+        if list.is_resolving {
+            // Else the first text match would be taken for what the search names.
+            list.accepts = true
+            s.mode = .Destinations { list }
+        } else { s.take_destination(list, now) }
+        return
+    }
+    if list.is_typing {
+        if code == terminal.KEY_ESCAPE {
+            s.request += 1
+            s.search_at_ns = .None
+            s.field = jjevolved.ui.Field.line("")
+            s.list_destinations(s.candidates.clone())
+            s.report(jjevolved.revisions.destination_count(s.candidates.len()), false)
+            s.mode = .Destinations { list: Destinations { choice: list.choice.clone(), is_typing: false } }
+            return
+        }
+        let before = s.field.text()
+        let _ = s.field.key(code, mods)
+        if s.field.text() != before { s.find_destinations(list, now) }
+        return
+    }
+    if mods != 0 { return }
+    match code {
+        'j' => s.picker.step(true)
+        'k' => s.picker.step(false)
+        '/' => {
+            list.is_typing = true
+            s.mode = .Destinations { list }
+        }
+        _ if code == terminal.KEY_ESCAPE || code == 'h' || code == terminal.KEY_LEFT => s.close_destinations(list)
+        _ => {}
+    }
+}
+
+fn State.paste_destination(mut s: State, move list: Destinations, text: str, now: u64) {
+    if !list.is_typing { return }
+    s.field.paste(text)
+    s.find_destinations(list, now)
+}
+
+/// Lists what matches the text at once, and asks jj what it names when no more is typed.
+priv fn State.find_destinations(mut s: State, list: Destinations, now: u64) {
+    let query = s.field.text()
+    let found = if query.is_empty() { s.candidates.clone() } else { jjevolved.revisions.matching(s.candidates, s.bookmarks, query, s.candidates) }
+    let count = found.len()
+    s.list_destinations(move found)
+    // What an earlier text names isn't wanted anymore.
+    s.wait_to_search(now)
+    let is_resolving = !query.trim().is_empty()
+    if !is_resolving { s.search_at_ns = .None }
+    s.mode = .Destinations { list: Destinations { choice: list.choice.clone(), is_resolving } }
+    if count == 0 && is_resolving { s.report("No text matches. Checking it as a revset…", false) }
+    else { s.report(jjevolved.revisions.destination_count(count), count == 0) }
+}
+
+fn State.look_up(mut s: State) {
+    s.request += 1
+    s.effects.push(.Run(.Resolve { request: s.request, query: s.field.text().trim().clone() }))
+}
+
+fn State.on_resolved(mut s: State, resolution: jjevolved.model.Resolution, now: u64) {
+    let .Destinations { list } = s.mode.clone() else { return }
+    if !list.is_resolving { return }
+    let query = s.field.text().trim().clone()
+    let (named, text) = jjevolved.revisions.destination_text(query, resolution, s.listed.len(), list.choice.source.commit_id)
+    if named is .Some(revision) {
+        let found: Vec<jjevolved.model.Revision> = [revision.clone()]
+        for r in s.listed { if r.commit_id != revision.commit_id { found.push(r.clone()) } }
+        s.list_destinations(move found)
+    }
+    s.report(text, s.listed.is_empty())
+    let accepts = list.accepts
+    s.mode = .Destinations { list: Destinations { choice: list.choice.clone() } }
+    if accepts { s.take_destination(list, now) }
+}
+
+/// Back to choosing in the graph.
+priv fn State.close_destinations(mut s: State, list: Destinations) {
+    s.request += 1
+    s.search_at_ns = .None
+    s.candidates = []
+    s.listed = []
+    s.choose(list.choice)
+}
+
+/// Goes to the selected destination in the graph, where Enter previews it.
+priv fn State.take_destination(mut s: State, list: Destinations, now: u64) {
+    let .Some(id) = s.picker.selection() else { return }
+    let .Some(target) = s.listed.get_cloned(id) else { return }
+    s.close_destinations(list)
+    s.reveal(target, now)
+}
+
+fn draw_destinations(s: State, mut v: tui.View<Msg>, list: Destinations) {
+    let (outer, tall) = overlay_size(s)
+    let width: u16 = if outer > 2 { outer - 2 } else { 1 }
+    let theme = s.theme
+    let lines = message_lines(s.message, width.to_u64())
+    let color = if s.is_error { theme.conflict } else { theme.muted }
+    draw_overlay(s, mut v, "destinations", s.picker.title) { mut v =>
+        draw_source_lines(mut v, list.choice.source, false, theme, width)
+        if list.is_typing {
+            v.row(width: .fixed(width), height: .fixed(1), gap: 0) { mut v =>
+                v.text("/ ", width: .fixed(std.num.min(width, 2)), height: .fixed(1), foreground: theme.accent)
+                if width > 2 { s.field.draw(mut v, "destination-field", theme, width - 2, 1, "Search text, bookmarks, tags, IDs, or type a revset") }
+            }
+        }
+        draw_message(mut v, lines, color, width)
+        let used = 4 + (if list.is_typing { 1u64 } else { 0u64 }) + (if lines.is_empty() { 0 } else { MESSAGE_ROWS })
+        if tall.to_u64() > used { s.picker.draw(mut v, theme, width, (tall.to_u64() - used).to_u16()) }
+    }
+}

@@ -1,0 +1,1840 @@
+namespace jjevolved.app
+
+priv const MT_MS: u64 = 1_000_000
+
+priv fn mt_revision(name: str) -> jjevolved.model.Revision {
+    jjevolved.model.Revision {
+        commit_id: "c$name", change_id: "change-$name", change_prefix: "c", description: "About $name", author: "Ann"
+        bookmarks: "", tags: "", parents: [], is_working_copy: name == "w", has_conflict: false
+    }
+}
+
+priv fn mt_snapshot(names: str, has_more: bool = false) -> jjevolved.model.Snapshot {
+    let revisions: Vec<jjevolved.model.Revision> = []
+    for name in names.split(" ") { if !name.is_empty() { revisions.push(mt_revision(name)) } }
+    mt_graph(move revisions, has_more)
+}
+
+priv fn mt_graph(move revisions: Vec<jjevolved.model.Revision>, has_more: bool) -> jjevolved.model.Snapshot {
+    let graph: Vec<jjevolved.model.GraphRow> = []
+    for rev in 0..revisions.len() {
+        graph.push(.Revision { rev, prefix: "○  " })
+        graph.push(.Description { rev, prefix: "│  " })
+    }
+    jjevolved.model.Snapshot { root: "/repo", revisions, graph, has_more }
+}
+
+/// What was asked for since the last call, without the diffs.
+priv fn mt_asked(mut s: State) -> str {
+    let out: Vec<str> = []
+    for e in s.effects {
+        if e is .Run(.Diff { .. }) { continue }
+        out.push(match e {
+            .Quit => "quit"
+            .Cancel => "cancel"
+            .Edit { revision, .. } => "edit ${revision.commit_id}"
+            .Write { prepared } => "write ${done_text(prepared.action)}"
+            .Run(job) => match job {
+                .Load { limit, .. } => "load $limit"
+                .Check { .. } => "check"
+                .Confirm { .. } => "confirm"
+                .Diff { .. } => "diff"
+                .Files { revision, .. } => "files ${revision.commit_id}"
+                .Status { .. } => "status"
+                .Navigate { expression, .. } => "find $expression"
+                .Scope { revision, .. } => "scope ${revision.commit_id}"
+                .Prepare { action, .. } => "prepare ${done_text(action)}"
+                .PrepareUndo { .. } => "undo"
+                .Form { ask, .. } => match ask {
+                    .LoadDestinations { .. } => "destinations"
+                    .LoadFiles { source, .. } => "form files $source"
+                    .Resolve { query, .. } => "resolve $query"
+                    .Prepare { squash, .. } => "prepare ${done_text(.Squash { squash: squash.clone() })}"
+                    _ => "nothing"
+                }
+                .Candidates { revset, .. } => "candidates $revset"
+                .Reveal { revision, .. } => "reveal ${revision.commit_id}"
+                .Resolve { query, .. } => "resolve $query"
+                .Symbols => "symbols"
+            }
+        })
+    }
+    s.effects.clear()
+    std.text.join(out, ", ")
+}
+
+priv fn mt_key(mut s: State, code: u32, now: u64 = 0, mods: u8 = 0, kind: u8 = terminal.KEY_PRESS) {
+    s.on_event(.Key { code, mods, kind }, now)
+}
+
+priv fn mt_ctrl(mut s: State, code: u32, now: u64 = 0) { mt_key(mut s, code, now, terminal.MOD_CTRL) }
+
+priv fn mt_enter(mut s: State, now: u64) { mt_key(mut s, terminal.KEY_ENTER, now) }
+
+priv fn mt_focus(mut s: State, now: u64 = 0) { s.on_event(.Focus { gained: true }, now) }
+
+priv fn mt_pick(mut s: State, name: str, now: u64 = 0) {
+    let at = s.graph.snapshot.revisions.find_index({ r => r.commit_id == "c$name" }) ?? 999
+    s.on_msg(.SelectRevision(at), now)
+}
+
+priv fn mt_loaded(mut s: State, names: str, operation: str = "op", now: u64 = 0, has_more: bool = false) {
+    let request = s.request
+    let limit = s.limit
+    s.on_reply(.Loaded { request, revset: "log", limit, operation: operation.clone(), snapshot: mt_snapshot(names, has_more) }, now)
+}
+
+priv fn mt_failed(mut s: State, message: str, now: u64 = 0) {
+    let request = s.request
+    s.on_reply(.Failed { request, message: message.clone() }, now)
+}
+
+priv fn mt_undo() -> jjevolved.model.Mutation {
+    .Undo { operation: jjevolved.model.Operation { id: "op", description: "rebase commit", time: "now", is_current: true } }
+}
+
+priv fn mt_plan(action: jjevolved.model.Mutation, summary: str = "summary") -> jjevolved.model.PreparedMutation {
+    jjevolved.model.PreparedMutation { action: action.clone(), operation_id: "op", summary: summary.clone(), trees: .None }
+}
+
+/// Answers the preview that was asked for last.
+priv fn mt_prepared(mut s: State, now: u64 = 0, summary: str = "summary") {
+    let action = mt_undo()
+    for e in s.effects { if e is .Run(.Prepare { action: asked, .. }) { action = asked.clone() } }
+    s.effects.clear()
+    let request = s.request
+    s.on_reply(.Prepared { request, prepared: mt_plan(action, summary) }, now)
+}
+
+priv fn mt_ready(names: str) -> State {
+    let s = State.new("/repo", 100, 30, 0)
+    s.start()
+    mt_loaded(mut s, names)
+    s.effects.clear()
+    s
+}
+
+/// Choosing where a goes; b is its only descendant.
+priv fn mt_choosing() -> State {
+    let s = mt_ready("a b c d w")
+    mt_pick(mut s, "a")
+    mt_key(mut s, 'r')
+    s.effects.clear()
+    let request = s.request
+    s.on_reply(.Scoped { request, scope: [mt_revision("a"), mt_revision("b")] }, 0)
+    s
+}
+
+/// The review of moving a onto c, on screen since 0.
+priv fn mt_reviewing() -> State {
+    let s = mt_choosing()
+    mt_pick(mut s, "c")
+    mt_key(mut s, terminal.KEY_ENTER)
+    mt_prepared(mut s)
+    s.effects.clear()
+    s
+}
+
+/// The review of an undo, on screen since 0.
+priv fn mt_undoing() -> State {
+    let s = mt_ready("a b c d w")
+    mt_key(mut s, 'u')
+    mt_prepared(mut s)
+    s.effects.clear()
+    s
+}
+
+priv fn mt_applied(move s: State) -> State {
+    mt_enter(mut s, SECOND)
+    assert mt_asked(mut s).starts_with("write ")
+    s
+}
+
+priv fn mt_message(s: State) -> str { if s.mode is .Form { .. } { s.form.message.clone() } else if s.mode is .Review { review } { review.message.clone() } else { s.message.clone() } }
+
+priv fn mt_is_error(s: State) -> bool { if s.mode is .Form { .. } { s.form.is_error } else if s.mode is .Review { review } { review.is_error } else { s.is_error } }
+
+priv fn mt_is_ready(s: State) -> bool { if s.mode is .Review { review } { review.prepared.is_some() } else { false } }
+
+priv fn mt_selected(s: State) -> str { if s.graph.selection() is .Some(r) { r.commit_id.clone() } else { "" } }
+
+priv fn mt_mode(s: State) -> str {
+    match s.mode {
+        .Browse => "browse"
+        .Choose { choice } => if choice.is_second { "choose second" } else { "choose" }
+        .Review { .. } => "review"
+        .Describe { .. } => "describe"
+        .Pick { .. } => "pick"
+        .Form { .. } => "form"
+        .Files { files } => if files.typing.is_some() { "filter" } else { "files" }
+        .Destinations { .. } => "destinations"
+        .Search => "search"
+        .Revset => "revset"
+    }
+}
+
+/// Everything a reply that is dropped must leave alone.
+priv fn mt_look(s: State) -> str {
+    let work = if s.is_busy { "busy" } else if s.is_checking { "checking" } else { "idle" }
+    "${mt_mode(s)} $work ready:${mt_is_ready(s)} ${mt_selected(s)} ${s.operation} ${s.graph.marks.len()} ${mt_message(s)}"
+}
+
+priv fn mt_states() -> Vec<str> {
+    [
+        "loading", "browsing", "refreshing", "checking", "help", "confirming", "after edit", "scoping", "choosing", "choosing second"
+        "preparing", "preparing undo", "reviewing", "reviewing undo", "preparing again", "writing", "after write", "after failure"
+    ]
+}
+
+/// The app in one of `mt_states`, with nothing asked for that hasn't been looked at.
+priv fn mt_state(name: str) -> State {
+    let s = if name == "loading" { State.new("/repo", 100, 30, 0) }
+        else if name == "choosing" || name == "choosing second" || name == "preparing" { mt_choosing() }
+        else if name == "reviewing" || name == "preparing again" { mt_reviewing() }
+        else if name == "reviewing undo" { mt_undoing() }
+        else if name == "writing" || name == "after write" || name == "after failure" { mt_applied(mt_reviewing()) }
+        else { mt_ready("a b c d w") }
+    if name == "loading" { s.start() }
+    if name == "refreshing" { mt_ctrl(mut s, 'r') }
+    if name == "checking" { s.on_tick(0) }
+    if name == "help" { mt_key(mut s, '?') }
+    if name == "confirming" || name == "after edit" { mt_key(mut s, 'D') }
+    if name == "after edit" { s.on_edited(.None, 0) }
+    if name == "scoping" { mt_key(mut s, 'r') }
+    if name == "preparing undo" { mt_key(mut s, 'u') }
+    if name == "choosing second" { for _ in 0..3 { mt_key(mut s, 'm') } }
+    if name == "choosing second" || name == "preparing" {
+        mt_pick(mut s, "c")
+        mt_key(mut s, terminal.KEY_ENTER)
+    }
+    if name == "preparing again" { mt_key(mut s, 'p') }
+    if name == "after write" { s.on_reply(.Written { failure: .None }, SECOND) }
+    if name == "after failure" { s.on_reply(.Written { failure: .Some(.Failed("jj said no")) }, SECOND) }
+    s.effects.clear()
+    s
+}
+
+test "modes: r reads the scope, then the graph chooses the destination" {
+    let s = mt_ready("a b c w")
+    mt_pick(mut s, "a")
+    mt_key(mut s, terminal.KEY_TAB)
+    mt_key(mut s, 'r')
+    assert s.is_busy && s.message == "Loading rebase scope…" && mt_asked(mut s) == "scope ca"
+    mt_key(mut s, 'r')
+    mt_key(mut s, 'u')
+    assert mt_asked(mut s) == ""
+    let request = s.request
+    s.on_reply(.Scoped { request, scope: [mt_revision("a"), mt_revision("b")] }, 0)
+    assert !s.is_busy && mt_mode(s) == "choose" && s.message == "" && s.focus == Pane.Revisions
+    assert s.graph_title() == "Rebase: choose destination" && mt_selected(s) == "ca"
+    assert s.graph.marks.contains("ca") && s.graph.marks.len() == 1
+    assert s.hint_rows() == 2 && s.footer_rows() == 1 && s.preview.height == s.panes().inner_height()
+}
+
+test "modes: n and e are prepared, then written once without a review" {
+    for (key, done) in [(110u32, "Created a new change on change-b."), (101u32, "change-b is now the working copy.")] {
+        let s = mt_ready("a b w")
+        mt_pick(mut s, "b")
+        s.effects.clear()
+        mt_key(mut s, key)
+        assert s.is_busy && mt_asked(mut s) == "prepare $done"
+        mt_key(mut s, key)
+        mt_key(mut s, 'u')
+        assert mt_asked(mut s) == ""
+        let request = s.request
+        let action: jjevolved.model.Mutation = if key == 110 { .New { parent: mt_revision("b") } } else { .Edit { revision: mt_revision("b") } }
+        s.on_reply(.Prepared { request, prepared: mt_plan(action) }, 0)
+        assert s.is_busy && s.work == Work.Write && mt_mode(s) == "browse" && mt_asked(mut s) == "write $done"
+        s.on_reply(.Prepared { request, prepared: mt_plan(action) }, 0)
+        assert mt_asked(mut s) == ""
+        s.on_reply(.Written { failure: .None }, 0)
+        assert mt_asked(mut s) == "load 200"
+        mt_loaded(mut s, "a b w", "op-2")
+        assert !s.is_busy && s.message == done && mt_selected(s) == "cw"
+        s.on_reply(.Written { failure: .None }, 0)
+        assert !s.is_busy && mt_asked(mut s) == ""
+    }
+}
+
+test "modes: a write without a review that fails says how, and isn't tried again" {
+    let s = mt_ready("a w")
+    mt_key(mut s, 'n')
+    let request = s.request
+    s.on_reply(.Prepared { request, prepared: mt_plan(.New { parent: mt_revision("w") }) }, 0)
+    s.effects.clear()
+    s.on_reply(.Written { failure: .Some(.Unknown("jj was killed")) }, 0)
+    assert mt_asked(mut s) == "load 200" && s.message == "The result is unknown: jj was killed"
+    mt_loaded(mut s, "a w", "op-2")
+    assert !s.is_busy && s.is_error && s.message == "The result is unknown: jj was killed" && mt_asked(mut s) == ""
+}
+
+test "modes: a reviews abandoning the selected change" {
+    let s = mt_ready("a b w")
+    mt_pick(mut s, "b")
+    s.effects.clear()
+    mt_key(mut s, 'a')
+    assert s.is_busy && mt_asked(mut s) == "prepare Abandoned change-b."
+    let request = s.request
+    s.on_reply(.Prepared { request, prepared: mt_plan(.Abandon { revision: mt_revision("b") }) }, 0)
+    assert mt_mode(s) == "review" && mt_asked(mut s) == ""
+    mt_enter(mut s, SECOND)
+    assert mt_asked(mut s) == "write Abandoned change-b."
+    s.on_reply(.Written { failure: .None }, SECOND)
+    mt_loaded(mut s, "a w", "op-2")
+    assert s.message == "Abandoned change-b." && mt_mode(s) == "browse" && mt_selected(s) == "ca"
+}
+
+test "modes: a refusal while choosing names ^E, which then works after Escape" {
+    let s = mt_choosing()
+    s.on_event(.Resize { cols: 100, rows: 30, width: 0, height: 0, inband: false }, 0)
+    let app = tui.TestApp.new<Msg>(100u16, 30u16)
+    if s.choice() is .Some(choice) { mt_pick(mut s, choice.source.commit_id[1..]) }
+    mt_enter(mut s, SECOND)
+    let _ = app.draw { mut v => draw(s, mut v) }
+    assert mt_mode(s) == "choose" && app.row(1u64).ends_with("Choose another destination.  ^E full error")
+    mt_key(mut s, terminal.KEY_ESCAPE, 2 * SECOND)
+    mt_ctrl(mut s, 'e', 2 * SECOND)
+    assert s.preview_title == "Last error" && s.preview.diff.text.starts_with("Choose another destination.")
+}
+
+test "modes: after an abandon the first revision is selected, or the change where it still is" {
+    for (left, selected) in [("a b d w", "ca"), ("a b c d w", "cc")] {
+        let s = mt_ready("a b c d w")
+        mt_pick(mut s, "c")
+        s.effects.clear()
+        mt_key(mut s, 'a')
+        let request = s.request
+        s.on_reply(.Prepared { request, prepared: mt_plan(.Abandon { revision: mt_revision("c") }) }, 0)
+        mt_enter(mut s, SECOND)
+        s.on_reply(.Written { failure: .None }, SECOND)
+        mt_loaded(mut s, left, "op-2")
+        assert mt_selected(s) == selected && s.graph.scroll == 0
+    }
+}
+
+test "modes: S squashes into the destination chosen in the graph" {
+    let s = mt_ready("a b w")
+    mt_pick(mut s, "b")
+    s.on_tick(9 * SECOND)
+    s.effects.clear()
+    let check = s.request
+    mt_key(mut s, 'S', 9 * SECOND)
+    assert mt_mode(s) == "choose" && !s.is_busy && !s.is_checking && mt_asked(mut s) == ""
+    assert s.graph_title() == "Squash: choose destination" && s.graph.marks.contains("cb") && s.graph.marks.len() == 1
+    s.on_reply(.Loaded { request: check, revset: "log", limit: 200, operation: "op-9", snapshot: mt_snapshot("a w") }, 9 * SECOND)
+    assert s.graph.snapshot.revisions.len() == 3
+    mt_enter(mut s, 10 * SECOND)
+    assert s.is_error && s.message == "Choose another destination." && mt_asked(mut s) == ""
+    // These belong to a rebase.
+    mt_key(mut s, 'm', 10 * SECOND)
+    mt_key(mut s, terminal.KEY_TAB, 10 * SECOND)
+    assert s.graph.marks.len() == 1 && s.graph_title() == "Squash: choose destination"
+    mt_pick(mut s, "a", 10 * SECOND)
+    s.effects.clear()
+    mt_enter(mut s, 12 * SECOND)
+    let asked: Option<jjevolved.model.Mutation> = .None
+    for e in s.effects { if e is .Run(.Prepare { action, .. }) { asked = .Some(action.clone()) } }
+    let .Some(.Squash { squash }) = asked else { assert false; return }
+    assert squash.revision.commit_id == "cb" && squash.destination.commit_id == "ca" && squash.description.is_none() && squash.files.is_empty()
+    mt_prepared(mut s, 12 * SECOND)
+    assert mt_mode(s) == "review" && s.review_heading_rows().0 == 2
+    mt_key(mut s, terminal.KEY_ESCAPE, 12 * SECOND)
+    assert mt_mode(s) == "choose" && s.graph_title() == "Squash: choose destination"
+    mt_enter(mut s, 14 * SECOND)
+    mt_prepared(mut s, 14 * SECOND)
+    mt_enter(mut s, 16 * SECOND)
+    s.on_reply(.Written { failure: .None }, 16 * SECOND)
+    s.effects.clear()
+    mt_loaded(mut s, "a w", "op-2", 16 * SECOND)
+    assert s.message == "Squashed change-b into change-a." && mt_selected(s) == "ca"
+}
+
+/// The description of b, open in the editor with "!" typed at its end.
+priv fn mt_describing() -> State {
+    let s = mt_ready("a b w")
+    mt_pick(mut s, "b")
+    mt_enter(mut s, 0)
+    mt_key(mut s, '!')
+    s.effects.clear()
+    s
+}
+
+test "modes: Enter opens the description, ^S saves it once and shows the change" {
+    let s = mt_describing()
+    assert mt_mode(s) == "describe" && s.editor.value() == "About b!"
+    let app = tui.TestApp.new<Msg>(s.cols, s.rows)
+    app.draw { mut v => draw(s, mut v) }
+    assert app.contains("Describe change-b")
+    // Letters are text here, not commands.
+    for code in [110u32, 97u32, 117u32, 113u32] { mt_key(mut s, code) }
+    assert s.editor.value() == "About b!nauq" && mt_asked(mut s) == ""
+    mt_ctrl(mut s, 's')
+    let asked = ""
+    for e in s.effects { if e is .Run(.Prepare { action: .Describe { revision, description }, .. }) { asked = "${revision.commit_id} $description" } }
+    assert s.is_busy && asked == "cb About b!nauq"
+    mt_key(mut s, 'x')
+    mt_ctrl(mut s, 's')
+    mt_key(mut s, terminal.KEY_ESCAPE)
+    assert mt_mode(s) == "describe" && s.editor.value() == "About b!nauq" && mt_asked(mut s) == "prepare Saved the description of change-b."
+    let request = s.request
+    s.on_reply(.Prepared { request, prepared: mt_plan(.Describe { revision: mt_revision("b"), description: "About b!nauq" }) }, 0)
+    assert mt_mode(s) == "describe" && mt_asked(mut s) == "write Saved the description of change-b."
+    s.on_reply(.Written { failure: .None }, 0)
+    assert mt_mode(s) == "browse"
+    mt_loaded(mut s, "a b w", "op-2")
+    assert s.message == "Saved the description of change-b." && mt_selected(s) == "cb"
+}
+
+test "modes: an unchanged description isn't written" {
+    let s = mt_ready("a w")
+    mt_enter(mut s, 0)
+    mt_key(mut s, 'x')
+    mt_key(mut s, terminal.KEY_BACKSPACE)
+    s.effects.clear()
+    mt_ctrl(mut s, 'd')
+    assert mt_mode(s) == "browse" && !s.is_busy && mt_asked(mut s) == ""
+}
+
+test "modes: Escape asks before it drops what was typed" {
+    let s = mt_describing()
+    mt_key(mut s, terminal.KEY_ESCAPE)
+    assert mt_mode(s) == "describe" && s.is_error && s.message == "Unsaved changes. Esc again discards, ^S saves."
+    mt_key(mut s, '?')
+    assert s.message == "" && s.editor.value() == "About b!?"
+    mt_key(mut s, terminal.KEY_ESCAPE)
+    s.on_paste("\nmore", 0)
+    assert s.message == "" && s.editor.value() == "About b!?\nmore"
+    mt_key(mut s, terminal.KEY_ESCAPE)
+    mt_key(mut s, terminal.KEY_ESCAPE)
+    assert mt_mode(s) == "browse" && s.message == "" && mt_asked(mut s) == ""
+}
+
+test "modes: a description that couldn't be saved stays in the editor" {
+    for error in [jjevolved.model.ApplyError.Failed("jj said no"), jjevolved.model.ApplyError.Unknown("jj was killed"), jjevolved.model.ApplyError.Refused("changed")] {
+        let s = mt_describing()
+        mt_ctrl(mut s, 's')
+        let request = s.request
+        s.on_reply(.Prepared { request, prepared: mt_plan(.Describe { revision: mt_revision("b"), description: "About b!" }) }, 0)
+        s.effects.clear()
+        s.on_reply(.Written { failure: .Some(error.clone()) }, 0)
+        assert mt_asked(mut s) == "load 200"
+        mt_loaded(mut s, "a b w", "op-2")
+        assert mt_mode(s) == "describe" && s.editor.value() == "About b!" && !s.is_busy && s.is_error && s.message == write_failure(error)
+        assert mt_asked(mut s) == ""
+    }
+}
+
+test "modes: the description's box says when a changed text would lose characters, and keeps tabs" {
+    let s = mt_ready("a b w")
+    s.graph.snapshot.revisions[1].raw_description = .Some("a\tb\r\n")
+    mt_pick(mut s, "b")
+    mt_key(mut s, terminal.KEY_ENTER)
+    assert s.message == jjevolved.history.DROPS_NOTE && !s.is_error
+    mt_key(mut s, '!')
+    mt_key(mut s, terminal.KEY_ESCAPE)
+    s.on_paste("\t.", 0)
+    assert s.message == jjevolved.history.DROPS_NOTE && s.editor.value() == "a\tb!\t."
+}
+
+test "modes: a description changed elsewhere in a way that can't be seen isn't overwritten" {
+    let s = mt_ready("a b w")
+    mt_pick(mut s, "b")
+    mt_key(mut s, terminal.KEY_ENTER)
+    mt_key(mut s, '!')
+    mt_ctrl(mut s, 's')
+    s.effects.clear()
+    let request = s.request
+    s.on_reply(.Failed { request, message: "The selected revision has changed." }, 0)
+    let next = mt_snapshot("a b w")
+    next.revisions[1].commit_id = "cb2"
+    // What is shown is the same.
+    next.revisions[1].raw_description = .Some("Abo\u{1}ut b")
+    let load = s.request
+    s.on_reply(.Loaded { request: load, revset: "log", limit: 200, operation: "op9", snapshot: next.clone() }, 0)
+    assert mt_mode(s) == "describe" && s.editor.value() == "About b!" && s.message.starts_with("The change was described or removed")
+    for _ in 0..2 {
+        s.effects.clear()
+        mt_ctrl(mut s, 's')
+        // It is still asked for the commit that was opened, which prepare refuses.
+        for e in s.effects { if e is .Run(.Prepare { action: .Describe { revision, .. }, .. }) { assert revision.commit_id == "cb" } }
+        let again = s.request
+        s.on_reply(.Failed { request: again, message: "The selected revision has changed." }, 0)
+        let reload = s.request
+        s.on_reply(.Loaded { request: reload, revset: "log", limit: 200, operation: "op9", snapshot: next.clone() }, 0)
+        assert mt_mode(s) == "describe" && s.editor.value() == "About b!"
+    }
+}
+
+test "modes: a change updated while its description was typed can still be saved, but not over another description" {
+    for description in ["About b", "Someone else's", "About b!"] {
+        let s = mt_describing()
+        mt_ctrl(mut s, 's')
+        mt_failed(mut s, "The selected revision has changed. Refresh and select it again.")
+        assert mt_asked(mut s).ends_with("load 200") && mt_mode(s) == "describe"
+        let next = mt_snapshot("a b w")
+        next.revisions[1].commit_id = "cb2"
+        next.revisions[1].description = description.clone()
+        let request = s.request
+        s.on_reply(.Loaded { request, revset: "log", limit: 200, operation: "op-2", snapshot: next }, 0)
+        assert mt_mode(s) == "describe" && s.editor.value() == "About b!" && s.is_error
+        assert s.message.starts_with(if description == "About b" { "Not saved: the change was updated" } else if description == "About b!" { "The change has this description now" } else { "The change was described or removed" })
+        s.effects.clear()
+        mt_ctrl(mut s, 's')
+        let asked = ""
+        for e in s.effects { if e is .Run(.Prepare { action: .Describe { revision, .. }, .. }) { asked = revision.commit_id.clone() } }
+        // The old commit is refused again.
+        assert asked == (if description == "About b" { "cb2" } else { "cb" })
+    }
+}
+
+test "modes: an Enter that is held neither opens the editor again nor types into it" {
+    let s = mt_ready("a w")
+    mt_key(mut s, terminal.KEY_ENTER, 0)
+    mt_key(mut s, terminal.KEY_ENTER, 0, 0, terminal.KEY_REPEAT)
+    assert mt_mode(s) == "describe" && !s.editor.is_changed()
+    let other = mt_undoing()
+    mt_enter(mut other, SECOND)
+    other.on_reply(.Written { failure: .None }, SECOND)
+    mt_loaded(mut other, "a w", "op-2", SECOND)
+    mt_enter(mut other, SECOND + 100 * MT_MS)
+    assert mt_mode(other) == "browse"
+}
+
+test "modes: pasted text is never a command" {
+    let s = mt_ready("a w")
+    s.on_paste("nea\rq", 0)
+    assert mt_mode(s) == "browse" && !s.is_busy && mt_asked(mut s) == ""
+}
+
+test "modes: a shifted letter isn't the plain one" {
+    for code in [110u32, 101u32, 97u32, 114u32, 117u32] {
+        let s = mt_ready("a w")
+        mt_key(mut s, code, 0, terminal.MOD_SHIFT)
+        assert !s.is_busy && mt_asked(mut s) == ""
+    }
+}
+
+test "modes: n held down makes one change" {
+    let s = mt_ready("a w")
+    mt_key(mut s, 'n', 0, 0, terminal.KEY_REPEAT)
+    assert !s.is_busy && mt_asked(mut s) == ""
+}
+
+test "modes: a scope that can't be read leaves the user browsing with the error" {
+    let s = mt_state("scoping")
+    mt_failed(mut s, "The revision is gone")
+    assert mt_mode(s) == "browse" && !s.is_busy && s.is_error && s.message == "The revision is gone"
+    assert s.graph.marks.len() == 0 && mt_asked(mut s) == ""
+}
+
+test "modes: Enter asks for the preview of each single target" {
+    for (presses, target) in [(0u64, "onto"), (1u64, "before"), (2u64, "after")] {
+        let s = mt_choosing()
+        for _ in 0..presses { mt_key(mut s, 'm') }
+        mt_pick(mut s, "c")
+        mt_key(mut s, terminal.KEY_ENTER)
+        assert s.is_busy && s.message == "Preparing operation preview…"
+        assert mt_asked(mut s) == "prepare Rebased change-a $target change-c."
+    }
+}
+
+test "modes: m goes round the four targets and back" {
+    let s = mt_choosing()
+    let titles: Vec<str> = []
+    for _ in 0..4 {
+        mt_key(mut s, 'm')
+        titles.push(s.graph_title())
+    }
+    assert std.text.join(titles, ", ") == "Rebase: insert before, Rebase: insert after, Rebase between: after, Rebase: choose destination"
+}
+
+test "modes: between takes the revision to go after and then the one to go before" {
+    let s = mt_state("choosing second")
+    assert s.graph_title() == "Rebase between: before" && mt_selected(s) == "cc" && !s.is_busy
+    mt_pick(mut s, "d")
+    mt_key(mut s, terminal.KEY_ENTER)
+    assert mt_asked(mut s) == "prepare Rebased change-a between change-c and change-d."
+}
+
+test "modes: going back between the boundaries keeps both" {
+    let s = mt_state("choosing second")
+    mt_pick(mut s, "d")
+    mt_key(mut s, terminal.KEY_ENTER)
+    mt_prepared(mut s)
+    mt_key(mut s, terminal.KEY_ESCAPE)
+    assert mt_mode(s) == "choose second" && mt_selected(s) == "cd"
+    mt_key(mut s, terminal.KEY_ESCAPE)
+    assert mt_mode(s) == "choose" && s.graph_title() == "Rebase between: after" && mt_selected(s) == "cc"
+    mt_pick(mut s, "w")
+    mt_key(mut s, terminal.KEY_ENTER)
+    assert mt_mode(s) == "choose second" && mt_selected(s) == "cd"
+    s.effects.clear()
+    mt_key(mut s, terminal.KEY_ENTER)
+    assert mt_asked(mut s) == "prepare Rebased change-a between change-w and change-d."
+}
+
+test "modes: m from the second boundary starts again at the first" {
+    let s = mt_state("choosing second")
+    for _ in 0..4 { mt_key(mut s, 'm') }
+    assert mt_mode(s) == "choose" && s.graph_title() == "Rebase between: after"
+}
+
+test "modes: Escape while choosing cancels" {
+    let s = mt_choosing()
+    mt_key(mut s, terminal.KEY_ESCAPE)
+    assert mt_mode(s) == "browse" && s.message == "Cancelled." && !s.is_error && s.graph.marks.len() == 0
+    assert s.preview.height == s.panes().inner_height() && mt_asked(mut s) == ""
+}
+
+test "modes: Tab takes the descendants along, and no longer" {
+    let s = mt_choosing()
+    mt_key(mut s, terminal.KEY_TAB)
+    assert s.graph.marks.len() == 2 && s.graph.marks.contains("cb") && s.focus == Pane.Revisions
+    mt_pick(mut s, "c")
+    mt_key(mut s, terminal.KEY_ENTER)
+    assert mt_asked(mut s) == "prepare Rebased change-a and its descendants onto change-c."
+    let other = mt_choosing()
+    mt_key(mut other, terminal.KEY_TAB)
+    mt_key(mut other, terminal.KEY_TAB)
+    assert other.graph.marks.len() == 1
+}
+
+test "modes: nothing moves onto itself, nor onto what moves with it" {
+    for presses in 0..4 {
+        let s = mt_choosing()
+        for _ in 0..presses { mt_key(mut s, 'm') }
+        mt_pick(mut s, "a")
+        mt_key(mut s, terminal.KEY_ENTER)
+        assert s.is_error && s.message == "Choose another destination." && mt_mode(s) == "choose" && mt_asked(mut s) == ""
+        mt_key(mut s, terminal.KEY_TAB)
+        mt_pick(mut s, "b")
+        mt_key(mut s, terminal.KEY_ENTER)
+        assert s.is_error && s.message == "Choose another destination." && mt_mode(s) == "choose" && mt_asked(mut s) == ""
+    }
+    let second = mt_state("choosing second")
+    mt_pick(mut second, "a")
+    mt_key(mut second, terminal.KEY_ENTER)
+    assert second.message == "Choose another destination." && mt_mode(second) == "choose second" && mt_asked(mut second) == ""
+}
+
+test "modes: a descendant that stays behind can be the destination" {
+    let s = mt_choosing()
+    mt_pick(mut s, "b")
+    mt_key(mut s, terminal.KEY_ENTER)
+    assert mt_asked(mut s) == "prepare Rebased change-a onto change-b."
+}
+
+test "modes: p and the page keys work on the preview while choosing" {
+    let s = mt_choosing()
+    let text = ""
+    for i in 0..200 { text.push("line $i\n") }
+    s.preview.set_content(jjevolved.preview.parse(move text), false)
+    mt_key(mut s, terminal.KEY_PAGE_DOWN)
+    assert s.preview.top.line > 0 && mt_selected(s) == "ca"
+    mt_key(mut s, terminal.KEY_PAGE_UP)
+    assert s.preview.top.line == 0
+    mt_key(mut s, 'p')
+    assert !s.is_preview_shown && mt_mode(s) == "choose"
+    mt_key(mut s, 'p')
+    assert s.is_preview_shown && s.preview.height == s.panes().inner_height()
+}
+
+test "modes: ^L while choosing loads more and keeps the choice" {
+    let s = mt_ready("a b c w")
+    s.graph.snapshot.has_more = true
+    mt_pick(mut s, "a")
+    mt_key(mut s, 'r')
+    s.on_reply(.Scoped { request: s.request, scope: [mt_revision("a")] }, 0)
+    s.effects.clear()
+    mt_key(mut s, 'm')
+    mt_pick(mut s, "c")
+    mt_ctrl(mut s, 'l')
+    assert s.is_busy && mt_asked(mut s) == "load 400"
+    mt_key(mut s, terminal.KEY_ENTER)
+    mt_key(mut s, terminal.KEY_ESCAPE)
+    mt_key(mut s, 'j')
+    assert mt_mode(s) == "choose" && mt_selected(s) == "cc" && mt_asked(mut s) == ""
+    mt_loaded(mut s, "a b c d e w")
+    assert !s.is_busy && s.graph_title() == "Rebase: insert before" && mt_selected(s) == "cc" && s.graph.marks.contains("ca")
+}
+
+test "modes: a source that is gone after ^L ends the choosing" {
+    let s = mt_choosing()
+    s.graph.snapshot.has_more = true
+    mt_ctrl(mut s, 'l')
+    mt_loaded(mut s, "b c d w", "op2")
+    assert mt_mode(s) == "browse" && s.is_error && s.message == "The selected revision has changed. Select it again."
+    assert s.graph.marks.len() == 0
+}
+
+test "modes: ^L that fails keeps the choice" {
+    let s = mt_choosing()
+    s.graph.snapshot.has_more = true
+    mt_ctrl(mut s, 'l')
+    mt_failed(mut s, "jj failed")
+    assert mt_mode(s) == "choose" && s.is_error && s.message == "jj failed" && !s.is_busy
+}
+
+test "modes: keys that mean nothing while choosing or reviewing do nothing" {
+    for name in ["choosing", "choosing second", "reviewing", "reviewing undo", "writing"] {
+        let s = mt_state(name)
+        let before = mt_look(s)
+        let plain: Vec<u32> = ['q', '?', 'D', 'r', 'u', '@', 'x', terminal.KEY_HOME, terminal.KEY_END]
+        let ctrl: Vec<u32> = ['r', 'j', 'm', 'p', 'u', terminal.KEY_ENTER]
+        let alt: Vec<u32> = ['m', 'p', terminal.KEY_ENTER, terminal.KEY_ESCAPE]
+        for code in plain { mt_key(mut s, code, SECOND) }
+        for code in ctrl { mt_ctrl(mut s, code, SECOND) }
+        for code in alt { mt_key(mut s, code, SECOND, terminal.MOD_ALT) }
+        mt_key(mut s, terminal.KEY_ENTER, SECOND, 0, terminal.KEY_RELEASE)
+        assert mt_look(s) == before && s.help.is_none() && mt_asked(mut s) == ""
+    }
+}
+
+test "modes: while something is under way only the preview's keys work" {
+    for name in ["preparing", "preparing again", "writing"] {
+        let s = mt_state(name)
+        let before = mt_look(s)
+        let codes: Vec<u32> = ['j', 'k', 'm', terminal.KEY_TAB, terminal.KEY_ENTER, terminal.KEY_ESCAPE]
+        for code in codes { mt_key(mut s, code, 3 * SECOND) }
+        if name != "preparing" { mt_key(mut s, 'p', 3 * SECOND) }
+        mt_ctrl(mut s, 'l', 3 * SECOND)
+        assert mt_look(s) == before && mt_asked(mut s) == ""
+    }
+}
+
+test "modes: the review leaves the graph's selection alone and scrolls" {
+    let s = mt_choosing()
+    mt_pick(mut s, "c")
+    mt_key(mut s, terminal.KEY_ENTER)
+    mt_prepared(mut s, 0, "line\n".repeat(200))
+    s.effects.clear()
+    mt_pick(mut s, "d")
+    mt_key(mut s, 'j')
+    assert mt_selected(s) == "cc"
+    assert !s.review_view.is_at_end()
+    for _ in 0..50 { mt_key(mut s, terminal.KEY_PAGE_DOWN) }
+    assert s.review_view.is_at_end()
+    mt_key(mut s, terminal.KEY_PAGE_UP)
+    assert !s.review_view.is_at_end()
+    for _ in 0..50 { s.on_event(.Mouse { kind: terminal.MOUSE_SCROLL_DOWN, button: 0, col: 5, row: 5, mods: 0 }, 0) }
+    assert s.review_view.is_at_end() && s.graph.scroll == 0
+}
+
+test "modes: Escape in a review goes back to choosing, or to browsing after u" {
+    let s = mt_reviewing()
+    mt_key(mut s, terminal.KEY_ESCAPE)
+    assert mt_mode(s) == "choose" && mt_selected(s) == "cc" && s.graph.marks.contains("ca") && mt_asked(mut s) == ""
+    let undo = mt_undoing()
+    mt_key(mut undo, terminal.KEY_ESCAPE)
+    assert mt_mode(undo) == "browse" && undo.message == "" && mt_asked(mut undo) == ""
+}
+
+test "modes: p in a review prepares the same action again" {
+    let s = mt_reviewing()
+    mt_key(mut s, 'p', 5 * SECOND)
+    assert s.is_busy && mt_message(s) == "Preparing operation preview…"
+    mt_enter(mut s, 6 * SECOND)
+    mt_prepared(mut s, 7 * SECOND, "second")
+    assert mt_is_ready(s) && s.mode is .Review { review: Review { prepared: .Some(shown), .. } } && shown.summary == "second" && mt_message(s) == ""
+    mt_enter(mut s, 7 * SECOND + 400 * MT_MS)
+    assert mt_asked(mut s) == ""
+    mt_enter(mut s, 9 * SECOND)
+    assert mt_asked(mut s) == "write Rebased change-a onto change-c."
+}
+
+test "modes: a preview that p couldn't renew can't be applied anymore" {
+    let s = mt_undoing()
+    mt_key(mut s, 'p', SECOND)
+    s.effects.clear()
+    mt_failed(mut s, "The operation is gone", SECOND)
+    assert mt_mode(s) == "review" && mt_is_error(s) && mt_message(s) == "The operation is gone"
+    mt_enter(mut s, 3 * SECOND)
+    assert mt_asked(mut s) == ""
+    assert mt_message(s) == "Review the action again before applying. Press p to refresh the preview."
+}
+
+test "modes: a preview that fails goes back to choosing with the error" {
+    let s = mt_state("preparing")
+    mt_failed(mut s, "Cannot rebase")
+    assert mt_mode(s) == "choose" && s.is_error && s.message == "Cannot rebase" && !s.is_busy
+    let again = mt_state("preparing again")
+    mt_failed(mut again, "Cannot rebase")
+    assert mt_mode(again) == "choose" && again.is_error && again.message == "Cannot rebase" && !again.is_busy
+}
+
+test "modes: Enter applies once, and only after half a second" {
+    let s = mt_reviewing()
+    mt_enter(mut s, 499 * MT_MS)
+    assert mt_asked(mut s) == "" && !s.is_busy
+    mt_enter(mut s, 2 * SECOND)
+    assert mt_asked(mut s) == "write Rebased change-a onto change-c."
+    assert s.is_busy && mt_message(s) == "Applying jj operation…" && !mt_is_ready(s)
+    mt_enter(mut s, 5 * SECOND)
+    assert mt_asked(mut s) == ""
+}
+
+test "modes: an Enter held from choosing never applies" {
+    for kind in [terminal.KEY_REPEAT, terminal.KEY_PRESS] {
+        for took in [1u64, 100u64, 490u64, 510u64, 1000u64, 3000u64] {
+            let s = mt_choosing()
+            mt_pick(mut s, "c")
+            mt_enter(mut s, 0)
+            let at: u64 = 500
+            let is_shown = false
+            while at < 6000 {
+                if !is_shown && at > took {
+                    mt_prepared(mut s, took * MT_MS)
+                    is_shown = true
+                }
+                mt_key(mut s, terminal.KEY_ENTER, at * MT_MS, 0, kind)
+                at += 30
+            }
+            assert mt_mode(s) == "review" && mt_is_ready(s) && mt_asked(mut s) == ""
+            mt_enter(mut s, 7 * SECOND)
+            assert mt_asked(mut s) == "write Rebased change-a onto change-c."
+        }
+    }
+}
+
+// 660 ms is what X11 waits by default.
+test "modes: an Enter held from choosing never applies when keys start repeating late" {
+    let s = mt_choosing()
+    mt_pick(mut s, "c")
+    mt_enter(mut s, 0)
+    mt_prepared(mut s, 100 * MT_MS)
+    mt_enter(mut s, 660 * MT_MS)
+    assert mt_asked(mut s) == ""
+}
+
+test "modes: an Enter that came too soon doesn't apply by being held" {
+    let s = mt_undoing()
+    mt_enter(mut s, 100 * MT_MS)
+    mt_enter(mut s, 600 * MT_MS)
+    mt_enter(mut s, 630 * MT_MS)
+    assert mt_asked(mut s) == ""
+}
+
+test "modes: a review that comes up behind the help can't be applied before it was seen" {
+    let s = mt_ready("a w")
+    mt_key(mut s, 'u')
+    mt_key(mut s, '?')
+    mt_prepared(mut s, 100 * MT_MS)
+    // Closing the help for the review would do as well.
+    if s.help.is_none() { return }
+    mt_key(mut s, terminal.KEY_ESCAPE, SECOND)
+    mt_enter(mut s, SECOND + 50 * MT_MS)
+    assert mt_asked(mut s) == ""
+}
+
+test "modes: a rebase that worked is selected and told after the refresh" {
+    let s = mt_applied(mt_reviewing())
+    s.on_reply(.Written { failure: .None }, SECOND)
+    assert mt_mode(s) == "browse" && s.is_busy && s.message == "Refreshing…" && s.graph.marks.len() == 0 && mt_asked(mut s) == "load 200"
+    let next = mt_snapshot("b c w d a")
+    next.revisions[4].commit_id = "ca2"
+    s.on_reply(.Loaded { request: s.request, revset: "log", limit: 200, operation: "op2", snapshot: move next }, SECOND)
+    assert !s.is_busy && mt_selected(s) == "ca2" && s.message == "Rebased change-a onto change-c." && !s.is_error
+    s.on_tick(2 * SECOND)
+    assert mt_asked(mut s) == "check"
+}
+
+test "modes: an undo that worked selects the working copy" {
+    let s = mt_ready("a b w")
+    mt_pick(mut s, "a")
+    mt_key(mut s, 'u')
+    assert s.message == "Loading latest operation…" && mt_asked(mut s) == "undo"
+    mt_prepared(mut s)
+    let written = mt_applied(move s)
+    written.on_reply(.Written { failure: .None }, SECOND)
+    mt_loaded(mut written, "a b w", "op2", SECOND)
+    assert mt_mode(written) == "browse" && mt_selected(written) == "cw" && written.message == "Undid the last operation." && !written.is_busy
+}
+
+test "modes: a refresh that fails after a write says that the write worked" {
+    let s = mt_state("after write")
+    mt_failed(mut s, "locked")
+    assert mt_mode(s) == "browse" && s.is_error && !s.is_busy
+    assert s.message == "Operation succeeded, but refresh failed. Press ^R; do not repeat the action. locked"
+    mt_ctrl(mut s, 'r', SECOND)
+    mt_loaded(mut s, "a b c d w", "op2", SECOND)
+    assert s.message == "Ready." && !s.is_error
+}
+
+priv fn mt_failures() -> Vec<jjevolved.model.ApplyError> { [.Refused("no"), .Failed("no"), .Unknown("no")] }
+
+test "modes: a write that failed goes back to choosing if the repository is as reviewed" {
+    for failure in mt_failures() {
+        let s = mt_applied(mt_reviewing())
+        s.on_reply(.Written { failure: .Some(failure.clone()) }, SECOND)
+        assert s.is_busy && mt_asked(mut s) == "load 200"
+        mt_enter(mut s, 3 * SECOND)
+        assert mt_asked(mut s) == ""
+        mt_loaded(mut s, "a b c d w", "op", 3 * SECOND)
+        assert mt_mode(s) == "choose" && mt_selected(s) == "cc" && s.graph.marks.contains("ca")
+        assert s.is_error && s.message == write_failure(failure) && !s.is_busy
+        mt_enter(mut s, 4 * SECOND)
+        assert mt_asked(mut s) == "prepare Rebased change-a onto change-c."
+    }
+}
+
+test "modes: a write that failed ends the choosing if the repository changed" {
+    for failure in mt_failures() {
+        let s = mt_applied(mt_reviewing())
+        s.on_reply(.Written { failure: .Some(failure.clone()) }, SECOND)
+        mt_loaded(mut s, "a b c d w", "op2", SECOND)
+        assert mt_mode(s) == "browse" && s.is_error && s.message == write_failure(failure) && s.graph.marks.len() == 0
+        s.effects.clear()
+        mt_enter(mut s, 2 * SECOND)
+        assert mt_asked(mut s) == ""
+    }
+}
+
+test "modes: an unknown result says so" {
+    assert write_failure(.Unknown("jj timed out")) == "The result is unknown: jj timed out"
+}
+
+test "modes: an undo that failed can't be applied again without a new preview" {
+    for failure in mt_failures() {
+        for operation in ["op", "op2"] {
+            let s = mt_applied(mt_undoing())
+            s.on_reply(.Written { failure: .Some(failure.clone()) }, SECOND)
+            assert mt_asked(mut s) == "load 200"
+            mt_loaded(mut s, "a b c d w", operation, SECOND)
+            assert mt_is_error(s) && mt_message(s) == write_failure(failure) && !s.is_busy
+            mt_enter(mut s, 5 * SECOND)
+            assert mt_asked(mut s) == ""
+            mt_key(mut s, terminal.KEY_ESCAPE, 6 * SECOND)
+            assert mt_mode(s) == "browse"
+        }
+    }
+}
+
+test "modes: a refresh that fails after a failed write keeps both failures" {
+    let s = mt_state("after failure")
+    mt_failed(mut s, "locked", SECOND)
+    assert !s.is_busy && s.is_error && s.message.starts_with("jj said no") && s.message.contains("Refreshing failed")
+}
+
+test "modes: without a refresh nobody knows whether the repository is as reviewed, so the choosing ends" {
+    let s = mt_applied(mt_reviewing())
+    s.on_reply(.Written { failure: .Some(.Unknown("jj timed out")) }, SECOND)
+    mt_failed(mut s, "locked", SECOND)
+    assert mt_mode(s) == "browse"
+}
+
+test "modes: the failure of a write outlasts a focus that returns during its refresh" {
+    let s = mt_applied(mt_reviewing())
+    s.on_reply(.Written { failure: .Some(.Unknown("jj timed out")) }, SECOND)
+    mt_focus(mut s, SECOND)
+    mt_loaded(mut s, "a b c d w", "op", SECOND)
+    assert mt_is_error(s) && mt_message(s).contains("The result is unknown")
+
+    let changed = mt_applied(mt_reviewing())
+    changed.on_reply(.Written { failure: .Some(.Unknown("jj timed out")) }, SECOND)
+    mt_focus(mut changed, SECOND)
+    mt_loaded(mut changed, "a b c d w", "op2", SECOND)
+    if changed.is_busy { mt_loaded(mut changed, "a b c d w", "op2", SECOND) }
+    assert mt_is_error(changed) && mt_message(changed).contains("The result is unknown")
+
+    let undo = mt_applied(mt_undoing())
+    undo.on_reply(.Written { failure: .Some(.Unknown("jj timed out")) }, SECOND)
+    mt_focus(mut undo, SECOND)
+    mt_loaded(mut undo, "a b c d w", "op", SECOND)
+    assert mt_is_error(undo) && mt_message(undo).contains("The result is unknown")
+}
+
+test "modes: a returning focus loads only while browsing, and never beside other work" {
+    for name in mt_states() {
+        let s = mt_state(name)
+        // An undo's preview is given up for the load.
+        let is_free = s.is_browsing() && !s.is_busy && !s.operation.is_empty() || name == "preparing undo"
+        let mode = mt_mode(s)
+        mt_focus(mut s, SECOND)
+        assert mt_asked(mut s) == (if is_free { "load 200" } else { "" })
+        assert mt_mode(s) == mode
+    }
+}
+
+test "modes: a returning focus makes a review out of date" {
+    for name in ["reviewing", "reviewing undo", "preparing again"] {
+        let s = mt_state(name)
+        mt_focus(mut s, SECOND)
+        assert !mt_is_ready(s) && !s.is_busy && mt_is_error(s) && mt_message(s) == "Preview may be stale. Press p to review again."
+        mt_enter(mut s, 3 * SECOND)
+        assert mt_asked(mut s) == "" && mt_message(s) == "Review the action again before applying. Press p to refresh the preview."
+        mt_key(mut s, 'p', 4 * SECOND)
+        mt_prepared(mut s, 4 * SECOND)
+        mt_enter(mut s, 5 * SECOND)
+        assert mt_asked(mut s).starts_with("write ")
+    }
+}
+
+test "modes: a refresh the focus asked for waits until browsing" {
+    let s = mt_choosing()
+    mt_focus(mut s)
+    assert s.message == "Focus returned; refresh pending. Input preserved." && s.is_error && mt_asked(mut s) == ""
+    mt_key(mut s, terminal.KEY_ESCAPE)
+    assert mt_asked(mut s) == "load 200"
+    let undo = mt_undoing()
+    mt_focus(mut undo)
+    mt_key(mut undo, terminal.KEY_ESCAPE)
+    assert mt_asked(mut undo) == "load 200"
+}
+
+test "modes: a returning focus leaves a write alone" {
+    let s = mt_state("writing")
+    let before = mt_look(s)
+    mt_focus(mut s, 2 * SECOND)
+    assert mt_look(s) == before
+    s.on_reply(.Written { failure: .None }, 3 * SECOND)
+    assert mt_asked(mut s) == "load 200"
+    mt_focus(mut s, 3 * SECOND)
+    mt_loaded(mut s, "a b c d w", "op2", 3 * SECOND)
+    assert mt_asked(mut s) == "load 200"
+    mt_loaded(mut s, "a b c d w", "op2", 3 * SECOND)
+    assert s.message == "Rebased change-a onto change-c." && !s.is_busy
+}
+
+test "modes: a preview given up because the focus returned never opens a review" {
+    let s = mt_state("preparing")
+    let old = s.request
+    mt_focus(mut s)
+    let before = mt_look(s)
+    s.on_reply(.Prepared { request: old, prepared: mt_plan(mt_undo()) }, 0)
+    s.on_reply(.Failed { request: old, message: "late" }, 0)
+    assert mt_look(s) == before && mt_mode(s) == "choose" && !s.is_busy
+    mt_key(mut s, terminal.KEY_ENTER)
+    assert mt_asked(mut s) == "prepare Rebased change-a onto change-c."
+}
+
+test "modes: an undo's preview that is given up doesn't stay announced" {
+    let s = mt_state("preparing undo")
+    mt_focus(mut s)
+    if s.is_busy && s.work is .Silent { mt_loaded(mut s, "a b c d w") }
+    assert s.is_busy || s.message != "Loading latest operation…"
+}
+
+test "modes: time asks for a check only while browsing and idle" {
+    for name in mt_states() {
+        let s = mt_state(name)
+        let before = mt_look(s)
+        s.on_tick(100 * SECOND)
+        if name == "browsing" || name == "help" {
+            assert mt_asked(mut s) == "check"
+        } else {
+            assert mt_asked(mut s) == "" && mt_look(s) == before
+        }
+    }
+}
+
+test "modes: a check in flight is dropped by r and u" {
+    let codes: Vec<u32> = ['r', 'u']
+    for code in codes {
+        let s = mt_state("checking")
+        let check = s.request
+        mt_key(mut s, code)
+        let before = mt_look(s)
+        s.on_reply(.Unchanged { request: check }, 0)
+        s.on_reply(.Failed { request: check, message: "late" }, 0)
+        s.on_reply(.Loaded { request: check, revset: "x", limit: 1, operation: "late", snapshot: mt_snapshot("") }, 0)
+        assert mt_look(s) == before && s.is_busy && !s.is_checking
+    }
+}
+
+test "modes: replies to older requests change nothing" {
+    for name in mt_states() {
+        let s = mt_state(name)
+        let before = mt_look(s)
+        let request = s.request - 1
+        s.on_reply(.Loaded { request, revset: "x", limit: 1, operation: "late", snapshot: mt_snapshot("") }, 0)
+        s.on_reply(.Unchanged { request }, 0)
+        s.on_reply(.Failed { request, message: "late" }, 0)
+        s.on_reply(.Confirmed { request, revision: mt_revision("late"), reviewed: "before" }, 0)
+        s.on_reply(.Scoped { request, scope: [] }, 0)
+        s.on_reply(.Prepared { request, prepared: mt_plan(mt_undo()) }, 0)
+        assert mt_look(s) == before && mt_asked(mut s) == ""
+    }
+}
+
+test "modes: the same preview arriving twice doesn't open a review that was closed" {
+    let s = mt_undoing()
+    let request = s.request
+    mt_key(mut s, terminal.KEY_ESCAPE)
+    s.on_reply(.Prepared { request, prepared: mt_plan(mt_undo()) }, 0)
+    assert mt_mode(s) == "browse"
+}
+
+test "modes: the end of a write that isn't running changes nothing" {
+    let s = mt_reviewing()
+    let before = mt_look(s)
+    s.on_reply(.Written { failure: .None }, 0)
+    assert mt_look(s) == before && mt_asked(mut s) == ""
+}
+
+test "modes: an empty repository has nothing to rebase, but can undo" {
+    let s = mt_ready("")
+    mt_key(mut s, 'r')
+    assert mt_mode(s) == "browse" && !s.is_busy && mt_asked(mut s) == ""
+    mt_key(mut s, 'u')
+    assert mt_asked(mut s) == "undo"
+    mt_prepared(mut s)
+    let written = mt_applied(move s)
+    written.on_reply(.Written { failure: .None }, SECOND)
+    mt_loaded(mut written, "", "op2", SECOND)
+    assert mt_mode(written) == "browse" && !written.is_busy && written.message == "Undid the last operation."
+}
+
+test "modes: before the first load r and u do nothing" {
+    let s = mt_state("loading")
+    mt_failed(mut s, "no repo")
+    mt_key(mut s, 'r')
+    mt_key(mut s, 'u')
+    assert mt_asked(mut s) == "" && !s.is_busy && mt_mode(s) == "browse"
+}
+
+test "modes: browsing works as before once a review is over" {
+    let s = mt_reviewing()
+    mt_key(mut s, terminal.KEY_ESCAPE)
+    mt_key(mut s, terminal.KEY_ESCAPE)
+    mt_ctrl(mut s, 'r')
+    assert mt_asked(mut s) == "load 200"
+    mt_loaded(mut s, "a b c d w")
+    mt_key(mut s, 'D')
+    assert mt_asked(mut s) == "confirm"
+    s.on_reply(.Confirmed { request: s.request, revision: mt_revision("c"), reviewed: "before" }, 0)
+    assert mt_asked(mut s) == "edit cc"
+    s.on_edited(.None, 0)
+    mt_loaded(mut s, "a b c d w")
+    mt_key(mut s, '?')
+    assert s.help.is_some()
+    mt_key(mut s, '?')
+    s.effects.clear()
+    mt_key(mut s, 'q')
+    assert mt_asked(mut s) == "quit"
+}
+
+test "modes: ^C asks to quit whatever is going on" {
+    for name in mt_states() {
+        let s = mt_state(name)
+        let before = mt_look(s)
+        mt_ctrl(mut s, 'c', SECOND)
+        assert mt_asked(mut s) == "quit" && mt_look(s) == before
+    }
+}
+
+/// jj and the user, as far as the app can tell, and what was seen of the app.
+priv struct World {
+    random: u64
+    now: u64 = 0
+    /// Whether the history jobs are answered in the order they were asked for, as the run loop does.
+    is_in_order: bool
+    operation: u64 = 1
+    plans: u64 = 0
+    revisions: Vec<jjevolved.model.Revision> = []
+    jobs: Vec<Job> = []
+    diffs: Vec<Job> = []
+    write: Option<jjevolved.model.PreparedMutation> = .None
+    past: Vec<Reply> = []
+
+    /// The summary of the preview on screen that could be applied, and since when.
+    shown: str = ""
+    shown_ns: u64 = 0
+    /// Previews that were doubted or are being renewed.
+    outdated: Vec<str> = []
+    applied: Vec<str> = []
+    last_enter_ns: Option<u64> = .None
+    /// The step was an Enter that wasn't down before.
+    is_new_enter: bool = false
+    is_ctrl_c: bool = false
+    /// The step ended a write badly.
+    is_failure: bool = false
+    /// What a failed write said, until its refresh is over.
+    failure: str = ""
+    step: u64 = 0
+    last_input: str = ""
+    broken: Vec<str> = []
+    reviews: u64 = 0
+    good_writes: u64 = 0
+    /// Presses of n or e while browsing with nothing under way, since the last write they made.
+    asked_now: u64 = 0
+    /// What the description editor holds, and whether this step may close it.
+    bound_change: str = ""
+    typed: Option<str> = .None
+    may_close: bool = false
+    saves: u64 = 0
+    now_writes: u64 = 0
+    form_writes: u64 = 0
+    /// Steps in a temporary view.
+    reveals: u64 = 0
+    menu_returns: u64 = 0
+    /// The form that was open after the last step.
+    form: u64 = 0
+    bad_writes: u64 = 0
+}
+
+priv fn mt_pick_below(mut w: World, n: u64) -> u64 {
+    w.random ^= w.random << 13
+    w.random ^= w.random >> 7
+    w.random ^= w.random << 17
+    (w.random >> 11) % n
+}
+
+priv fn mt_chance(mut w: World, percent: u64) -> bool { mt_pick_below(mut w, 100) < percent }
+
+/// Notes the first time each rule is broken.
+priv fn mt_expect(mut w: World, holds: bool, rule: str) {
+    if holds || w.broken.any({ b => b.starts_with("$rule @") }) { return }
+    w.broken.push("$rule @ step ${w.step} after ${w.last_input}")
+}
+
+priv fn mt_change_repository(mut w: World) {
+    w.operation += 1
+    let next: Vec<jjevolved.model.Revision> = []
+    if mt_chance(mut w, 97) {
+        for name in ["a", "b", "c", "d", "e", "f", "g", "w"] {
+            if mt_chance(mut w, 12) { continue }
+            let r = mt_revision(name)
+            if mt_chance(mut w, 40) { r.commit_id = "c$name${w.operation}" }
+            next.push(r)
+        }
+    }
+    w.revisions = next
+}
+
+priv fn mt_job_request(job: Job) -> u64 {
+    match job {
+        .Load { request, .. } => request
+        .Check { request, .. } => request
+        .Confirm { request, .. } => request
+        .Diff { request, .. } => request
+        .Files { request, .. } => request
+        .Status { request } => request
+        .Navigate { request, .. } => request
+        // It has the form's own numbers.
+        .Form { .. } => 999_999_999
+        .Scope { request, .. } => request
+        .Prepare { request, .. } => request
+        .PrepareUndo { request } => request
+        .Candidates { request, .. } => request
+        .Reveal { request, .. } => request
+        .Resolve { request, .. } => request
+        .Symbols => 0
+    }
+}
+
+priv fn mt_world_plan(mut w: World, action: jjevolved.model.Mutation) -> jjevolved.model.PreparedMutation {
+    w.plans += 1
+    jjevolved.model.PreparedMutation { action: action.clone(), operation_id: "op${w.operation}", summary: "plan ${w.plans}", trees: .None }
+}
+
+/// What the graph shows and two revisions beyond it.
+priv fn mt_everything(w: World) -> Vec<jjevolved.model.Revision> {
+    let all = w.revisions.clone()
+    all.push(mt_revision("x"))
+    all.push(mt_revision("y"))
+    all
+}
+
+/// A temporary view, which its root tells from the revset's graph.
+priv fn mt_around(mut w: World, revision: jjevolved.model.Revision) -> Around {
+    let near: Vec<jjevolved.model.Revision> = []
+    for r in w.revisions { if r.commit_id != revision.commit_id && mt_chance(mut w, 20) { near.push(r.clone()) } }
+    if mt_chance(mut w, 95) { near.push(revision.clone()) }
+    let snapshot = mt_graph(move near, false)
+    snapshot.root = "around"
+    Around { revision: revision.clone(), snapshot, outside: [revision.commit_id.clone()] }
+}
+
+priv fn mt_found(mut w: World, keep: Kept) -> Found {
+    let found = Found {}
+    if keep.has_search { found.candidates = mt_everything(w) }
+    if keep.around is .Some(revision) && mt_chance(mut w, 70) { found.around = .Some(mt_around(mut w, revision)) }
+    found
+}
+
+priv fn mt_answer(mut w: World, job: Job) -> Reply {
+    let request = mt_job_request(job)
+    let operation = "op${w.operation}"
+    if job is .Form { form, ask } { return .FormAnswered { form, request: form_request(ask), answer: mt_form_answer(mut w, ask) } }
+    if mt_chance(mut w, 12) {
+        if job is .Diff { .. } { return .DiffFailed { request, message: "no diff" } }
+        if job is .Files { .. } { return .FilesFailed { request, message: "no files" } }
+        if job is .Status { .. } { return .StatusRead { request, text: "no status", is_error: true } }
+        return .Failed { request, message: "jj failed" }
+    }
+    match job {
+        .Load { limit, keep, revset, .. } => .Loaded {
+            request, revset: revset.clone() ?? "log", limit, operation, snapshot: mt_graph(w.revisions.clone(), mt_chance(mut w, 50)), found: mt_found(mut w, keep)
+        }
+        .Check { limit, seen, keep, revset, .. } => if seen == operation { .Unchanged { request } } else {
+            .Loaded { request, revset: revset.clone(), limit, operation, snapshot: mt_graph(w.revisions.clone(), true), found: mt_found(mut w, keep) }
+        }
+        .Candidates { .. } => .CandidatesRead { request, revisions: mt_everything(w) }
+        .Reveal { revision, .. } => .Revealed { request, around: mt_around(mut w, revision) }
+        .Resolve { .. } => {
+            let all = mt_everything(w)
+            let at = mt_pick_below(mut w, all.len() + 4)
+            .Resolved { request, resolution: if at < all.len() { .One { revision: all[at].clone() } } else if at % 2 == 0 { .Several { count: 3, has_more: false } } else { .Nothing { message: "No such thing" } } }
+        }
+        .Symbols => .SymbolsRead { symbols: .Some(jjevolved.model.RevsetSymbols { tags: ["v1"], aliases: [] }) }
+        .Confirm { revision, .. } => .Confirmed { request, revision: revision.clone(), reviewed: "before" }
+        .Diff { revision, .. } => .Diffed { request, commit_id: revision.commit_id.clone(), diff: jjevolved.preview.parse("diff of ${revision.commit_id}") }
+        .Scope { revision, .. } => {
+            let scope: Vec<jjevolved.model.Revision> = [revision.clone()]
+            for r in w.revisions { if r.commit_id > revision.commit_id && mt_chance(mut w, 30) { scope.push(r.clone()) } }
+            .Scoped { request, scope: move scope }
+        }
+        .Prepare { action, .. } => .Prepared { request, prepared: mt_world_plan(mut w, action) }
+        .PrepareUndo { .. } => .Prepared { request, prepared: mt_world_plan(mut w, mt_undo()) }
+        .Status { .. } => .StatusRead { request, text: "status", is_error: false }
+        .Navigate { .. } => {
+            let targets: Vec<jjevolved.model.Revision> = []
+            for r in mt_everything(w) { if mt_chance(mut w, 20) { targets.push(r.clone()) } }
+            .Navigated { request, targets, included: [] }
+        }
+        .Files { revision, .. } => .Filed { request, revision: revision.clone(), files: mt_files(mut w) }
+        .Form { .. } => .Failed { request, message: "answered above" }
+    }
+}
+
+priv fn mt_files(mut w: World) -> Vec<jjevolved.model.ChangedFile> {
+    let files: Vec<jjevolved.model.ChangedFile> = []
+    for path in ["a.txt", "dir/b.txt", "c", "dir/d"] {
+        if mt_chance(mut w, 70) { files.push(jjevolved.model.ChangedFile { path: path.clone(), status: .Modified, source: .None }) }
+    }
+    files
+}
+
+priv fn mt_form_answer(mut w: World, ask: jjevolved.history.FormAction) -> FormAnswer {
+    if mt_chance(mut w, 12) { return .Failed { message: "jj failed" } }
+    match ask {
+        .LoadDestinations { .. } => .Destinations { revisions: w.revisions.clone(), bookmarks: [] }
+        .LoadFiles { .. } => .Files { files: mt_files(mut w) }
+        .Resolve { .. } => .Resolved { resolution: if w.revisions.is_empty() || mt_chance(mut w, 30) { .Nothing { message: "no such revision" } } else {
+            .One { revision: w.revisions[mt_pick_below(mut w, w.revisions.len())].clone() }
+        } }
+        .Prepare { squash, .. } => .Prepared { prepared: mt_world_plan(mut w, .Squash { squash: squash.clone() }) }
+        _ => .Failed { message: "nothing was asked for" }
+    }
+}
+
+priv fn mt_deliver(mut w: World, mut s: State, reply: Reply) {
+    if reply is .Prepared { prepared, request } && request == s.request { w.outdated.retain { id => id != prepared.summary } }
+    s.on_reply(reply.clone(), w.now)
+    mt_watch(mut w, mut s)
+}
+
+priv fn mt_answer_job(mut w: World, mut s: State) {
+    if w.jobs.is_empty() { return }
+    let at = if w.is_in_order { 0 } else { mt_pick_below(mut w, w.jobs.len()) }
+    let job = w.jobs[at].clone()
+    w.jobs.try_remove(at)
+    let reply = mt_answer(mut w, job)
+    w.past.push(reply.clone())
+    if w.past.len() > 20 { w.past.try_remove(0) }
+    w.last_input = "an answer"
+    mt_deliver(mut w, mut s, reply)
+}
+
+priv fn mt_answer_diff(mut w: World, mut s: State) {
+    if w.diffs.is_empty() { return }
+    let at = mt_pick_below(mut w, w.diffs.len())
+    let job = w.diffs[at].clone()
+    w.diffs.try_remove(at)
+    let reply = mt_answer(mut w, job)
+    w.last_input = "a diff"
+    mt_deliver(mut w, mut s, reply)
+}
+
+priv fn mt_end_write(mut w: World, mut s: State) {
+    let .Some(prepared) = std.mem.replace(mut w.write, .None) else { return }
+    let failure: Option<jjevolved.model.ApplyError> = .None
+    if prepared.operation_id != "op${w.operation}" {
+        failure = .Some(.Refused("changed since"))
+    } else {
+        let roll = mt_pick_below(mut w, 10)
+        if roll < 5 || roll == 9 { mt_change_repository(mut w) }
+        if roll == 5 || roll == 6 { failure = .Some(.Failed("jj said no")) }
+        if roll > 6 { failure = .Some(.Unknown("jj timed out")) }
+    }
+    if failure is .Some(error) {
+        w.is_failure = true
+        w.failure = write_failure(error)
+        w.bad_writes += 1
+    } else {
+        w.good_writes += 1
+    }
+    w.last_input = "the end of a write"
+    mt_deliver(mut w, mut s, .Written { failure })
+}
+
+/// Takes what the app asked for, and checks everything that must hold after any step.
+priv fn mt_watch(mut w: World, mut s: State) {
+    // Every event and reply, including refreshes, must preserve the change named when the box opened.
+    let target = match s.mode {
+        .Describe { describe } => describe.revision.change_id.clone()
+        .Form { .. } => s.form.source.change_id.clone()
+        _ => ""
+    }
+    if !target.is_empty() && !w.bound_change.is_empty() {
+        mt_expect(mut w, target == w.bound_change, "an open editor or squash form stays on its change")
+    }
+    w.bound_change = target
+    let is_loading = false
+    let quits: u64 = 0
+    while !s.effects.is_empty() {
+        let effect = s.effects[0].clone()
+        s.effects.try_remove(0)
+        match effect {
+            .Quit => quits += 1
+            .Cancel => mt_expect(mut w, w.write.is_some(), "only a running write is cancelled")
+            .Edit { .. } => {
+                mt_expect(mut w, w.write.is_none(), "no editor during a write")
+                let failure: Option<str> = if mt_chance(mut w, 30) { .Some("The editor failed") } else { .None }
+                if mt_chance(mut w, 50) { mt_change_repository(mut w) }
+                w.now += SECOND
+                s.on_edited(failure, w.now)
+            }
+            .Write { prepared } => {
+                if prepared.action is .Describe { revision, .. } {
+                    mt_expect(mut w, revision.change_id == w.bound_change, "describe writes the change in the title")
+                }
+                if s.mode is .Form { .. } && prepared.action is .Squash { squash } {
+                    mt_expect(mut w, squash.revision.change_id == w.bound_change, "squash writes the source in the title")
+                }
+                let id = prepared.summary.clone()
+                mt_expect(mut w, w.write.is_none(), "one write at a time")
+                mt_expect(mut w, !w.applied.contains(id), "a preview is applied once")
+                if !(s.mode is .Review { .. }) && prepared.action is .New { .. } | .Edit { .. } | .Describe { .. } {
+                    mt_expect(mut w, w.asked_now > 0, "n, e and ^S write once for each press")
+                    w.asked_now = 0
+                    w.now_writes += 1
+                } else {
+                    mt_expect(mut w, w.shown == id, "only the preview on screen is applied")
+                    mt_expect(mut w, w.now >= w.shown_ns + 500 * MT_MS, "a preview is on screen for half a second before it is applied")
+                    mt_expect(mut w, w.is_new_enter, "only a new press of Enter applies")
+                    mt_expect(mut w, !w.outdated.contains(id), "an outdated preview isn't applied")
+                }
+                if w.is_in_order { mt_expect(mut w, w.jobs.is_empty(), "no other job is unfinished when a write starts") }
+                if s.mode is .Form { .. } { w.form_writes += 1 }
+                w.applied.push(id)
+                w.write = .Some(prepared.clone())
+            }
+            .Run { job } => {
+                if job is .Diff { .. } {
+                    w.diffs.push(job.clone())
+                    continue
+                }
+                mt_expect(mut w, w.write.is_none(), "no job during a write")
+                if job is .Check { .. } { mt_expect(mut w, s.is_live(), "no check while choosing or reviewing") }
+                if job is .Load { .. } { is_loading = true }
+                if (job is .Prepare { .. } || job is .Form { ask: .Prepare { .. }, .. }) && !w.shown.is_empty() { w.outdated.push(w.shown.clone()) }
+                w.jobs.push(job.clone())
+            }
+        }
+    }
+    if w.is_ctrl_c { mt_expect(mut w, quits == 1, "^C asks to quit") }
+    if w.is_failure { mt_expect(mut w, is_loading, "a failed write is followed by a load") }
+    w.is_failure = false
+    if !w.failure.is_empty() && !s.is_busy {
+        // The editor says what became of the description instead.
+        mt_expect(mut w, mt_is_error(s) && (mt_message(s).contains(w.failure) || s.mode is .Describe { .. }), "a failed write is still told after its refresh")
+        w.failure = ""
+    }
+
+    let shown = if s.mode is .Review { review } && s.help.is_none() && review.prepared is .Some(p) { p.summary.clone() } else if s.mode is .Form { .. } && s.form.reviewed() is .Some(p) { p.summary.clone() } else { "" }
+    if w.write.is_none() && shown != w.shown {
+        if !shown.is_empty() { w.reviews += 1 }
+        w.shown = shown
+        w.shown_ns = w.now
+    }
+    if w.write.is_some() {
+        mt_expect(mut w, s.is_busy && s.work is .Write && (s.mode is .Review { .. } || s.mode is .Form { .. } || s.writing is .Some(.New { .. } | .Edit { .. }) || s.writing is .Some(.Describe { .. }) && s.mode is .Describe { .. }), "a write keeps its review on screen")
+        w.shown = ""
+    }
+
+    if s.mode is .Describe { .. } { w.typed = .Some(s.editor.value()) } else if std.mem.replace(mut w.typed, .None).is_some() {
+        let is_saved = w.last_input == "the end of a write" && s.written is .Some(.Describe { .. })
+        if is_saved { w.saves += 1 }
+        mt_expect(mut w, w.may_close || is_saved, "typed text goes only by Escape or once it is saved")
+    }
+
+    if s.mode is .Form { form } && s.form_work.id != w.form {
+        w.form = s.form_work.id
+        if form.back is .Some(files) { mt_expect(mut w, files.revision.commit_id == s.form.source.commit_id, "only the files of the commit there is now are squashed") }
+    }
+    let request = s.request
+    if s.is_busy { mt_expect(mut w, w.write.is_some() || w.jobs.any({ j => mt_job_request(j) == request && !(j is .Files { .. }) || j is .Files { request: asked, .. } && s.work is .Files && asked == s.files_request }), "busy only with something that will end") }
+    if s.is_checking { mt_expect(mut w, !s.is_busy && w.jobs.any({ j => mt_job_request(j) == request && !(j is .Files { .. }) }), "checking only with something that will end") }
+    if !s.is_busy && s.form_work.asked.is_empty() { mt_expect(mut w, !mt_message(s).ends_with("…") || s.mode is .Destinations { .. }, "nothing is announced that isn't going on") }
+
+    mt_expect(mut w, (s.graph.marks.len() == 0) == !(s.mode is .Choose { .. } | .Destinations { .. }) || s.mode is .Review { .. }, "marks while choosing, none while browsing")
+    mt_expect(mut w, s.before_search.is_some() == (s.mode is .Search), "a search can be cancelled while it is typed")
+    mt_expect(mut w, (s.graph.snapshot.root == "around") == s.revset_view.is_some(), "a temporary view is one that can be left")
+    if s.revset_view is .Some(view) {
+        w.reveals += 1
+        mt_expect(mut w, view.snapshot.root != "around", "leaving a temporary view leads to the revset")
+    } else { mt_expect(mut w, s.outside.is_empty(), "nothing is outside the revset in its own graph") }
+    if s.search_at_ns.is_some() { mt_expect(mut w, s.mode is .Search | .Destinations { .. }, "only what is being typed is waited for") }
+    if s.mode is .Destinations { .. } { mt_expect(mut w, s.listed.len() > 0 == !s.picker.is_empty(), "the list has the revisions found") }
+    mt_expect(mut w, !s.graph.is_expanded() || s.mode is .Files { .. } || s.mode is .Form { form: OpenForm { back: .Some(_) } }, "files are open only while looking through them")
+    let panes = s.panes()
+    let around = if s.rows > 5 { 2 + s.view_rows() + s.hint_rows() + s.footer_rows() } else { 0 }
+    mt_expect(mut w, panes.height + around == s.rows, "the rows add up")
+    if s.is_preview_shown { mt_expect(mut w, s.preview.height == panes.inner_height(), "the preview fits its pane") }
+    let count = s.graph.snapshot.revisions.len()
+    mt_expect(mut w, s.graph.selected < count || count == 0 && s.graph.selected == 0, "the selection exists")
+}
+
+priv fn mt_press(mut w: World, mut s: State, code: u32, mods: u8, kind: u8, is_held: bool) {
+    if code == terminal.KEY_ENTER && kind == terminal.KEY_RELEASE { w.last_enter_ns = .None }
+    w.last_input = "key $code mods $mods kind $kind in ${mt_mode(s)}"
+    if code == terminal.KEY_ENTER && kind != terminal.KEY_RELEASE {
+        let is_apart = w.last_enter_ns is .Some(last) && w.now >= last + 800 * MT_MS || w.last_enter_ns.is_none()
+        w.is_new_enter = kind == terminal.KEY_PRESS && !is_held && is_apart
+        w.last_enter_ns = .Some(w.now)
+    }
+    w.is_ctrl_c = code == 'c' && mods == terminal.MOD_CTRL && kind != terminal.KEY_RELEASE
+    if (code == 'n' || code == 'e') && kind == terminal.KEY_PRESS && mods == 0 && s.is_browsing() && !s.is_busy && s.help.is_none() { w.asked_now = 1 }
+    // New in the action menu.
+    if code == terminal.KEY_ENTER && kind == terminal.KEY_PRESS && !s.is_busy && s.mode is .Pick { pick: Pick { kind: .Actions, .. } } && s.picker.selection() == .Some(4) { w.asked_now = 1 }
+    let is_editing = s.mode is .Describe { .. } && !s.is_busy && kind != terminal.KEY_RELEASE
+    if is_editing && code == 's' && mods == terminal.MOD_CTRL { w.asked_now = 1 }
+    w.may_close = is_editing && (code == terminal.KEY_ESCAPE || code == 's' && mods == terminal.MOD_CTRL && !s.editor.is_changed())
+    let entry: Option<u64> = if s.mode is .Review { review } && !s.is_busy && code == terminal.KEY_ESCAPE && kind != terminal.KEY_RELEASE && mods == 0 { review.menu } else { .None }
+    s.on_event(.Key { code, mods, kind }, w.now)
+    if entry is .Some(id) {
+        w.menu_returns += 1
+        let is_back = s.mode is .Pick { pick: Pick { kind: .Actions, .. } } && s.picker.selection() == .Some(id)
+        mt_expect(mut w, is_back || s.graph.selection().is_none(), "Escape in a review from the menu opens it on the same entry")
+        mt_expect(mut w, !s.effects.any({ e => e is .Write { .. } }), "going back writes nothing")
+    }
+    mt_watch(mut w, mut s)
+    w.may_close = false
+    w.is_new_enter = false
+    w.is_ctrl_c = false
+}
+
+priv fn mt_random_key(mut w: World, mut s: State) {
+    let keys: Vec<u32> = [
+        'j', 'j', 'j', 'k', 'k', 'm', 'm', 'r', 'r', 'r', 'u', 'u', 'p', 'D', '?', 'q', '@', 'd', '/', 'x', 'n', 'e', 'a', 'S', 'S', 'l', 'l', 'h', ' ', ' ', 'c', 'w', '[', ']', '/', '/', '\'', '"', 'L'
+        terminal.KEY_ENTER, terminal.KEY_ENTER, terminal.KEY_ENTER, terminal.KEY_ENTER, terminal.KEY_ENTER, terminal.KEY_ENTER
+        terminal.KEY_ESCAPE, terminal.KEY_ESCAPE, terminal.KEY_TAB, terminal.KEY_TAB, terminal.KEY_DOWN, terminal.KEY_UP
+        terminal.KEY_PAGE_DOWN, terminal.KEY_PAGE_UP, terminal.KEY_HOME, terminal.KEY_END
+    ]
+    // Else a run would spend most of its time typing.
+    if s.mode is .Describe { .. } && mt_chance(mut w, 40) {
+        if mt_chance(mut w, 50) { return mt_press(mut w, mut s, 's', terminal.MOD_CTRL, terminal.KEY_PRESS, false) }
+        return mt_press(mut w, mut s, terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, false)
+    }
+    // Nor would it often open the form, let alone get through it.
+    if s.mode is .Files { files: Files { typing: .None, .. } } && mt_chance(mut w, 30) { return mt_press(mut w, mut s, 'S', 0, terminal.KEY_PRESS, false) }
+    if s.mode is .Form { .. } && mt_chance(mut w, 60) {
+        let useful: Vec<u32> = ['j', 'k', 'k', 'k', 'p', terminal.KEY_ENTER, terminal.KEY_ENTER, terminal.KEY_ENTER, terminal.KEY_ENTER]
+        return mt_press(mut w, mut s, useful[mt_pick_below(mut w, useful.len())], 0, terminal.KEY_PRESS, false)
+    }
+    if s.mode is .Review { review: Review { menu: .Some(_), .. } } && mt_chance(mut w, 20) { return mt_press(mut w, mut s, terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, false) }
+    if s.mode is .Search | .Revset | .Destinations { .. } && mt_chance(mut w, 50) {
+        return mt_press(mut w, mut s, if mt_chance(mut w, 50) { terminal.KEY_ENTER } else { terminal.KEY_ESCAPE }, 0, terminal.KEY_PRESS, false)
+    }
+    let code = keys[mt_pick_below(mut w, keys.len())]
+    let roll = mt_pick_below(mut w, 100)
+    if roll < 6 {
+        let ctrl: Vec<u32> = ['c', 'o', 'n', 'r', 'l', 'l', 'x', 's', 's', 's']
+        let typed = ctrl[mt_pick_below(mut w, ctrl.len())]
+        return mt_press(mut w, mut s, typed, terminal.MOD_CTRL, terminal.KEY_PRESS, false)
+    }
+    let mods = if roll < 10 { terminal.MOD_SHIFT } else if roll < 12 { terminal.MOD_ALT } else { 0 }
+    let kind = if roll > 95 { terminal.KEY_RELEASE } else if roll > 88 { terminal.KEY_REPEAT } else { terminal.KEY_PRESS }
+    mt_press(mut w, mut s, code, mods, kind, false)
+}
+
+/// Enter goes down and stays down while answers come in. Half of the terminals report repeats as presses.
+priv fn mt_hold_enter(mut w: World, mut s: State) {
+    let kind = if mt_chance(mut w, 50) { terminal.KEY_REPEAT } else { terminal.KEY_PRESS }
+    mt_press(mut w, mut s, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, false)
+    let down_ns = w.now
+    let next = down_ns + 500 * MT_MS
+    for _ in 0..mt_pick_below(mut w, 60) {
+        if mt_chance(mut w, 40) {
+            w.now += std.num.max(1, mt_pick_below(mut w, next - w.now))
+            if mt_chance(mut w, 80) { mt_answer_job(mut w, mut s) } else { mt_end_write(mut w, mut s) }
+            if w.now >= next { next = w.now + MT_MS }
+        }
+        w.now = next
+        mt_press(mut w, mut s, terminal.KEY_ENTER, 0, kind, true)
+        next = w.now + 30 * MT_MS
+    }
+}
+
+/// Goes through the form as a user would, as far as it gets: chance alone would hardly ever apply it.
+priv fn mt_fill_form(mut w: World, mut s: State) {
+    for _ in 0..12 {
+        if !(s.mode is .Form { .. }) || s.is_busy { return }
+        w.now += 900 * MT_MS
+        while !w.jobs.is_empty() { mt_answer_job(mut w, mut s) }
+        let is_last = s.form.is_at_apply()
+        let code: u32 = if s.form.is_editing() { 's' } else if s.form.reviewed().is_some() && !is_last { 'k' } else { terminal.KEY_ENTER }
+        mt_press(mut w, mut s, code, if s.form.is_editing() { terminal.MOD_CTRL } else { 0 }, terminal.KEY_PRESS, false)
+        if is_last { return }
+    }
+}
+
+/// Starts an entry that is reviewed from the menu, which chance alone would seldom do.
+priv fn mt_use_menu(mut w: World, mut s: State) {
+    mt_press(mut w, mut s, ' ', 0, terminal.KEY_PRESS, false)
+    let entries: [u64; 3] = [3, 9, 14]
+    let entry = entries[mt_pick_below(mut w, 3)]
+    for _ in 0..12 {
+        if !(s.mode is .Pick { .. }) || s.picker.selection() == .Some(entry) { break }
+        mt_press(mut w, mut s, 'j', 0, terminal.KEY_PRESS, false)
+    }
+    if s.mode is .Pick { .. } { mt_press(mut w, mut s, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, false) }
+}
+
+priv fn mt_step(mut w: World, mut s: State) {
+    if s.is_browsing() && !s.is_busy && s.help.is_none() && mt_chance(mut w, 3) { return mt_use_menu(mut w, mut s) }
+    if s.mode is .Form { .. } && mt_chance(mut w, 12) { return mt_fill_form(mut w, mut s) }
+    let gaps: [u64; 8] = [1, 1, 30, 100, 310, 510, 600, 2100]
+    w.now += gaps[mt_pick_below(mut w, 8)] * MT_MS
+    let roll = mt_pick_below(mut w, 1000)
+    let now = w.now
+    if roll < 480 { return mt_random_key(mut w, mut s) }
+    if roll < 520 {
+        w.last_input = "a click"
+        let at = mt_pick_below(mut w, 9)
+        s.on_msg(.SelectRevision(at), now)
+    } else if roll < 545 {
+        w.last_input = "the wheel"
+        let kind = if mt_chance(mut w, 50) { terminal.MOUSE_SCROLL_UP } else { terminal.MOUSE_SCROLL_DOWN }
+        s.on_event(.Mouse { kind, button: 0, col: mt_pick_below(mut w, 100).to_u32(), row: 5, mods: 0 }, now)
+    } else if roll < 570 {
+        let gained = mt_chance(mut w, 70)
+        w.last_input = "focus $gained in ${mt_mode(s)}"
+        if gained && !w.shown.is_empty() { w.outdated.push(w.shown.clone()) }
+        s.on_event(.Focus { gained }, now)
+    } else if roll < 590 {
+        w.last_input = "a new size"
+        let cols = mt_pick_below(mut w, 140).to_u32()
+        let rows = mt_pick_below(mut w, 40).to_u32()
+        s.on_event(.Resize { cols, rows, width: 0, height: 0, inband: false }, now)
+    } else if roll < 650 {
+        w.last_input = "a tick"
+        s.on_tick(now)
+    } else if roll < 670 {
+        w.last_input = "a diff's turn"
+        s.on_due(now)
+        let _ = s.on_search_due(now)
+    } else if roll < 850 {
+        return mt_answer_job(mut w, mut s)
+    } else if roll < 890 {
+        return mt_answer_diff(mut w, mut s)
+    } else if roll < 930 {
+        return mt_end_write(mut w, mut s)
+    } else if roll < 960 {
+        if w.past.is_empty() { return }
+        w.last_input = "an old answer"
+        let old = w.past[mt_pick_below(mut w, w.past.len())].clone()
+        return mt_deliver(mut w, mut s, old)
+    } else if roll < 970 {
+        mt_change_repository(mut w)
+    } else {
+        return mt_hold_enter(mut w, mut s)
+    }
+    mt_watch(mut w, mut s)
+}
+
+/// Answers everything, then leaves whatever is open.
+priv fn mt_settle(mut w: World, mut s: State) {
+    for round in 0..8 {
+        let left: u64 = 500
+        while left > 0 && (!w.jobs.is_empty() || !w.diffs.is_empty() || w.write.is_some()) {
+            left -= 1
+            w.now += MT_MS
+            let _ = s.on_search_due(w.now + SECOND)
+            mt_watch(mut w, mut s)
+            mt_answer_diff(mut w, mut s)
+            mt_answer_job(mut w, mut s)
+            mt_end_write(mut w, mut s)
+        }
+        mt_expect(mut w, left > 0, "the work ends")
+        mt_expect(mut w, !s.is_busy && !s.is_checking, "nothing is under way once all is answered")
+        if round < 7 {
+            w.now += MT_MS
+            mt_press(mut w, mut s, terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, false)
+        }
+    }
+    mt_expect(mut w, s.is_browsing() && s.help.is_none() && s.graph.marks.len() == 0, "Escape leads back to browsing")
+}
+
+priv const MT_STEPS: u64 = 6400
+
+priv fn mt_has_seen_all(w: World) -> bool {
+    w.reviews > 10 && w.good_writes > 0 && w.bad_writes > 0 && w.now_writes > 0 && w.saves > 0 && w.form_writes > 0 && w.reveals > 0 && w.menu_returns > 0
+}
+
+test "modes: random input and answers never break a rule" (seed: u64) {
+    let w = World { random: seed * 7_919 + 104_729, is_in_order: seed % 2 == 0 }
+    mt_change_repository(mut w)
+    let s = State.new("/repo", 100, 30, 0)
+    s.start()
+    mt_watch(mut w, mut s)
+    // A run that missed something goes on until it has seen all of it.
+    while w.step < MT_STEPS || !mt_has_seen_all(w) && w.step < 4 * MT_STEPS {
+        w.step += 1
+        mt_step(mut w, mut s)
+        if w.step % 500 == 0 { mt_settle(mut w, mut s) }
+    }
+    assert std.text.join(w.broken, "\n") == ""
+    assert mt_has_seen_all(w)
+}
+
+test "modes: only a key replaces how a write failed" {
+    let s = mt_state("after failure")
+    mt_loaded(mut s, "a b c d w")
+    assert mt_message(s) == "jj said no" && mt_mode(s) == "choose"
+    mt_focus(mut s, 2 * SECOND)
+    assert mt_message(s) == "jj said no"
+    mt_key(mut s, terminal.KEY_ESCAPE, 3 * SECOND)
+    assert mt_message(s) != "jj said no"
+}
+
+test "modes: a failure outlasts the refreshes after the choosing ended" {
+    let s = mt_state("after failure")
+    mt_loaded(mut s, "a b c d w", "another")
+    assert mt_mode(s) == "browse" && mt_message(s) == "jj said no"
+    mt_focus(mut s, 2 * SECOND)
+    mt_loaded(mut s, "a b c d w", "another", 2 * SECOND)
+    s.on_tick(5 * SECOND)
+    mt_failed(mut s, "no jj", 5 * SECOND)
+    assert mt_message(s) == "jj said no" && mt_is_error(s)
+}
+
+test "modes: a failure counts as unseen until it is drawn" {
+    let s = mt_state("after failure")
+    assert s.unseen_failure == "jj said no"
+    s.on_drawn(2 * SECOND)
+    assert s.unseen_failure == ""
+}
+
+test "modes: Enter waits for half a second after the first draw" {
+    let s = mt_reviewing()
+    s.on_drawn(2 * SECOND)
+    mt_enter(mut s, 2 * SECOND + 400 * MT_MS)
+    assert mt_asked(mut s) == ""
+    s.on_drawn(4 * SECOND)
+    mt_enter(mut s, 4 * SECOND + 100 * MT_MS)
+    assert mt_asked(mut s).starts_with("write ")
+}
+
+test "modes: a first boundary that Tab made part of what moves is asked for again" {
+    let s = mt_choosing()
+    for _ in 0..3 { mt_key(mut s, 'm') }
+    mt_pick(mut s, "b")
+    mt_enter(mut s, 0)
+    assert mt_mode(s) == "choose second"
+    mt_key(mut s, terminal.KEY_TAB)
+    mt_pick(mut s, "c")
+    mt_enter(mut s, 2 * SECOND)
+    assert mt_mode(s) == "choose" && mt_is_error(s) && mt_asked(mut s) == ""
+}
+
+test "modes: a second Enter needs no pause once the terminal reported the first let go" {
+    for is_released in [true, false] {
+        let s = mt_choosing()
+        mt_pick(mut s, "c")
+        mt_enter(mut s, 0)
+        if is_released { mt_key(mut s, terminal.KEY_ENTER, 80 * MT_MS, 0, terminal.KEY_RELEASE) }
+        mt_prepared(mut s, 100 * MT_MS)
+        mt_enter(mut s, 650 * MT_MS)
+        assert mt_asked(mut s).starts_with("write ") == is_released
+    }
+}
+
+test "modes: a second Enter 0.8 seconds after the first applies" {
+    let s = mt_choosing()
+    mt_pick(mut s, "c")
+    mt_enter(mut s, 0)
+    mt_prepared(mut s, 100 * MT_MS)
+    mt_enter(mut s, 800 * MT_MS)
+    assert mt_asked(mut s).starts_with("write ")
+}
+
+test "modes: after an undo that changed files the message says how to get them back" {
+    for changes_files in [true, false] {
+        let s = mt_ready("a b c d w")
+        mt_key(mut s, 'u')
+        let plan = mt_plan(mt_undo())
+        if changes_files { plan.disk = jjevolved.model.DiskChanges { is_snapshot: true, reverted: ["a.txt"] } }
+        let request = s.request
+        s.on_reply(.Prepared { request, prepared: plan }, 0)
+        s.on_reply(.Written { failure: .None }, 0)
+        assert mt_mode(s) == "review"
+        mt_enter(mut s, SECOND)
+        s.on_reply(.Written { failure: .None }, SECOND)
+        mt_loaded(mut s, "a b c d w", "after")
+        assert s.message == if changes_files { "Undid the last operation; u now brings the files back." } else { "Undid the last operation." }
+    }
+}
+
+test "a paste whose Esc closed Describe returns to the same editor or refuses after a change" {
+    for changed in [true, false] {
+        let s = mt_ready("a b w")
+        mt_pick(mut s, "b")
+        mt_enter(mut s, SECOND)
+        let field = s.paste_field()
+        mt_key(mut s, terminal.KEY_ESCAPE, 2 * SECOND)
+        assert s.is_browsing()
+        if changed { mt_pick(mut s, "a") }
+        s.effects.clear()
+        s.late_paste(field, "n", 3 * SECOND)
+        assert s.effects.is_empty()
+        if changed {
+            assert s.is_browsing() && s.message.contains("Nothing was pasted")
+        } else {
+            assert s.mode is .Describe { describe } && describe.revision.commit_id == "cb" && s.editor.value() == "About bn"
+        }
+    }
+}
+
+test "modes: a completed local write with a warning closes Describe and keeps the full report through refresh" {
+    let report = "Another jj command changed the repository between review and write.\nThe description is on change-b. Check jj op log."
+    for failed in [false, true] {
+        let s = mt_describing()
+        mt_ctrl(mut s, 's')
+        mt_prepared(mut s)
+        s.effects.clear()
+        s.on_reply(.Written { failure: .None, applied: jjevolved.model.Applied { report: report.clone() } }, SECOND)
+        assert mt_mode(s) == "browse" && s.is_message_held && s.is_error && s.last_error == report
+        if failed { mt_failed(mut s, "locked", SECOND) } else { mt_loaded(mut s, "a b w", "op2", SECOND) }
+        assert s.is_message_held && s.is_error && s.message.starts_with("Another jj command")
+        assert s.last_error.contains(report) && s.last_error.contains("locked") == failed
+        let full = s.last_error.clone()
+        mt_focus(mut s, 2 * SECOND)
+        mt_loaded(mut s, "a b w", "op3", 2 * SECOND)
+        s.on_tick(60 * SECOND)
+        mt_failed(mut s, "another refresh failed", 60 * SECOND)
+        assert s.is_message_held && s.is_error && s.last_error == full
+        assert s.message.starts_with("Another jj command") && screen_app(s).contains("^E full error")
+        mt_ctrl(mut s, 'e', 61 * SECOND)
+        assert !s.is_message_held && s.preview.diff.text.contains(full)
+    }
+}
+
+test "modes: a rewritten commit cannot replace an unknown Describe result with a retry or success" {
+    for description in ["About b", "About b!", "Other"] {
+        let s = mt_describing()
+        mt_ctrl(mut s, 's')
+        mt_prepared(mut s)
+        s.effects.clear()
+        s.on_reply(.Written { failure: .Some(.Unknown("The result couldn't be checked.\nCheck jj op log.")) }, SECOND)
+        let next = mt_snapshot("a b w")
+        next.revisions[1].commit_id = "cb2"
+        next.revisions[1].description = description.clone()
+        s.on_reply(.Loaded { request: s.request, revset: "log", limit: 200, operation: "new", snapshot: next }, 2 * SECOND)
+        assert mt_mode(s) == "describe" && s.editor.value() == "About b!"
+        assert s.is_message_held && s.message.starts_with("The result is unknown") && s.last_error.contains("Check jj op log.")
+        assert s.mode is .Describe { describe } && describe.revision.commit_id == "cb"
+        assert mt_asked(mut s) == "load 200"
+    }
+}

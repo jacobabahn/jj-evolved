@@ -1,0 +1,43 @@
+/// The revision graph: `jj log` with a template that marks each revision's lines.
+namespace jjevolved.repository
+
+/// The graph of `revset`, at most `limit` revisions. With `read_only` it never touches the working copy; without it,
+/// jj snapshots the working copy first.
+pub fn snapshot(root: str, revset: str, read_only: bool, limit: u64) -> jjevolved.model.Snapshot needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    if limit == 0 { fail jjevolved.model.JjError { message: "History limit must be a positive integer." } }
+    // A snapshotting log may create a new operation, so only a read-only log can race the probe.
+    if read_only && std.sys.allows_native_spawn() { return snapshot_racing(root, revset, limit)? }
+    let s = parse_log(root, run(root, log_args(revset, read_only, limit))?)?
+    s.has_more = s.revisions.len() == limit && run(root, probe_args(revset, limit))?.len() > limit
+    s
+}
+
+/// Reads the graph and asks whether more would fit at the same time.
+priv fn snapshot_racing(root: str, revset: str, limit: u64) -> jjevolved.model.Snapshot needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    let probe = start(jj_command(root, probe_args(revset, limit), TIMEOUT_NS)) catch {
+        std.sys.IoError { kind, .. } => fail start_error(root, kind, TIMEOUT_NS)
+    }
+    let s = try { parse_log(root, run(root, log_args(revset, true, limit))?)? } catch {
+        e => {
+            std.sys.IoChild.abort(move probe)
+            fail e
+        }
+    }
+    if s.revisions.len() < limit {
+        std.sys.IoChild.abort(move probe)
+        return s
+    }
+    s.has_more = finish(root, move probe, TIMEOUT_NS, { => false })?.stdout.len() > limit
+    s
+}
+
+priv fn log_args(revset: str, read_only: bool, limit: u64) -> Vec<str> {
+    let args: Vec<str> = if read_only { ["--ignore-working-copy", "--at-op=@"] } else { [] }
+    args.append_move(["log", "--config", "ui.log-word-wrap=false", "--limit", "$limit", "--revisions", revset.clone(), "--template", LOG_TEMPLATE])
+    args
+}
+
+/// Prints one `x` a revision, up to one more than `limit`.
+priv fn probe_args(revset: str, limit: u64) -> Vec<str> {
+    ["--ignore-working-copy", "--at-op=@", "log", "--no-graph", "--limit", "${limit + 1}", "-r", revset.clone(), "-T", "\"x\""]
+}

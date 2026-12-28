@@ -1,0 +1,407 @@
+/// The description editor: text that wraps, a caret and undo. The app decides about Esc, ^S and ^D before a key gets here.
+namespace jjevolved.history
+
+pub struct Editor {
+    pub width: u16 = 80
+    pub height: u16 = 24
+    /// How the terminal measures text. Set it before `resize`.
+    pub width_method: ui.tokens.WidthMethod = .Unicode
+    /// The description as it was given.
+    priv original: str
+    /// What the editor showed of it at first.
+    priv first: str
+    priv text: str
+    /// A byte of `text`, always between two characters.
+    priv caret: u64
+    /// The column up and down aim for, kept while they pass shorter rows.
+    priv goal: Option<u64> = .None
+    /// The first row on screen.
+    priv top: u64 = 0
+    priv rows: Vec<EditorRow> = []
+    /// The invisible characters in the text that aren't drawn.
+    priv undrawn: Vec<u32> = []
+    priv undone: Vec<EditorState> = []
+    priv done: Vec<EditorState> = []
+}
+
+/// `start..end` of the text on one screen row. Spaces a row was broken at lie between it and the next.
+@derive(Copy)
+priv struct EditorRow {
+    start: u64
+    end: u64
+}
+
+priv struct EditorState {
+    text: str
+    caret: u64
+}
+
+/// What to tell the user above the text when `Editor.drops`.
+pub const DROPS_NOTE: str = "Saving a changed text drops the control characters in it, such as carriage returns. Tabs stay."
+pub const PASTE_DROPS_NOTE: str = "The control characters in the pasted text were dropped. Tabs stay."
+
+/// How many edits can be undone.
+const UNDO_STEPS: u64 = 200
+
+/// Opens `description`, exactly as jj has it, with the caret at its end. jj ends a description with a newline, which is left off.
+pub fn Editor.new(description: str) -> Editor {
+    let shown = shown_description(description)
+    let e = Editor { original: description.clone(), first: shown.clone(), caret: shown.len(), text: move shown }
+    e.settle()
+    e
+}
+
+/// `description` as an editor shows it at first.
+fn shown_description(description: str) -> str {
+    jjevolved.repository.terminal_text(without_last_newline(description))
+}
+
+priv fn without_last_newline(text: str) -> str { if text.ends_with("\n") { text[0..text.len() - 1].clone() } else { text.clone() } }
+
+/// Whether the given description has characters that saving an edited text would lose: its control characters, as in the original. Tabs and
+/// all invisible characters that aren't controls are kept.
+pub fn Editor.drops(e: Editor) -> bool { e.first != without_last_newline(e.original) }
+
+/// Puts `text` in place of everything, as an edit that can be undone.
+fn Editor.replace(mut e: Editor, text: str) { e.change(0, e.text.len(), jjevolved.repository.terminal_text(text)) }
+
+/// Shows the given description again, with `text` one undo away.
+fn Editor.keep_behind(mut e: Editor, text: str) {
+    e.replace(text)
+    e.replace(e.first.clone())
+}
+
+/// Whether the user changed anything. When not, there is nothing to save.
+pub fn Editor.is_changed(e: Editor) -> bool { e.text != e.first }
+
+/// The description to save: exactly the given one when nothing was changed.
+pub fn Editor.value(e: Editor) -> str { if e.is_changed() { e.text.clone() } else { e.original.clone() } }
+
+/// Tells the editor its size. Call it before `draw` whenever it may have changed.
+pub fn Editor.resize(mut e: Editor, width: u16, height: u16) {
+    e.width = width
+    e.height = height
+    e.settle()
+}
+
+/// Puts `text` where the caret is. Nothing in it is a command. What a terminal would act on is dropped; returns whether
+/// there was any.
+pub fn Editor.paste(mut e: Editor, text: str) -> bool {
+    let lines = text.replace("\r\n", "\n").replace("\r", "\n")
+    let kept = jjevolved.repository.terminal_text(lines)
+    let drops = kept != lines
+    e.insert(kept)
+    drops
+}
+
+/// Whether the key was one of the editor's.
+pub fn Editor.on_key(mut e: Editor, code: u32, mods: u8) -> bool {
+    let ctrl = (mods & terminal.MOD_CTRL) != 0
+    let alt = (mods & terminal.MOD_ALT) != 0
+    let shift = (mods & terminal.MOD_SHIFT) != 0
+    let letter = if code >= 'A' && code <= 'Z' { code + 32 } else { code }
+    let is_word = ctrl || alt
+    let vertical = code == terminal.KEY_UP || code == terminal.KEY_DOWN
+    let is_super = (mods & terminal.MOD_SUPER) != 0
+    if !vertical || is_super { e.goal = .None }
+    if is_super { return e.on_super(code, letter, shift) }
+    match code {
+        _ if vertical => {
+            if is_word { return false }
+            e.move_rows(if code == terminal.KEY_UP { -1 } else { 1 })
+            return true
+        }
+        _ if code == terminal.KEY_LEFT => e.go(if is_word { e.word_before() } else { e.before() })
+        _ if code == terminal.KEY_RIGHT => e.go(if is_word { e.word_after() } else { e.after() })
+        _ if code == terminal.KEY_HOME => e.go(0)
+        _ if code == terminal.KEY_END => e.go(e.text.len())
+        _ if code == terminal.KEY_BACKSPACE => e.delete_back(if is_word { e.word_before() } else { e.before() })
+        _ if code == terminal.KEY_DELETE => e.delete(e.caret, if is_word { e.word_after() } else { e.after() })
+        _ if code == terminal.KEY_ENTER || code == '\n' => {
+            if is_word { return false }
+            e.insert("\n")
+        }
+        _ if ctrl && alt => return false
+        _ if ctrl => match letter {
+            'a' => e.go(e.line_start())
+            'e' => e.go(e.line_end())
+            'f' => e.go(e.after())
+            'b' => e.go(e.before())
+            'w' => e.delete_back(e.word_before())
+            'k' => e.delete(e.caret, e.line_end())
+            'u' => e.delete_to_line_start()
+            'd' if shift => e.delete_line()
+            // Older terminals send ^- as ^_.
+            '-' | '_' => e.undo()
+            '.' => e.redo()
+            _ => return false
+        }
+        _ if alt => match letter {
+            'a' => e.go(e.row_start())
+            'e' => e.go(e.row_end())
+            'f' => e.go(e.word_after())
+            'b' => e.go(e.word_before())
+            'd' => e.delete(e.caret, e.word_after())
+            _ => return false
+        }
+        _ => {
+            // Private characters are how some terminals report keys that write nothing.
+            let writes = code >= 32 && code <= 0x10ffff && code != 127 && !(code >= 0xd800 && code <= 0xf8ff) && !(code >= 0x80 && code <= 0x9f)
+            if !writes { return false }
+            e.insert(std.text.from_scalar(code))
+        }
+    }
+    true
+}
+
+/// The keys a Mac's Command key makes, in terminals that pass it on.
+priv fn Editor.on_super(mut e: Editor, code: u32, letter: u32, shift: bool) -> bool {
+    match code {
+        _ if code == terminal.KEY_LEFT => e.go(e.row_start())
+        _ if code == terminal.KEY_RIGHT => e.go(e.row_end())
+        _ if code == terminal.KEY_UP => e.go(0)
+        _ if code == terminal.KEY_DOWN => e.go(e.text.len())
+        _ if code == terminal.KEY_BACKSPACE => e.delete_to_line_start()
+        _ if letter == 'z' => if shift { e.redo() } else { e.undo() }
+        _ => return false
+    }
+    true
+}
+
+priv fn Editor.go(mut e: Editor, at: u64) {
+    e.caret = e.past_invisible(at)
+    e.reveal()
+}
+
+priv fn Editor.insert(mut e: Editor, text: str) {
+    if text.is_empty() { return }
+    e.change(e.caret, e.caret, text)
+}
+
+/// Deletes what is seen between the two. Invisible characters go with the visible one before them, never with the one after,
+/// and a line on which nothing would be seen any more is emptied.
+priv fn Editor.delete(mut e: Editor, from: u64, to: u64) {
+    let start = e.past_invisible(from)
+    let end = if to > 0 && e.text.byte(to - 1) == '\n' { to } else { e.past_invisible(to) }
+    let line = e.line_start()
+    let line_end = e.line_end()
+    if e.past_invisible(line) >= start && end <= line_end && e.past_invisible(std.num.max(start, end)) == line_end {
+        start = line
+        end = line_end
+    }
+    if start >= end { return }
+    e.change(start, end, "")
+}
+
+/// Deletes back to `from`. At the start of a line this joins it to the one before.
+priv fn Editor.delete_back(mut e: Editor, from: u64) {
+    if e.caret != e.first_place() { return e.delete(from, e.caret) }
+    let start = e.line_start()
+    if start > 0 { e.change(start - 1, start, "") } else if e.caret == e.line_end() { e.delete(0, e.caret) }
+}
+
+priv fn Editor.past_invisible(e: Editor, at: u64) -> u64 { jjevolved.preview.past_invisible(e.text, at, e.width_method) }
+
+/// Where the caret is at the start of its line.
+priv fn Editor.first_place(e: Editor) -> u64 { e.past_invisible(e.line_start()) }
+
+/// Every edit comes through here: `from..to` becomes `text`, with the caret after it.
+priv fn Editor.change(mut e: Editor, from: u64, to: u64, text: str) {
+    if e.done.len() == UNDO_STEPS { let _ = e.done.remove(0) ?? EditorState { text: "", caret: 0 } }
+    e.done.push(EditorState { text: e.text.clone(), caret: e.caret })
+    e.undone.clear()
+    let next = e.text[0..from].clone()
+    next.push(text)
+    next.push(e.text[to..e.text.len()].clone())
+    e.text = move next
+    e.caret = e.past_invisible(from + text.len())
+    e.settle()
+}
+
+priv fn Editor.undo(mut e: Editor) {
+    let .Some(state) = e.done.try_pop() else { return }
+    e.undone.push(EditorState { text: e.text.clone(), caret: e.caret })
+    e.put(move state)
+}
+
+priv fn Editor.redo(mut e: Editor) {
+    let .Some(state) = e.undone.try_pop() else { return }
+    e.done.push(EditorState { text: e.text.clone(), caret: e.caret })
+    e.put(move state)
+}
+
+priv fn Editor.put(mut e: Editor, move state: EditorState) {
+    e.caret = state.caret
+    e.text = state.text
+    e.settle()
+}
+
+priv fn Editor.before(e: Editor) -> u64 {
+    if e.caret == e.first_place() { return e.line_start().saturating_sub(1) }
+    jjevolved.preview.before_character(e.text, e.caret, e.width_method)
+}
+
+priv fn Editor.after(e: Editor) -> u64 { jjevolved.preview.after_character(e.text, e.caret, e.width_method) }
+
+priv fn Editor.line_start(e: Editor) -> u64 {
+    let at = e.caret
+    while at > 0 && e.text.byte(at - 1) != '\n' { at -= 1 }
+    at
+}
+
+priv fn Editor.line_end(e: Editor) -> u64 {
+    let at = e.caret
+    while at < e.text.len() && e.text.byte(at) != '\n' { at += 1 }
+    at
+}
+
+/// The start of the caret's row on screen.
+priv fn Editor.row_start(e: Editor) -> u64 {
+    let (row, _) = e.caret_cell()
+    e.rows[row].start
+}
+
+/// The end of the caret's row on screen. Where a long word was cut, that is before its last character: the end itself is the next row's start.
+priv fn Editor.row_end(e: Editor) -> u64 {
+    let (row, _) = e.caret_cell()
+    let r = e.rows[row]
+    if row + 1 < e.rows.len() && r.end > r.start && r.end == e.rows[row + 1].start { jjevolved.preview.before_character(e.text, r.end, e.width_method) } else { r.end }
+}
+
+priv fn Editor.delete_to_line_start(mut e: Editor) { e.delete_back(e.line_start()) }
+
+/// Deletes the caret's line with its newline, or the one before it on the last line.
+priv fn Editor.delete_line(mut e: Editor) {
+    let start = e.line_start()
+    let end = e.line_end()
+    if end < e.text.len() { end += 1 } else { start = start.saturating_sub(1) }
+    if start < end { e.change(start, end, "") }
+}
+
+/// The start of the word before the caret. At the start of a line that is the end of the line before.
+priv fn Editor.word_before(e: Editor) -> u64 {
+    let start = e.line_start()
+    if e.caret == e.first_place() { return e.before() }
+    let line: str = e.text[start..e.line_end()].clone()
+    start + (jjevolved.preview.word_edge_before(line, e.caret - start, e.width_method) ?? 0)
+}
+
+/// The start of the word after the caret's. After a line's last word that is the next line.
+priv fn Editor.word_after(e: Editor) -> u64 {
+    let start = e.line_start()
+    let end = e.line_end()
+    let line: str = e.text[start..end].clone()
+    if jjevolved.preview.word_edge_after(line, e.caret - start, e.width_method) is .Some(at) { return start + at }
+    std.num.min(end + 1, e.text.len())
+}
+
+/// Cuts the text into rows again and keeps the caret in view.
+priv fn Editor.settle(mut e: Editor) {
+    e.undrawn = jjevolved.preview.undrawn(e.text, e.width_method)
+    e.rows.clear()
+    let start: u64 = 0
+    for line in e.text.split("\n") {
+        for (from, to) in jjevolved.preview.wrap_ranges(line, std.num.max(1, e.width.to_u64()), e.width_method) {
+            e.rows.push(EditorRow { start: start + from, end: start + to })
+        }
+        start += line.len() + 1
+    }
+    e.reveal()
+}
+
+/// The rows for the text. The last one tells about invisible characters while there are any.
+fn Editor.text_rows(e: Editor) -> u64 {
+    let height = std.num.max(1, e.height.to_u64())
+    if e.undrawn.is_empty() || height == 1 { height } else { height - 1 }
+}
+
+/// Says which invisible characters are in the text, and which of them are right before the caret.
+fn Editor.undrawn_line(e: Editor) -> str {
+    let n = e.undrawn.len()
+    let line = "${if n == 1 { "1 invisible character is" } else { "$n invisible characters are" }} kept: ${code_points(e.undrawn)}"
+    let start = if e.caret == e.first_place() { e.line_start() } else { jjevolved.preview.before_character(e.text, e.caret, e.width_method) }
+    let here = jjevolved.preview.undrawn(e.text[start..e.caret].clone(), e.width_method)
+    if here.is_empty() { line } else { "${code_points(here)} at the caret · $line" }
+}
+
+/// The code points in `all`, each one once.
+priv fn code_points(all: Vec<u32>) -> str {
+    let seen: Vec<u32> = []
+    for c in all { if !seen.contains(c) { seen.push(c) } }
+    let names: Vec<str> = []
+    for c in seen {
+        let digits = ""
+        let shift: u32 = if c > 0xffff { 20 } else { 12 }
+        loop {
+            digits.push("0123456789ABCDEF"[((c >> shift) & 15).to_u64()..((c >> shift) & 15).to_u64() + 1].clone())
+            if shift == 0 { break }
+            shift -= 4
+        }
+        names.push("U+$digits")
+    }
+    std.text.join(names, ", ")
+}
+
+priv fn Editor.reveal(mut e: Editor) {
+    let height = e.text_rows()
+    let (row, _) = e.caret_cell()
+    e.top = std.num.min(e.top, e.rows.len().saturating_sub(height))
+    if row < e.top { e.top = row }
+    if row >= e.top + height { e.top = row + 1 - height }
+}
+
+/// The caret's row, and its column there. In spaces a row was broken at, it stays at the row's end.
+fn Editor.caret_cell(e: Editor) -> (u64, u64) {
+    let row: u64 = 0
+    while row + 1 < e.rows.len() && e.rows[row + 1].start <= e.caret { row += 1 }
+    let r = e.rows[row]
+    let end = std.num.min(e.caret, r.end)
+    let col = jjevolved.preview.columns(e.text, r.start, end, e.width_method)
+    (row, std.num.min(col, e.width.to_u64().saturating_sub(1)))
+}
+
+/// Up or down by rows as they are on screen. Past either end nothing moves.
+priv fn Editor.move_rows(mut e: Editor, by: i64) {
+    let (row, col) = e.caret_cell()
+    let to = row.to_i64() + by
+    if to < 0 || to >= e.rows.len().to_i64() { return }
+    let goal = e.goal ?? col
+    e.goal = .Some(goal)
+    let r = e.rows[to.to_u64()]
+    let at = r.start
+    let used: u64 = 0
+    while at < r.end {
+        let next = std.num.min(jjevolved.preview.after_character(e.text, at, e.width_method), r.end)
+        used += jjevolved.preview.columns(e.text, at, next, e.width_method)
+        if used > goal { break }
+        at = next
+    }
+    // Where a long word was cut, the row's end is the next row's start: the caret would be drawn there.
+    let i = to.to_u64()
+    if i + 1 < e.rows.len() && at > r.start && at == e.rows[i + 1].start { at = jjevolved.preview.before_character(e.text, at, e.width_method) }
+    e.go(at)
+}
+
+/// Draws the rows in view, with the terminal's own cursor as the caret. It fills `width` x `height`.
+pub fn Editor.draw<Msg>(e: Editor, mut v: tui.View<Msg>, theme: jjevolved.ui.Theme) {
+    if e.width == 0 || e.height == 0 { return }
+    let end = std.num.min(e.rows.len(), e.top + e.text_rows())
+    let shown = ""
+    for i in e.top..end {
+        if i > e.top { shown.push("\n") }
+        let r = e.rows[i]
+        shown.push(jjevolved.preview.drawn(e.text, r.start, r.end, e.width_method))
+    }
+    let (row, col) = e.caret_cell()
+    let height = std.num.min(e.text_rows(), e.height.to_u64()).to_u16()
+    v.col(tui.Box.fixed(e.width, e.height)) { mut v =>
+        v.input_box(
+            "description", shown, width: .fixed(e.width), height: .fixed(height), foreground: theme.text, background: theme.panel
+            cursor_col: col.to_u32(), cursor_row: (row - e.top).to_u32(), multiline: true,
+        )
+        if height < e.height {
+            let line = ui.tokens.fit(e.undrawn_line(), e.width.to_u64(), ui.tokens.Cut.Right)
+            v.text(line, width: .fixed(e.width), height: .fixed(1), foreground: theme.accent, background: theme.panel)
+        }
+    }
+}

@@ -1,0 +1,42 @@
+namespace jjevolved.ui
+
+test "terminal theme without reported colours has no band and heavy cursor" {
+    let t = Theme.terminal()
+    assert !t.has_band()
+    assert t.cursor_bar() == "\u{2503}"
+}
+
+test "terminal theme with black background and white foreground mixes a 262626 band" {
+    let colors = TerminalColors {
+        background: .Some(0x000000u32),
+        foreground: .Some(0xffffffu32),
+    }
+    let t = Theme.terminal(colors)
+    assert t.has_band()
+    assert t.selected == tui.Color.hex(0x262626u32)
+    assert t.cursor_bar() == "\u{258c}"
+}
+
+test "terminal colors hear new colours once and ignore palette slot 3" {
+    let c = TerminalColors {}
+    assert c.hear(terminal.Event.Background { light: true, rgb: .Some(0x101010u32) })
+    assert !c.hear(terminal.Event.Background { light: true, rgb: .Some(0x101010u32) })
+    assert c.background == .Some(0x101010u32)
+
+    assert c.hear(terminal.Event.Foreground { rgb: 0xffffffu32 })
+    assert !c.hear(terminal.Event.Foreground { rgb: 0xffffffu32 })
+    assert c.foreground == .Some(0xffffffu32)
+
+    assert c.hear(terminal.Event.Palette { slot: 1u8, rgb: 0x112233u32 })
+    assert !c.hear(terminal.Event.Palette { slot: 1u8, rgb: 0x112233u32 })
+    assert c.red == .Some(0x112233u32)
+
+    assert c.hear(terminal.Event.Palette { slot: 2u8, rgb: 0x445566u32 })
+    assert !c.hear(terminal.Event.Palette { slot: 2u8, rgb: 0x445566u32 })
+    assert c.green == .Some(0x445566u32)
+
+    assert !c.hear(terminal.Event.Palette { slot: 3u8, rgb: 0x777777u32 })
+    assert !c.hear(terminal.Event.Palette { slot: 3u8, rgb: 0x888888u32 })
+    assert c.red == .Some(0x112233u32)
+    assert c.green == .Some(0x445566u32)
+}

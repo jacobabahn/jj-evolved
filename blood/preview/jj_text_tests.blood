@@ -1,0 +1,65 @@
+namespace jjevolved.preview
+
+/// Each mark as its text and its colour's first letter, in capitals when bold.
+priv fn jj_text_marks(line: str, follows_moving: bool) -> str {
+    let t = view_theme()
+    let known: Vec<jjevolved.model.ChangePrefix> = [
+        jjevolved.model.ChangePrefix { change_id: "kxryzmorabcd", prefix: "kx" }
+        jjevolved.model.ChangePrefix { change_id: "qpvuntsmabcd", prefix: "q" }
+        jjevolved.model.ChangePrefix { change_id: "qpvuntsmefgh", prefix: "qpvuntsme" }
+    ]
+    let marks: Vec<Mark> = []
+    mark_jj_line(line, follows_moving, known, t, mut marks)
+    let out = ""
+    for m in marks {
+        let color = m.style.foreground
+        let name = if color == t.accent { "a" } else if color == t.commit { "c" } else if color == t.change_id { "i" }
+            else if color == t.bookmark { "b" } else if color == t.conflict { "x" } else if color == t.muted { "m" } else { "?" }
+        out.push("${name}${if m.style.bold { "!" } else { "" }}<${line[m.start..m.end]}>")
+    }
+    out
+}
+
+test "mark_jj_line marks a tree's rows" {
+    assert jj_text_marks("○  ● kxryzmor [a] [b!] ! conflict", false) == "m<○>m< >m< >a!<●>m< >i!<kx>m<ryzmor>b< [a] [b!]>x!< ! conflict>"
+    assert jj_text_marks("◆  zzzzzzzz ", false) == "c<◆>m< >m< >i<zzzzzzzz>"
+    assert jj_text_marks("@  ↳ kxryzmor ", false) == "a<@>m< >m< >a<↳>m< >i!<kx>m<ryzmor>"
+    assert jj_text_marks("○  ● kxryzmor ", false) == "m<○>m< >m< >a!<●>m< >i!<kx>m<ryzmor>a< >"
+}
+
+test "mark_jj_line gives a moving revision's description the accent" {
+    assert jj_text_marks("│ ~ About ○ it", true) == "a<About ○ it>"
+    assert jj_text_marks("│  About it", false) == ""
+    assert is_moving_row("○  ● kxryzmor ")
+    assert !is_moving_row("○  ↳ kxryzmor ")
+    assert !is_moving_row("● kxryzmor / 0123456789ab text")
+    assert !is_moving_row("● too short")
+}
+
+test "mark_jj_line marks a summary's lines" {
+    assert jj_text_marks("● kxryzmor / 0123456789ab text", false) == "a!<●>m< >i!<kx>m<ryzmor>"
+    assert jj_text_marks("Source kxryzmor / 0123456789ab text", false) == "m<Source >i!<kx>m<ryzmor>m< / >c<0123456789ab>"
+    assert jj_text_marks("Into kxryzmor / 0123", false) == "m<Into >i!<kx>m<ryzmor>"
+    assert jj_text_marks("Change    kxryzmor", false) == "m<Change    >i!<kx>m<ryzmor>"
+    assert jj_text_marks("Commit  0123, abc", false) == "m<Commit  >c<0123, abc>"
+    assert jj_text_marks("Commit to it", false) == ""
+    assert jj_text_marks("Bookmarks a b", false) == "m<Bookmarks >b<a b>"
+    assert jj_text_marks("Working copy  ! conflict", false) == "x!<! conflict>"
+    assert jj_text_marks("Onto kxryzmor / 0123456789ab text", false) == ""
+}
+
+test "mark_jj_line emphasises no prefix it can't be sure of" {
+    // Two known IDs start with these letters.
+    assert jj_text_marks("qpvuntsm x", false) == "i<qpvuntsm>"
+    assert jj_text_marks("kxryzmor2 x", false) == ""
+    assert jj_text_marks("kxryzmoa", false) == ""
+}
+
+test "PreviewView.scroll_up says how many rows were left" {
+    let p = view_open("a\nb\nc\nd\ne\nf\n", 20, 2)
+    p.scroll_by(3)
+    assert p.scroll_up(2) == 0
+    assert p.scroll_up(5) == 4
+    assert p.top == (Top {})
+    assert p.rows_up_to(4) == 4 && p.rows_up_to(40) == 6
+}

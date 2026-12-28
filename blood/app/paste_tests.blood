@@ -1,0 +1,403 @@
+namespace jjevolved.app
+
+priv const MS: u64 = 1_000_000
+priv const START: str = "\u{1b}[200~"
+priv const END: str = "\u{1b}[201~"
+
+/// Reads `chunks`, `gap` apart, with every wakeup asked for in between. Pastes come out as "<text>", keys as their codes, what the
+/// screen is to say as "{message}".
+priv fn pt_read(chunks: [str], gap: u64) -> str {
+    let p = PasteReader.new()
+    let keys = terminal.input_stream()
+    let rx = std.bytes.Bytes.new()
+    let out = ""
+    let now: u64 = 1_000_000_000
+    for chunk in chunks {
+        p.read(chunk, now)
+        pt_take(mut p, mut keys, mut rx, now, mut out)
+        let next = now + gap
+        loop {
+            let due = p.deadline(now)
+            if due == 0 || due >= next { break }
+            now = std.num.max(now, due)
+            p.on_quiet(now)
+            pt_take(mut p, mut keys, mut rx, now, mut out)
+        }
+        now = next
+        pt_decode(mut keys, rx, now, mut out)
+    }
+    out
+}
+
+priv fn pt_take(mut p: PasteReader, mut keys: terminal.InputStream, mut rx: std.bytes.Bytes, now: u64, mut out: str) {
+    for input in p.inputs {
+        match input {
+            .Keys { bytes } => {
+                rx.push_bytes(bytes)
+                pt_decode(mut keys, rx, now, mut out)
+            }
+            .KeysEnd => if keys.cursor.mode is .Key && keys.deadline != 0 { pt_decode(mut keys, rx, std.num.max(now, keys.deadline), mut out) }
+            .BeforeEscape => {}
+            .Paste { text, .. } => out.push("<${jjevolved.repository.terminal_text(text)}>")
+            .Say { message, .. } => out.push("{$message}")
+        }
+    }
+    p.inputs.clear()
+}
+
+priv fn pt_decode(mut keys: terminal.InputStream, rx: std.bytes.Bytes, now: u64, mut out: str) {
+    loop {
+        let ev = terminal.decode(mut keys, rx.view_of(), now)
+        if ev is .None { break }
+        if ev is .Key { code, kind, .. } && kind != terminal.KEY_RELEASE { out.push(if code >= 32 && code < 127 { std.text.from_scalar(code) } else { "($code)" }) }
+        if ev is .Paste { .. } { out.push("DECODER PASTE") }
+    }
+}
+
+test "paste: all of it is text, and only its control characters are left out" {
+    assert pt_read(["${START}ab\u{3}cd$END"], MS) == "<abcd>"
+    assert pt_read(["${START}\u{3}$END"], MS) == "<>"
+    assert pt_read(["$START$END"], MS) == ""
+    assert pt_read(["x${START}a\u{13}\nb\tc\u{3}${END}y"], MS) == "x<a\nb\tc>y"
+    assert pt_read(["${START}a$START b$END"], MS) == "<a b>"
+    // Colors, and reports of the mouse and of keys that came in the middle.
+    assert pt_read(["${START}a\u{1b}[31mb\u{1b}[<35;10;20Mc\u{1b}[120;1:3ud$END"], MS) == "<abcd>"
+    // A ^C outside is still a key.
+    let alone = pt_read(["\u{3}"], MS)
+    assert alone != "" && pt_read(["\u{3}${START}a\u{3}b${END}\u{3}"], MS) == "$alone<ab>$alone"
+}
+
+test "paste: keys are what they were" {
+    let esc = "(${terminal.KEY_ESCAPE})"
+    let up = "(${terminal.KEY_UP})"
+    assert pt_read(["jk"], MS) == "jk" && pt_read(["é"], MS) == "(233)" && pt_read(["\u{1b}x"], MS) == "x"
+    assert pt_read(["\u{1b}[A"], MS) == up && pt_read(["\u{1b}OA"], MS) == up
+    assert pt_read(["\u{1b}", "j"], 1000 * MS) == "${esc}j" && pt_read(["\u{1b}"], 1000 * MS) == esc
+    // Even after Esc was delivered, a second pause doesn't make a sequence's introducer a key.
+    for head in ["[", "]", "O", "P"] {
+        assert pt_read(["\u{1b}", head.clone()], 1000 * MS) == esc
+        assert pt_read(["\u{1b}", head.clone(), "\u{1b}", "j"], 1000 * MS) == "$esc${esc}j"
+    }
+    let p = PasteReader.new()
+    p.read(b"\x1b", MS)
+    p.on_quiet(100 * MS)
+    p.read(b"[", 200 * MS)
+    assert p.note(300 * MS).contains("Esc clears it") && p.deadline(300 * MS) == 0
+    // An Esc right before a paste doesn't join what comes after it.
+    assert pt_read(["\u{1b}${START}a${END}j"], MS) == "(${terminal.KEY_ESCAPE})<a>j"
+}
+
+test "paste: a sequence is one however slowly it comes, and never keys" {
+    let esc = "(${terminal.KEY_ESCAPE})"
+    let enter = "\u{1b}[13;1:1u"
+    let sequences: Vec<str> = ["\u{1b}[A", "\u{1b}OA", enter.clone(), "\u{1b}[<35;10;20M", "\u{1b}[I", "\u{1b}[?62;22c", "\u{1b}]11;rgb:1e1e/1e1e/2e2e\u{1b}\\", "\u{1b}]4;1;rgb:eeee/dddd/nnnn\u{7}", "\u{1b}P>|term(1)\u{1b}\\"]
+    for sequence in sequences {
+        let whole = pt_read(["${sequence}j"], MS)
+        assert whole.ends_with("j") && whole.len() < 10
+        for i in 1..sequence.len() {
+            for gap in [60 * MS, 400 * MS, 7000 * MS] {
+                let got = pt_read([sequence[0..i].clone(), "${sequence[i..sequence.len()]}j"], gap)
+                assert got == if i == 1 { "$esc$whole" } else if sequence.ends_with("\\") && i == sequence.len() - 1 && gap > 1000 * MS { "{$STOPPED_NOTE}j" } else { whole.clone() }
+            }
+        }
+    }
+    // Byte by byte, each after a pause.
+    let slow: Vec<str> = []
+    for c in "\u{1b}]11;rgb:1e1e/1e1e/2e2e\u{7}".chars() { slow.push(std.text.from_scalar(c)) }
+    assert pt_read(slow, 60 * MS) == esc
+    // Cut off for good: Esc or ^C works, in either form.
+    let quit = pt_read(["\u{3}"], MS)
+    let stop = "{$STOPPED_NOTE}"
+    assert pt_read(["\u{1b}]11;rgb:1e", "e", "D", "\u{1b}", "j"], 3000 * MS) == "${stop}j"
+    assert pt_read(["\u{1b}]11;rgb:1e", "\u{1b}[27u", "j"], 3000 * MS) == "${stop}j"
+    assert pt_read(["\u{1b}]11;rgb:1e", "\u{3}", "j"], 3000 * MS) == "$stop${quit}j"
+    // Its rest comes after all.
+    for esc in ["\u{1b}", "\u{1b}[27u"] {
+        assert pt_read(["\u{1b}]11;rgb:1e1e/1e", esc.clone(), "1e/2e2e\u{1b}\\ej"], 3000 * MS) == "$stop{$REST_NOTE}ej"
+        assert pt_read(["\u{1b}]11;rgb:1e1e/1e", esc.clone(), "e\u{7}ej"], 3000 * MS) == "$stop{$REST_NOTE}ej"
+        assert pt_read(["\u{1b}P>|", esc.clone(), "neDuq(1)", "\u{1b}\\ej"], 3000 * MS) == "$stop{$REST_NOTE}ej"
+    }
+}
+
+test "paste: it doesn't matter where the input is cut, nor how long it stalls there" {
+    let input = "x${START}a\u{3}\u{1b}[31mb\nq${END}y${START}c${END}z"
+    let whole = "x<ab\nq>y<c>z"
+    assert pt_read([input.clone()], MS) == whole
+    let first: u64 = 1
+    let second = input.split("y")[0].len() + 1
+    for i in 1..input.len() {
+        for gap in [MS, 60 * MS, 1000 * MS, 7000 * MS, 3_600_000 * MS] {
+            let got = pt_read([input[0..i].clone(), input[i..input.len()].clone()], gap)
+            // A lone ESC can't be told from the Esc key once nothing follows it. Nothing else gets out.
+            let is_esc = (i == first + 1 || i == second + 1) && gap >= 60 * MS
+            let want = if !is_esc { whole.clone() } else if i == first + 1 { "x(${terminal.KEY_ESCAPE})<ab\nq>y<c>z" } else { "x<ab\nq>y(${terminal.KEY_ESCAPE})<c>z" }
+            assert got == want
+        }
+        for j in i..input.len() { assert pt_read([input[0..i].clone(), input[i..j].clone(), input[j..input.len()].clone()], MS) == whole }
+    }
+    let bytes: Vec<str> = []
+    for i in 0..input.len() { bytes.push(input[i..i + 1].clone()) }
+    assert pt_read(bytes, 5 * MS) == whole
+    // Slower than that only the ESC is a key, but never what is pasted.
+    let esc = "(${terminal.KEY_ESCAPE})"
+    let slow: Vec<str> = []
+    for i in 0..input.len() { slow.push(input[i..i + 1].clone()) }
+    assert pt_read(slow, 60 * MS) == "x${esc}<ab\nq>y${esc}<c>z"
+}
+
+test "paste: one whose end is lost stays a paste until Esc" {
+    let esc = "\u{1b}"
+    let up = "(${terminal.KEY_UP})"
+    let stop = "{$STOPPED_NOTE}"
+    let left = "{$REST_NOTE}"
+    // Nothing typed is a key, however long it takes.
+    assert pt_read(["${START}abc", "n", "\r", "\u{13}", "\u{3}", "q"], 10_000 * MS) == ""
+    for key in [esc.clone(), "\u{1b}[27u", "\u{1b}[27;1:1u\u{1b}[27;1:3u", "\u{1b}[27;129u"] {
+        // Then single keys work.
+        assert pt_read(["${START}abc", key.clone(), "n", "j", "j", "\u{1b}[A", esc.clone(), "é"], 3000 * MS) == "<abc>${stop}njj$up(${terminal.KEY_ESCAPE})(233)"
+        // The rest comes after all: up to its end nothing in it is a key.
+        assert pt_read(["${START}abc", key.clone(), "n\u{3}q\r", "D${END}jj"], 3000 * MS) == "<abc>$stop${left}jj"
+        assert pt_read(["${START}abc", key.clone(), "a\u{1b}n", "\u{1b}n"], 3000 * MS) == "<abc>$stop${left}n"
+        assert pt_read(["${START}abc", key.clone(), "neD\u{1b}[31mu", "q", "\ry", "j"], 3000 * MS) == "<abc>$stop${left}q${left}j"
+    }
+    // The Esc was the end marker's first byte.
+    assert pt_read(["${START}abc", esc.clone(), "[201~jj"], 3000 * MS) == "<abc>${stop}jj"
+    // Too early, or with something around it: no Esc of the user's.
+    assert pt_read(["${START}abc", esc.clone(), "n", "q$END"], 500 * MS) == "<abcnq>"
+    assert pt_read(["${START}abc", "d", "e", "${esc}x", "f$END"], 3000 * MS) == "<abcdexf>"
+}
+
+test "paste: on guard, a rest that comes byte by byte isn't keys either" {
+    for gap in [MS, 5 * MS, 19 * MS] {
+        let p = PasteReader.new()
+        p.read("${START}abc", 1)
+        p.read("\u{1b}", 5000 * MS)
+        p.on_quiet(5100 * MS)
+        p.inputs.clear()
+        let now = 9000 * MS
+        for c in "neDu\rq".chars() {
+            p.read(std.text.from_scalar(c), now)
+            now += gap
+        }
+        p.on_quiet(now + 20 * MS)
+        // And for a second after it, not even slowly.
+        for _ in 0..5 {
+            now += 900 * MS
+            p.read("n", now)
+            p.on_quiet(now + 20 * MS)
+        }
+        assert p.inputs.len() == 1 && p.inputs[0] is .Say { .. }
+        p.inputs.clear()
+        // A key held down is one.
+        now += 1100 * MS
+        for _ in 0..10 {
+            p.read("j", now)
+            now += 12 * MS
+        }
+        p.on_quiet(now + 20 * MS)
+        let keys: u64 = 0
+        for input in p.inputs { if input is .Keys { bytes } { keys += bytes.len() } }
+        assert keys == 10
+        // It doesn't last forever.
+        p.inputs.clear()
+        p.read("ggnn", now + GUARD_NS)
+        assert p.inputs.len() == 1 && p.inputs[0] is .Keys { .. }
+    }
+}
+
+test "paste: on guard, a bare byte is no key where the terminal reports all of them" {
+    let esc = "\u{1b}[27u"
+    let n = "\u{1b}[110;1:1u"
+    for bare in ["n", "\r", "e", "\u{3}", "\u{1b}", "\u{1b}n", "é"] {
+        assert pt_read(["\u{1b}[?0u\u{1b}[?31u${START}abc", esc.clone(), bare.clone(), n.clone()], 3000 * MS).starts_with("<abc>{$STOPPED_NOTE}")
+        let said = pt_read(["\u{1b}[?31u${START}abc", esc.clone(), bare.clone(), n.clone()], 3000 * MS)
+        assert said == if bare == "\u{1b}" { "<abc>{$STOPPED_NOTE}n" } else { "<abc>{$STOPPED_NOTE}{$REST_NOTE}n" }
+        // Without a paste before it, it is what it always was.
+        assert pt_read(["\u{1b}[?31u", bare.clone()], 3000 * MS) == if bare == "\u{1b}" { "" } else { pt_read([bare.clone()], 3000 * MS) }
+    }
+    // Flags without that one, or taken back, say nothing about it.
+    for flags in ["\u{1b}[?7u", "\u{1b}[?31u\u{1b}[?0u", "\u{1b}[?u"] {
+        assert pt_read(["$flags${START}abc", esc.clone(), "n"], 3000 * MS) == "<abc>{$STOPPED_NOTE}n"
+    }
+}
+
+test "paste: without one before it, no key is ever held back or left out" {
+    assert pt_read(["ggGjjjjjjjjneD\rq"], MS) == pt_read(["g", "g", "G", "j", "j", "j", "j", "j", "j", "j", "j", "n", "e", "D", "\r", "q"], MS)
+    let p = PasteReader.new()
+    p.read("${START}abc${END}gg", 1)
+    p.inputs.clear()
+    for i in 0..200 {
+        p.read("j", 2 + i)
+        assert p.inputs.len() == i + 1 && p.deadline(2 + i) == 0
+    }
+}
+
+test "paste: an Esc with input close before or after it is the paste's" {
+    let p = PasteReader.new()
+    let s: u64 = 1_000_000_000
+    p.read(START, s)
+    p.inputs.clear()
+    assert p.note(s) == "" && p.deadline(s) == 3 * s && p.is_open()
+    p.on_quiet(3 * s)
+    assert p.note(3 * s) == PASTE_NOTE && p.deadline(3 * s) == 0
+    p.read("abc", 5 * s)
+    p.read("\u{1b}", 5 * s + 50 * MS)
+    assert p.deadline(5 * s + 50 * MS) == 0
+    p.read("\u{1b}", 6 * s)
+    assert p.deadline(6 * s) == 6 * s + 100 * MS
+    p.on_quiet(6 * s + 99 * MS)
+    p.read("d", 6 * s + 99 * MS)
+    assert p.deadline(7 * s) == 0 && p.inputs.is_empty()
+    p.read("\u{1b}", 8 * s)
+    p.on_quiet(8 * s + 100 * MS)
+    assert !p.is_open() && p.inputs.len() == 2
+}
+
+test "paste: an Esc held down, or pressed again at once, only stops it" {
+    for (first, again) in [("\u{1b}", "\u{1b}"), ("\u{1b}[27u", "\u{1b}[27;1:2u"), ("\u{1b}[27u", "\u{1b}[27u")] {
+        for repeats in [0u64, 1, 2, 20] {
+            for wait in [120 * MS, 250 * MS, 660 * MS, 900 * MS] {
+                for start in [START, "\u{1b}]11;rgb:1e", "\u{1b}P>|"] {
+                    let p = PasteReader.new()
+                    p.read(start, 1)
+                    let now = 5000 * MS
+                    p.read(first, now)
+                    now += wait
+                    for _ in 0..repeats {
+                        p.on_quiet(now)
+                        p.read(again, now)
+                        now += 33 * MS
+                    }
+                    now += 1100 * MS
+                    p.on_quiet(now)
+                    p.read("1e/2e2eneDu\rq", now)
+                    p.on_quiet(now + 20 * MS)
+                    for input in p.inputs { assert !(input is .Keys { .. }) }
+                    now += 1100 * MS
+                    p.read("n", now)
+                    p.on_quiet(now + 20 * MS)
+                    let last = p.inputs.len() - 1
+                    assert p.guard != 0 && p.inputs[last] is .Keys { .. }
+                }
+            }
+        }
+    }
+}
+
+
+
+test "paste: a second pause after ESC never turns a sequence into navigation or a write" {
+    for gap in [100 * MS, 1000 * MS, 3000 * MS] {
+        for flags in ["", "\u{1b}[?31u"] {
+            let esc = if flags.is_empty() { "(${terminal.KEY_ESCAPE})" } else { "" }
+            for seq in ["[13;1:1u", "[?1u", "[110;1:3u", "[200~abc\u{1b}[201~", "]11;rgb:ee/ee/ee\u{7}", "P>|kitty\u{1b}\\", "OB", "On"] {
+                let whole = pt_read(["\u{1b}$seq"], MS)
+                assert pt_read(["$flags\u{1b}", seq[0..1].clone(), seq[1..].clone(), "j"], gap) == "$esc${whole}j"
+            }
+        }
+    }
+}
+
+test "only the paste whose own ESC was sent can return to a closed editor" {
+    for fresh in [false, true] {
+        let p = PasteReader.new()
+        p.read(b"\x1b", MS)
+        p.on_quiet(100 * MS)
+        assert p.inputs[0] is .BeforeEscape
+        p.inputs.clear()
+        if fresh { p.read(b"\x1b", 150 * MS) }
+        p.read("[200~late$END", 200 * MS)
+        let last = p.inputs.len() - 1
+        assert p.inputs[last] is .Paste { text, after_escape } && text == "late" && after_escape == !fresh
+    }
+}
+
+test "input: typed and pasted UTF-8 stays whole across every byte boundary" {
+    for (text, code) in [("é", 233u32), ("漢", 28450u32), ("🙂", 128578u32)] {
+        let bytes: [u8] = text
+        for cut in 1..bytes.len() {
+            for gap in [20 * MS, 100 * MS, 300 * MS, 7_000 * MS] {
+                for pasted in [false, true] {
+                    let p = PasteReader.new()
+                    let keys = terminal.input_stream()
+                    let rx = std.bytes.Bytes.new()
+                    let out = ""
+                    if pasted { p.read(START, MS) }
+                    p.read(bytes[0..cut], MS)
+                    pt_take(mut p, mut keys, mut rx, MS, mut out)
+                    p.on_quiet(MS + gap)
+                    pt_decode(mut keys, rx, MS + gap, mut out)
+                    p.read(bytes[cut..], MS + gap)
+                    if pasted { p.read(END, MS + gap) }
+                    pt_take(mut p, mut keys, mut rx, MS + gap, mut out)
+                    assert out == if pasted { "<$text>" } else { "($code)" }
+                }
+            }
+        }
+    }
+}
+
+test "input: malformed UTF-8 never takes the following key, escape or pasted text" {
+    let invalid: Vec<Vec<u8>> = [[0x80], [0xff], [0xc1], [0xe6], [0xf0, 0x90], [0xe0, 0x80, 0x80], [0xed, 0xa0, 0x80], [0xf4, 0x90, 0x80, 0x80]]
+    for bad in invalid {
+        let p = PasteReader.new()
+        p.read(bad, MS)
+        assert p.inputs.is_empty()
+        p.read("j", 100 * MS)
+        assert p.inputs.len() == 1 && p.inputs[0] is .Keys { bytes } && std.bytes.eq(bytes, b"j")
+        p.inputs.clear()
+        p.read(bad, 200 * MS)
+        p.read("\u{1b}", 201 * MS)
+        p.on_quiet(300 * MS)
+        assert p.inputs.len() == 3 && p.inputs[1] is .Keys { bytes } && std.bytes.eq(bytes, b"\x1b")
+        p.inputs.clear()
+        p.read(bad, 400 * MS)
+        p.read("${START}n$END", 500 * MS)
+        assert p.inputs.len() == 2 && p.inputs[1] is .Paste { text, .. } && text == "n"
+    }
+}
+
+test "input: one byte per read keeps Alt and never releases a continuation as a key" {
+    let bytes: [u8] = "🙂"
+    for alt in [false, true] {
+        let p = PasteReader.new()
+        if alt { p.read(b"\x1b", MS) }
+        for i in 0..bytes.len() {
+            assert p.inputs.is_empty()
+            let now = (1 + i * 7_000) * MS
+            p.read(bytes[i..i + 1], now)
+            p.on_quiet(now + 6_999 * MS)
+        }
+        let expected: str = if alt { "\u{1b}🙂" } else { "🙂" }
+        assert p.inputs.len() == 1 && p.inputs[0] is .Keys { bytes: got } && std.bytes.eq(got, expected)
+        p.inputs.clear()
+        p.read(bytes[1..], 30_000 * MS)
+        assert p.inputs.is_empty()
+    }
+}
+
+test "input: a split character that started in the pause after Esc stays on guard" {
+    let p = PasteReader.new()
+    p.read("${START}abc", MS)
+    p.read("\u{1b}", 5000 * MS)
+    p.on_quiet(5100 * MS)
+    p.inputs.clear()
+    let bytes: [u8] = "漢"
+    p.read(bytes[0..1], 5200 * MS)
+    p.read(bytes[1..], 9000 * MS)
+    p.on_quiet(9100 * MS)
+    assert p.inputs.len() == 1 && p.inputs[0] is .Say { .. }
+    p.inputs.clear()
+    p.read(bytes[0..1], 10000 * MS)
+    p.on_quiet(12000 * MS)
+    p.read(bytes[1..], 14000 * MS)
+    p.on_quiet(14100 * MS)
+    assert p.inputs.len() == 1 && p.inputs[0] is .Keys { bytes: got } && std.bytes.eq(got, bytes)
+}
+
+test "paste: a complete OSC ends at BEL or ST and a literal bracket after a color stays" {
+    assert pt_read(["${START}a\u{1b}]0;title\u{7}b$END"], MS) == "<ab>"
+    assert pt_read(["${START}a\u{1b}]8;;https://example.org\u{1b}\\b\u{1b}]8;;\u{1b}\\c$END"], MS) == "<abc>"
+    assert pt_read(["${START}a\u{1b}[0m]b$END"], MS) == "<a]b>"
+    assert pt_read(["${START}a\u{1b}]unfinished$END"], MS) == "<a]unfinished>"
+}

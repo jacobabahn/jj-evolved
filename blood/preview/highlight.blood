@@ -1,0 +1,158 @@
+/// Syntax colours for the few lines being drawn.
+namespace jjevolved.preview
+
+/// Lexing starts at most this many lines above what it is asked for. A comment opened further up is missed, and in
+/// return no line costs more however long its hunk is.
+pub const LEX_BACK: u64 = 256
+
+/// Longer lines, such as minified code, are not lexed. It bounds what the lines above the screen can cost.
+const LEX_BYTES: u64 = 4096
+
+/// One lexer for each side of a hunk, so a string opened on a removed line does not colour the added ones.
+@derive(Copy)
+pub struct Sides {
+    pub old: syntax.Lexer
+    pub new: syntax.Lexer
+}
+
+/// The name `syntax.start` takes for a file, from its extension or its name. "" when nothing highlights it.
+pub fn language(path: str) -> str {
+    let b: [u8] = path
+    let from: u64 = base_start(b)
+    let name: view str = path[from..]
+    if name == ".bashrc" || name == ".zshrc" || name == ".profile" || name == ".bash_profile" { return "bash" }
+    let dot: u64 = std.u64.MAX
+    let at: u64 = from
+    while at < b.len() {
+        if b[at] == '.' { dot = at }
+        at += 1u64
+    }
+    if dot == std.u64.MAX { return "" }
+    let ext: view str = path[dot + 1u64..]
+    if ext.len() == 0u64 { return "" }
+    if std.text.eq_ignore_ascii_case(ext, "jsx") { return "jsx" }
+    if std.text.eq_ignore_ascii_case(ext, "tsx") { return "tsx" }
+    if std.text.eq_ignore_ascii_case(ext, "hh") || std.text.eq_ignore_ascii_case(ext, "ino") { return "cpp" }
+    match syntax.lang_from_name(ext) {
+        .Plain | .Diff => ""
+        _ => lower_ext(b, dot + 1u64)
+    }
+}
+
+priv fn lower_ext(b: [u8], from: u64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len() - from)
+    let at: u64 = from
+    while at < b.len() {
+        let c: u8 = b[at]
+        if c >= 'A' && c <= 'Z' { out.push_byte(c + 32) } else { out.push_byte(c) }
+        at += 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn base_start(b: [u8]) -> u64 {
+    let i: u64 = b.len()
+    while i > 0u64 {
+        i -= 1u64
+        if b[i] == '/' || b[i] == '\\' { return i + 1u64 }
+    }
+    0u64
+}
+
+/// Text as it can be drawn: control characters and direction overrides dropped, and each tab as two spaces.
+pub fn clean(s: str) -> str {
+    if !terminal.has_term_hazard(s) { return s.clone() }
+    clean_hazard(s)
+}
+
+priv fn clean_view(s: view str) -> str {
+    if !terminal.has_term_hazard(s) { return s.to_owned() }
+    clean_hazard(s)
+}
+
+priv fn clean_hazard(s: view str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() + 8u64)
+    for c in s.chars() {
+        if c == '\t' {
+            out.push_byte(' ')
+            out.push_byte(' ')
+        } else if !terminal.is_term_hazard(c) {
+            let _ = out.push_scalar(c)
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// The state both sides are in before line `i`, a line inside a hunk. It depends only on the diff and `i`.
+pub fn sides_before(d: Diff, i: u64) -> Sides {
+    let line = d.lines[i]
+    let lang: str = if line.file == NONE { "" } else { language(d.files[line.file.to_u64()].path) }
+    let lex = Sides { old: syntax.start(lang), new: syntax.start(lang) }
+    let hunk_line: u64 = if line.hunk == NONE { i } else { line.hunk.to_u64() }
+    let back: u64 = if i >= 2u64 * LEX_BACK { (i / LEX_BACK - 1u64) * LEX_BACK } else { 0u64 }
+    let start: u64 = std.num.max(hunk_line + 1u64, back)
+    let out: Vec<syntax.Span> = []
+    let j: u64 = start
+    while j < i {
+        let row = d.lines[j]
+        match row.kind {
+            .Context | .Added | .Removed => {
+                let raw: view str = Diff.line_text(d, j)
+                let code_view: view str = if row.continued || raw.is_empty() { raw } else { raw[1..] }
+                let code: str = clean_view(code_view)
+                lex.lex(d, j, code, mut out)
+            }
+            _ => ()
+        }
+        j += 1u64
+    }
+    lex
+}
+
+/// Lexes line `i`, whose cleaned text without its sign is `code`, into `out` and moves its side or sides past it.
+pub fn Sides.lex(mut s: Sides, d: Diff, i: u64, code: str, mut out: Vec<syntax.Span>) {
+    out.clear()
+    if s.old.language is .Plain || code.len() > LEX_BYTES { return }
+    let line = d.lines[i]
+    if line.continued || (i + 1u64 < d.lines.len() && d.lines[i + 1u64].continued) { return }
+    match line.kind {
+        .Removed => syntax.lex_line(mut s.old, code, mut out)
+        .Added => syntax.lex_line(mut s.new, code, mut out)
+        .Context => {
+            if s.old == s.new {
+                syntax.lex_line(mut s.old, code, mut out)
+                s.new = s.old
+            } else {
+                syntax.lex_line(mut s.old, code, mut out)
+                syntax.lex_line(mut s.new, code, mut out)
+            }
+        }
+        _ => ()
+    }
+}
+
+/// Marks TypeScript's built-in types as types, as the original does. The lexer calls them keywords.
+priv fn mark_built_in_types(code: str, mut spans: Vec<syntax.Span>) {
+    let types: Vec<str> = ["any", "bigint", "boolean", "never", "number", "object", "string", "symbol", "unknown"]
+    for s in mut spans {
+        if !(s.tone is .Keyword) { continue }
+        // The lexer can put the space after a word in its span.
+        let word: view str = code[s.start..s.end]
+        if types.contains(word.trim_end()) { s.tone = .Type }
+    }
+}
+
+/// The style for one tone, matching the original change preview's syntax colours.
+pub fn tone_style(tone: syntax.Tone, theme: jjevolved.ui.Theme) -> tui.Style {
+    match tone {
+        .Keyword => tui.Style { foreground: theme.change_id, bold: true }
+        .StringLit => tui.Style { foreground: theme.bookmark }
+        .Comment => tui.Style { foreground: theme.muted, italic: true }
+        .Number | .Constant => tui.Style { foreground: theme.number }
+        .Type => tui.Style { foreground: theme.accent }
+        .Function => tui.Style { foreground: theme.commit }
+        .Property => tui.Style { foreground: theme.property }
+        .Operator | .Punctuation => tui.Style { foreground: theme.operator }
+        _ => tui.Style { foreground: theme.text }
+    }
+}

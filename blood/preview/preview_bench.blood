@@ -1,0 +1,73 @@
+/// Times what the preview does with a 12 MB diff of 400 files. Run `blood bench -k preview`.
+namespace jjevolved.preview
+
+const BENCH_FILES: u64 = 400
+const BENCH_LINES: u64 = 750
+
+/// About 12 MB. `changed` adds one line to the middle file, as an edit to the working copy would.
+priv fn bench_text(changed: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(13_000_000)
+    for f in 0..BENCH_FILES {
+        let extra: u64 = if changed && f == BENCH_FILES / 2 { 1 } else { 0 }
+        out.push_str("diff --git a/src/f$f.ts b/src/f$f.ts\nindex 1111111111..2222222222 100644\n--- a/src/f$f.ts\n+++ b/src/f$f.ts\n@@ -1,${BENCH_LINES / 3 * 2} +1,${BENCH_LINES / 3 * 2 + extra} @@\n")
+        if extra > 0 { out.push_str("+const added = true;\n") }
+        for i in 0..BENCH_LINES / 3 {
+            out.push_str(" export function keep$i(a: number) { return a + $i; }\n")
+            out.push_str("-const old$i = "); out.push_str("\"before\"; // comment 漢字\n")
+            out.push_str("+const new$i = "); out.push_str("\"after\"; // comment\n")
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn bench_view() -> PreviewView {
+    let p = PreviewView.new()
+    p.resize(100, 50)
+    p.set_content(parse(bench_text(false)), false)
+    p
+}
+
+pub fn bench_preview_parse(mut b: std.perf.Bencher) -> u64 {
+    let text = bench_text(false)
+    b.set_bytes_per_iter(text.len())
+    let n: u64 = 0
+    while b.step() { n = parse(text.clone()).lines.len() }
+    n
+}
+
+/// A reload with one line added above the top line's place in its file.
+pub fn bench_preview_reload(mut b: std.perf.Bencher) -> u64 {
+    let p = bench_view()
+    let diffs = [parse(bench_text(true)), parse(bench_text(false))]
+    p.top = Top { line: p.diff.lines.len() / 2 + 300 }
+    let n: u64 = 0
+    while b.step() {
+        p.set_content(diffs[n % 2].clone(), true)
+        n += 1
+    }
+    p.top.line
+}
+
+pub fn bench_preview_jump_to_ends(mut b: std.perf.Bencher) -> u64 {
+    let p = bench_view()
+    while b.step() {
+        p.scroll_by(std.i64.MAX)
+        p.scroll_by(std.i64.MIN)
+    }
+    p.top.line
+}
+
+/// One page and the frame that shows it, from the middle of the diff.
+pub fn bench_preview_page_and_draw(mut b: std.perf.Bencher) -> u64 {
+    let p = bench_view()
+    let app = tui.TestApp.new<u32>(100, 50)
+    let theme = jjevolved.ui.Theme.terminal()
+    p.top = Top { line: p.diff.lines.len() / 2 }
+    let n: u64 = 0
+    while b.step() {
+        p.page(if n % 200 < 100 { 1 } else { -1 })
+        app.draw { mut v => p.draw(mut v, theme) }
+        n += 1
+    }
+    p.top.line
+}

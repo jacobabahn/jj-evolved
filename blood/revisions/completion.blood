@@ -1,0 +1,326 @@
+/// Suggestions while a revset is typed. This completes the word at the caret and doesn't parse revsets.
+namespace jjevolved.revisions
+
+/// jj's own functions, as `jj help -k revsets` lists them in 0.47.
+priv const FUNCTIONS: [(str, str); 48] = [
+    ("all()", "all visible commits")
+    ("none()", "no commits")
+    ("root()", "the virtual root commit")
+    ("visible_heads()", "all visible heads")
+    ("working_copies()", "working copies in all workspaces")
+    ("mine()", "commits authored by you")
+    ("merges()", "merge commits")
+    ("forks()", "commits with several children")
+    ("empty()", "commits modifying no files")
+    ("conflicts()", "commits with conflicted files")
+    ("divergent()", "divergent changes")
+    ("signed()", "signed commits")
+    ("parents(x, [depth])", "same as x-")
+    ("children(x, [depth])", "same as x+")
+    ("ancestors(x, [depth])", "same as ::x")
+    ("descendants(x, [depth])", "same as x::")
+    ("first_parent(x, [depth])", "first parents only")
+    ("first_ancestors(x, [depth])", "ancestors via first parents")
+    ("reachable(srcs, domain)", "reachable from srcs within domain")
+    ("connected(x)", "same as x::x")
+    ("heads(x)", "commits in x without descendants in x")
+    ("roots(x)", "commits in x without ancestors in x")
+    ("latest(x, [count])", "latest commits in x")
+    ("fork_point(x)", "common ancestor of x")
+    ("merge_point(x)", "common descendant of x")
+    ("bisect(x)", "midpoint candidates in x")
+    ("exactly(x, count)", "x, failing unless it has count commits")
+    ("present(x)", "x, or none() if it is missing")
+    ("coalesce(revsets...)", "first non-empty revset")
+    ("at_operation(op, x)", "x evaluated at an operation")
+    ("change_id(prefix)", "commits with a change ID prefix")
+    ("commit_id(prefix)", "commits with a commit ID prefix")
+    ("bookmarks([pattern])", "local bookmark targets")
+    ("remote_bookmarks([name_pattern], [[remote=]remote_pattern])", "remote bookmark targets")
+    ("tracked_remote_bookmarks([name_pattern], [[remote=]remote_pattern])", "tracked remote bookmarks")
+    ("untracked_remote_bookmarks([name_pattern], [[remote=]remote_pattern])", "untracked remote bookmarks")
+    ("tags([pattern])", "tag targets")
+    ("remote_tags([name_pattern], [[remote=]remote_pattern])", "remote tag targets")
+    ("description(pattern)", "description matches")
+    ("subject(pattern)", "first line matches")
+    ("author(pattern)", "author name or email matches")
+    ("author_name(pattern)", "author name matches")
+    ("author_email(pattern)", "author email matches")
+    ("author_date(pattern)", "author date matches")
+    ("committer(pattern)", "committer name or email matches")
+    ("committer_date(pattern)", "committer date matches")
+    ("files(expression)", "commits modifying matching paths")
+    ("diff_lines(text, [files])", "diff lines match")
+]
+
+/// How many suggestions show at a time.
+priv const SHOWN: u64 = 4
+/// The widest a suggestion's name gets.
+priv const LABEL_COLS: u64 = 36
+priv const HISTORY_LIMIT: u64 = 50
+
+@derive(Copy, Eq)
+priv enum SuggestionKind { Recent, Name }
+
+/// `text` replaces the bytes `start..end` of what was typed and leaves the caret `caret` bytes into it.
+priv struct Suggestion { kind: SuggestionKind, label: str, detail: str, text: str, start: u64, end: u64, caret: u64 }
+
+/// What can complete the revset being typed, and which suggestion was taken last.
+pub struct Completions {
+    pub bookmarks: Vec<jjevolved.model.Bookmark> = []
+    pub symbols: jjevolved.model.RevsetSymbols
+    /// Revsets applied before, the latest first.
+    pub recent: Vec<str> = []
+    /// What the field held when it opened. While it still does, recent revsets are all there is to suggest.
+    priv opened: str
+    priv items: Vec<Suggestion> = []
+    priv at: Option<u64> = .None
+    /// What was typed when `items` were worked out. Every suggestion completes this, not the one taken before it.
+    priv typed: str = ""
+    /// The field's text and caret after a suggestion was taken.
+    priv taken: Option<(str, u64)> = .None
+}
+
+/// For a field that opens with `opened` in it. Set the public fields when they are known and call `refresh`.
+pub fn Completions.new(opened: str, recent: Vec<str>) -> Completions {
+    let c = Completions { symbols: jjevolved.model.RevsetSymbols { tags: [], aliases: [] }, opened: opened.clone(), recent: recent.clone() }
+    c.refresh(opened, opened.len())
+    c
+}
+
+/// Follows the field after a key. The suggestion just taken doesn't count as typing.
+pub fn Completions.update(mut c: Completions, text: str, caret: u64) {
+    if c.taken is .Some((was, at)) && was == text && at == caret { return }
+    c.refresh(text, caret)
+}
+
+/// Works the suggestions out again.
+pub fn Completions.refresh(mut c: Completions, text: str, caret: u64) {
+    c.taken = .None
+    c.at = .None
+    c.typed = text.clone()
+    let is_untouched = text == c.opened
+    let items: Vec<Suggestion> = []
+    let start_of = text.trim()
+    for entry in c.recent {
+        if entry == start_of || !is_untouched && !entry.starts_with(start_of) { continue }
+        items.push(Suggestion {
+            kind: .Recent, label: entry.clone(), detail: "recent", text: entry.clone(), start: 0, end: text.len(), caret: entry.len()
+        })
+    }
+    if !is_untouched || items.is_empty() { word_suggestions(mut items, text, caret, c.bookmarks, c.symbols) }
+    c.items = items
+}
+
+/// Whether a suggestion was taken and not changed since.
+pub fn Completions.is_taken(c: Completions) -> bool { c.at is .Some(_) }
+
+/// Takes the next suggestion, or the one before, going round. The field's new text and caret, or none without any.
+pub fn Completions.next(mut c: Completions, is_backwards: bool) -> Option<(str, u64)> {
+    let n = c.items.len()
+    if n == 0 { return .None }
+    let at = match c.at {
+        .Some(at) => if is_backwards { (at + n - 1) % n } else { (at + 1) % n }
+        .None => if is_backwards { n - 1 } else { 0 }
+    }
+    c.at = .Some(at)
+    let item = c.items[at]
+    let text = "${c.typed[0..item.start]}${item.text}${c.typed[item.end..]}"
+    let caret = item.start + item.caret
+    c.taken = .Some((text.clone(), caret))
+    .Some((text, caret))
+}
+
+/// Draws up to four suggestions and how many there are, on five rows.
+pub fn Completions.draw<Msg>(c: Completions, mut v: tui.View<Msg>, theme: jjevolved.ui.Theme, width: u16) {
+    let n = c.items.len()
+    if n == 0 {
+        v.text("No suggestions", width: .fixed(width), height: .fixed(1), foreground: theme.muted)
+        return
+    }
+    let method = v.width_method
+    let first = if c.at is .Some(at) { std.u64.saturating_sub(at, SHOWN - 1) } else { 0 }
+    let last = std.num.min(n, first + SHOWN)
+    let cols: u64 = 0
+    for i in first..last { cols = std.num.max(cols, ui.tokens.str_width_with(jjevolved.ui.clean(c.items[i].label), method)) }
+    cols = std.num.min(cols, LABEL_COLS)
+    let is_recent = true
+    for item in c.items { if item.kind != SuggestionKind.Recent { is_recent = false } }
+    for i in first..last {
+        let label = ui.tokens.fit(jjevolved.ui.clean(c.items[i].label), cols, ui.tokens.Cut.Right)
+        let from = v.decl.spans.len()
+        let row = v.open_rich(width: .fixed(width), height: .fixed(1))
+        v.span("${if c.at == .Some(i) { ">" } else { " " }} ${jjevolved.ui.pad_to(label, cols, method)}  ", foreground: theme.text)
+        v.span(jjevolved.ui.clean(c.items[i].detail), foreground: theme.muted)
+        jjevolved.ui.cut_spans(mut v, from, width)
+        v.end_rich(move row)
+    }
+    let what = if is_recent { "recent revset" } else { "suggestion" }
+    v.text("$n $what${if n == 1 { "" } else { "s" }}", width: .fixed(width), height: .fixed(1), foreground: theme.muted)
+}
+
+/// `recent` with `revset` moved or added to the front. An empty one, which stands for the default, isn't recorded.
+pub fn record_revset(recent: Vec<str>, revset: str) -> Vec<str> {
+    let applied = revset.trim()
+    if applied.is_empty() { return recent.clone() }
+    let out: Vec<str> = [applied.clone()]
+    for entry in recent { if entry != applied && out.len() < HISTORY_LIMIT { out.push(entry.clone()) } }
+    out
+}
+
+/// Whether the character at `i` separates words. A single dot is part of a name; two are the range operator.
+priv fn is_break(s: str, i: u64) -> bool {
+    let b: [u8] = s
+    let c = b[i]
+    if c == '.' { return i > 0 && b[i - 1] == '.' || i + 1 < b.len() && b[i + 1] == '.' }
+    c == ' ' || c >= 9 && c <= 13 || c == '(' || c == ')' || c == ':' || c == ',' || c == '|' || c == '&' || c == '~'
+        || c == '+' || c == '*' || c == '=' || c == '<' || c == '>'
+}
+
+/// The word the caret is in or at the end of. Quoted text is part of its word, with whatever it contains.
+priv fn word_at(s: str, caret: u64) -> (u64, u64) {
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len() {
+        if is_break(s, i) {
+            i += 1
+            continue
+        }
+        let from = i
+        let quote: u8 = 0
+        while i < b.len() {
+            let c = b[i]
+            if quote != 0 {
+                if c == '\\' && quote == '"' {
+                    i += 2
+                    continue
+                }
+                if c == quote { quote = 0 }
+            } else if c == '"' || c == '\'' {
+                quote = c
+            } else if is_break(s, i) {
+                break
+            }
+            i += 1
+        }
+        i = std.num.min(i, b.len())
+        if from <= caret && caret <= i { return (from, i) }
+    }
+    (caret, caret)
+}
+
+/// `prefix` as the name it stands for, without its quotes, also when the last quote isn't closed yet.
+priv fn unquoted(prefix: str) -> str {
+    let b: [u8] = prefix
+    let out: str = ""
+    let i: u64 = 0
+    let plain: u64 = 0
+    while i < b.len() {
+        let quote = b[i]
+        if quote != '"' && quote != '\'' {
+            i += 1
+            continue
+        }
+        out.push(prefix[plain..i])
+        let start = i + 1
+        i = start
+        while i < b.len() && b[i] != quote {
+            // A backslash at the very end escapes nothing yet.
+            i += if b[i] == '\\' && quote == '"' && i + 1 < b.len() { 2 } else { 1 }
+        }
+        i = std.num.min(i, b.len())
+        let inside = prefix[start..i].clone()
+        out.push(if quote == '"' { std.json.decode<str>("\"$inside\"") catch { std.json.Bad { .. } => inside.clone() } } else { inside.clone() })
+        if i < b.len() { i += 1 }
+        plain = i
+    }
+    out.push(prefix[plain..])
+    out
+}
+
+/// `name` as a revset has it. All but plain words are quoted, since "-" and "/" at the end mean something else.
+priv fn quoted_symbol(name: str) -> str {
+    let b: [u8] = name
+    let is_plain = !name.is_empty() && !(b[0] >= '0' && b[0] <= '9')
+    for c in b {
+        if !(c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9') { is_plain = false }
+    }
+    if is_plain { name.clone() } else { std.json.encode<str>(name) }
+}
+
+/// Adds what completes the word at the caret, sorted by name.
+priv fn word_suggestions(
+    mut out: Vec<Suggestion>, text: str, caret: u64, bookmarks: Vec<jjevolved.model.Bookmark>, symbols: jjevolved.model.RevsetSymbols,
+) {
+    let (start, end) = word_at(text, caret)
+    let prefix = text[start..caret].clone()
+    let name_prefix = unquoted(prefix)
+    let has_call = end < text.len() && text.byte(end) == '('
+    let found: Vec<Suggestion> = []
+    let seen: Set<str> = Set.new()
+    for b in bookmarks {
+        // One deleted here but still on a remote names nothing.
+        if b.targets.is_empty() { continue }
+        let is_remote = !b.remote.is_empty()
+        add_suggestion(mut found, mut seen, prefix, name_prefix, start, end
+            if is_remote { "${b.name}@${b.remote}" } else { b.name.clone() }
+            if is_remote { "remote bookmark" } else { "bookmark" }
+            if is_remote { "${quoted_symbol(b.name)}@${quoted_symbol(b.remote)}" } else { quoted_symbol(b.name) }, false)
+    }
+    for tag in symbols.tags { add_suggestion(mut found, mut seen, prefix, name_prefix, start, end, tag, "tag", quoted_symbol(tag), false) }
+    if !prefix.contains("\"") && !prefix.contains("'") && !prefix.contains("@") {
+        for a in symbols.aliases {
+            let words: Vec<str> = []
+            for word in a.definition.replace("\n", " ").replace("\t", " ").split(" ") { if !word.is_empty() { words.push(word.clone()) } }
+            add_call(mut found, mut seen, prefix, name_prefix, start, end, a.name, "alias: ${std.text.join(words, " ")}", has_call)
+        }
+        for (signature, summary) in FUNCTIONS {
+            add_call(mut found, mut seen, prefix, name_prefix, start, end, signature, summary, has_call)
+        }
+    }
+    // The place at the end keeps equal names in the order they were found.
+    let order: Vec<(str, u64)> = []
+    for i in 0..found.len() { order.push(("${sort_key(found[i].label)}\u{0}${1_000_000 + i}", i)) }
+    order.sort_by(|a, b| std.text.cmp(a.0, b.0))
+    for (_, i) in order { out.push(found[i].clone()) }
+}
+
+/// Adds a function, or an alias, with or without parameters. The caret goes between the parentheses when it takes any. A
+/// call that is there already keeps its own.
+priv fn add_call(
+    mut out: Vec<Suggestion>, mut seen: Set<str>, prefix: str, name_prefix: str, start: u64, end: u64, signature: str, detail: str
+    has_call: bool,
+) {
+    let name = signature[0..signature.find("(") ?? signature.len()].clone()
+    let is_call = name.len() < signature.len() && !has_call
+    add_suggestion(mut out, mut seen, prefix, name_prefix, start, end, signature, detail
+        if is_call { "$name()" } else { name.clone() }, is_call && !signature.ends_with("()"))
+}
+
+/// Adds a suggestion that completes the word, unless its text is offered already.
+priv fn add_suggestion(
+    mut out: Vec<Suggestion>, mut seen: Set<str>, prefix: str, name_prefix: str, start: u64, end: u64, label: str, detail: str, text: str
+    has_caret_inside: bool,
+) {
+    if !label.starts_with(name_prefix) && !text.starts_with(prefix) { return }
+    if !seen.insert(text.clone()) { return }
+    out.push(Suggestion {
+        kind: .Name, label: label.clone(), detail: detail.clone(), text: text.clone(), start, end
+        caret: if has_caret_inside { text.len() - 1 } else { text.len() }
+    })
+}
+
+/// Text that sorts names as the original does: punctuation, digits, then letters whatever their case, lower case first
+/// between equals.
+priv fn sort_key(label: str) -> str {
+    let marks = " _-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$"
+    let out: str = ""
+    for c: u32 in jjevolved.ui.lower(label).chars() {
+        let place = marks.find(std.text.from_scalar(c)) ?? marks.len()
+        // Below "0", so that they come before digits and letters. There are fewer than 47 of them.
+        out.push_scalar(if place < marks.len() { (place + 1).to_u32() } else { c })
+    }
+    out.push_scalar(0)
+    for c: u32 in label.chars() { out.push_scalar(if c >= 'A' && c <= 'Z' { 2 } else { 1 }) }
+    out
+}

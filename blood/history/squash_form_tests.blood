@@ -1,0 +1,364 @@
+namespace jjevolved.history
+
+priv fn form_revision(id: str, description: str) -> jjevolved.model.Revision {
+    jjevolved.model.Revision {
+        commit_id: "c$id", change_id: "${id}kkkkkkkkkk", change_prefix: id.clone(), description: description.clone(), author: "", bookmarks: "", tags: ""
+        parents: [], is_working_copy: false, has_conflict: false
+    }
+}
+
+priv fn form_open(files: Vec<str>) -> SquashForm {
+    let f = SquashForm.new(form_revision("s", "source"), files)
+    f.width_method = tui.TestApp.new<i32>(1, 1).rt.caps.width_method
+    f.resize(60, 16)
+    f
+}
+
+/// The revisions the form can choose among: the source, one with the given description, and another.
+priv fn form_revisions(description: str) -> Vec<jjevolved.model.Revision> {
+    [form_revision("s", "source"), form_revision("d", description), form_revision("e", "other")]
+}
+
+/// Chooses the row `at` of the destinations, and gives what the form asks for next.
+priv fn form_pick(mut f: SquashForm, description: str, at: u64) -> FormAction {
+    f.field = 0
+    let asked = f.on_key(terminal.KEY_ENTER, 0)
+    assert asked is .LoadDestinations { .. }
+    f.set_destinations(f.request, form_revisions(description), [])
+    for _ in 0..at { let _ = f.on_key(terminal.KEY_DOWN, 0) }
+    f.on_key(terminal.KEY_ENTER, 0)
+}
+
+priv fn form_squash(a: FormAction) -> jjevolved.model.Squash {
+    if a is .Prepare { squash, .. } { return squash.clone() }
+    // The form didn't ask for a preview: no test expects this.
+    jjevolved.model.Squash { revision: form_revision("", ""), destination: form_revision("", ""), files: ["no preview"], description: .Some("no preview") }
+}
+
+priv fn form_prepared(squash: jjevolved.model.Squash) -> jjevolved.model.PreparedMutation {
+    jjevolved.model.PreparedMutation { action: .Squash { squash: squash.clone() }, operation_id: "op", summary: "Squash it", trees: .None }
+}
+
+/// A form with a destination of this description, and the editor open on it.
+priv fn form_editing(description: str) -> SquashForm {
+    let f = form_open([])
+    let _ = form_pick(mut f, description, 0)
+    f.field = 2
+    let _ = f.on_key(terminal.KEY_ENTER, 0)
+    f
+}
+
+priv fn form_type(mut f: SquashForm, text: str) { for c: u32 in text.chars() { let _ = f.on_key(c, 0) } }
+
+priv fn form_save(mut f: SquashForm) -> Option<str> { form_squash(f.on_key('s', terminal.MOD_CTRL)).description }
+
+priv fn form_typing(f: SquashForm) -> bool { f.is_editing() || f.search.is_some() }
+
+priv fn form_rows(f: SquashForm) -> Vec<str> {
+    let app = tui.TestApp.new<i32>(f.width, f.height)
+    let theme = jjevolved.ui.Theme.terminal()
+    app.draw { mut v => f.draw(mut v, theme) }
+    let out: Vec<str> = []
+    for i in 0..f.height.to_u64() { out.push(app.row(i)) }
+    out
+}
+
+/// Descriptions whose shown text isn't what jj has stored, and a plain one.
+const FORM_ODD: Vec<str> = ["plain", "", "a\tb\n", "x\u{1b}[31my\n\nbody\n", "two\n\n\n", "\u{202e}rtl\u{202c}", "\u{feff}👩\u{200d}👧 می\u{200c}خ\u{200f}\n"]
+
+test "SquashForm keeps the stored description while it is unedited" {
+    for text in FORM_ODD {
+        let f = form_open([])
+        assert form_squash(form_pick(mut f, text, 0)).description == .None
+        let opened = form_editing(text)
+        assert form_save(mut opened) == .None
+    }
+}
+
+test "SquashForm keeps the stored description when an edit was put back" {
+    for text in FORM_ODD {
+        let typed = form_editing(text)
+        form_type(mut typed, "xy")
+        for _ in 0..2 { let _ = typed.on_key(terminal.KEY_BACKSPACE, 0) }
+        assert form_save(mut typed) == .None
+        let undone = form_editing(text)
+        form_type(mut undone, "x")
+        let _ = undone.on_key('-', terminal.MOD_CTRL)
+        assert form_save(mut undone) == .None
+        // Kept as an edit first, then opened again and put back.
+        let again = form_editing(text)
+        form_type(mut again, "x")
+        assert form_save(mut again) != .None
+        let _ = again.on_key(terminal.KEY_ENTER, 0)
+        let _ = again.on_key(terminal.KEY_BACKSPACE, 0)
+        assert form_save(mut again) == .None
+    }
+}
+
+test "SquashForm passes on an edited description, also an emptied one" {
+    let f = form_editing("one\n")
+    form_type(mut f, "!")
+    assert form_save(mut f) == .Some("one!")
+    assert form_rows(f)[2] == "   Description: one!" || form_rows(f)[2] == " ▶ Description: one!"
+    let _ = f.on_key(terminal.KEY_ENTER, 0)
+    let _ = f.on_key('u', terminal.MOD_CTRL)
+    assert form_save(mut f) == .Some("")
+    assert form_rows(f)[2].contains("(empty)")
+    let _ = f.on_key(terminal.KEY_ENTER, 0)
+    let dropped = f.on_key('d', terminal.MOD_CTRL)
+    assert form_squash(dropped).description == .None
+    assert form_rows(f)[2].contains("Keep destination description")
+}
+
+test "SquashForm takes a description that differs only in invisible characters for an edited one" {
+    for mark in ["\u{200d}", "\u{200c}", "\u{200e}", "\u{200f}", "\u{202a}", "\u{202b}", "\u{202c}", "\u{202d}", "\u{202e}", "\u{2066}", "\u{2067}", "\u{2068}", "\u{2069}", "\u{feff}"] {
+        let typed = form_editing("one\n")
+        form_type(mut typed, mark)
+        assert form_save(mut typed) == .Some("one$mark")
+        let pasted = form_editing("one\n")
+        let _ = pasted.paste(mark)
+        assert form_save(mut pasted) == .Some("one$mark")
+        // And with it in the destination, a text without it is another one.
+        let removed = form_editing("one$mark")
+        let _ = removed.on_key(terminal.KEY_BACKSPACE, 0)
+        form_type(mut removed, "e")
+        assert form_save(mut removed) == .Some("one")
+    }
+}
+
+test "SquashForm asks once before Esc drops an edited description" {
+    let f = form_editing("one")
+    form_type(mut f, "!")
+    let _ = f.on_key(terminal.KEY_ESCAPE, 0)
+    assert f.is_error && form_typing(f)
+    form_type(mut f, "?")
+    assert f.message == "" && form_typing(f)
+    let _ = f.on_key(terminal.KEY_ESCAPE, 0)
+    let _ = f.on_key(terminal.KEY_ESCAPE, 0)
+    assert !form_typing(f)
+    assert form_squash(f.on_key('p', 0)).description == .None
+}
+
+test "SquashForm keeps an edit for another destination, unless it is that one's text" {
+    let f = form_editing("one")
+    form_type(mut f, "!")
+    assert form_save(mut f) == .Some("one!")
+    assert form_squash(form_pick(mut f, "one", 1)).description == .Some("one!")
+    assert form_squash(form_pick(mut f, "one!\n", 0)).description == .None
+}
+
+test "SquashForm needs a destination, which is never the source" {
+    let f = form_open([])
+    f.field = 3
+    let none = f.on_key(terminal.KEY_ENTER, 0)
+    assert none is .None
+    assert f.message == "Choose a destination first."
+    f.field = 0
+    let _ = f.on_key(terminal.KEY_ENTER, 0)
+    f.set_destinations(f.request, form_revisions("dest"), [])
+    assert f.message == "2 destinations"
+    assert form_rows(f)[0] == " ▶ dkkkkkkk dest" && form_rows(f)[1] == "   ekkkkkkk other" && form_rows(f)[2] == ""
+}
+
+test "SquashForm chooses files by exact path and shows them safely" {
+    let f = form_open(["b\u{1b}.txt", "gone"])
+    let _ = form_pick(mut f, "dest", 0)
+    f.field = 1
+    let _ = f.on_key(terminal.KEY_ENTER, 0)
+    f.set_files(f.request, [
+        jjevolved.model.ChangedFile { path: "a.txt", status: .Added }, jjevolved.model.ChangedFile { path: "b\u{1b}.txt", status: .Modified }
+    ])
+    let rows = form_rows(f)
+    assert rows[0] == " ▶ Use all files" && rows[1] == "   Use 1 selected file" && rows[2] == "   [ ] a.txt"
+    assert rows[3].starts_with("   [x] \"b") && !rows[3].contains("\u{1b}")
+    let _ = f.on_key('j', 0)
+    assert form_squash(f.on_key(terminal.KEY_ENTER, 0)).files == ["b\u{1b}.txt"]
+    let _ = f.on_key(terminal.KEY_ENTER, 0)
+    f.set_files(f.request, [jjevolved.model.ChangedFile { path: "a.txt", status: .Added }])
+    let _ = f.on_key('j', 0)
+    let _ = f.on_key(terminal.KEY_ENTER, 0)
+    assert f.message == "Select a file or choose Use all files."
+    let _ = f.on_key('k', 0)
+    assert form_squash(f.on_key(terminal.KEY_ENTER, 0)).files.is_empty()
+}
+
+test "SquashForm applies what was reviewed, once, and nothing else" {
+    let f = form_open([])
+    let squash = form_squash(form_pick(mut f, "dest", 0))
+    f.field = 3
+    let early = f.on_key(terminal.KEY_ENTER, 0)
+    assert early is .None
+    let stale = f.request
+    let again = f.on_key('p', 0)
+    f.set_prepared(stale, form_prepared(squash))
+    let late = f.on_key(terminal.KEY_ENTER, 0)
+    assert late is .None
+    f.set_prepared(f.request, form_prepared(form_squash(again)))
+    assert form_rows(f)[5] == "Squash it"
+    let applied = f.on_key(terminal.KEY_ENTER, 0)
+    assert applied is .Apply { .. } && f.is_applying()
+    let twice = f.on_key(terminal.KEY_ENTER, 0)
+    assert twice is .None
+    f.report("It failed.", true)
+    let after = f.on_key(terminal.KEY_ENTER, 0)
+    assert after is .Prepare { .. }
+}
+
+test "SquashForm doesn't apply a review there is no room to show" {
+    let f = form_open([])
+    let squash = form_squash(form_pick(mut f, "dest", 0))
+    f.set_prepared(f.request, form_prepared(squash))
+    f.resize(60, 5)
+    f.field = 3
+    let hidden = f.on_key(terminal.KEY_ENTER, 0)
+    assert hidden is .None && f.is_error
+    f.resize(60, 6)
+    let shown = f.on_key(terminal.KEY_ENTER, 0)
+    assert shown is .Apply { .. }
+}
+
+test "SquashForm searches by text and lets jj name a revision" {
+    let f = form_open([])
+    let _ = f.on_key(terminal.KEY_UP, 0)
+    let _ = f.on_key(terminal.KEY_DOWN, 0)
+    let _ = f.on_key(terminal.KEY_ENTER, 0)
+    f.set_destinations(f.request, form_revisions("dest"), [])
+    let _ = f.on_key('/', 0)
+    assert form_typing(f)
+    form_type(mut f, "oth")
+    assert f.message == "1 destination"
+    // Enter waits for jj, which names another one.
+    let waits = f.on_key(terminal.KEY_ENTER, 0)
+    assert waits is .None
+    let named = f.set_resolution(f.request, .One { revision: form_revision("z", "named") })
+    assert form_squash(named).destination.commit_id == "cz"
+    let _ = f.on_key(terminal.KEY_ENTER, 0)
+    f.set_destinations(f.request, form_revisions("dest"), [])
+    let _ = f.on_key('/', 0)
+    let asked = f.paste("s")
+    assert asked is .Resolve { .. }
+    let _ = f.set_resolution(f.request, .One { revision: form_revision("s", "source") })
+    assert f.message.starts_with("That is the change being moved.")
+    let _ = f.paste("qqq")
+    let _ = f.set_resolution(f.request, .Several { count: 3, has_more: true })
+    assert f.message.starts_with("Resolves to 3+ revisions") && f.is_error
+    let _ = f.on_key(terminal.KEY_ESCAPE, 0)
+    assert !form_typing(f) && f.message == "2 destinations"
+    let _ = f.on_key(terminal.KEY_ESCAPE, 0)
+    let closed = f.on_key(terminal.KEY_ESCAPE, 0)
+    assert closed is .Close
+}
+
+test "SquashForm drops answers it no longer waits for" {
+    let f = form_open([])
+    let _ = f.on_key(terminal.KEY_ENTER, 0)
+    let old = f.request
+    f.fail(old, "jj failed")
+    assert f.message == "jj failed" && f.is_error
+    f.set_destinations(old, form_revisions("dest"), [])
+    f.fail(old, "again")
+    assert f.message == "jj failed" && form_rows(f)[0].contains("Choose a revision")
+}
+
+/// Whether the two would do the same.
+priv fn form_same(a: jjevolved.model.Squash, b: jjevolved.model.Squash) -> bool {
+    a.destination.commit_id == b.destination.commit_id && a.files == b.files && a.description == b.description
+}
+
+test "SquashForm never applies anything but the latest choices, whatever the keys and answers" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let f = form_open([])
+    let codes: Vec<u32> = [
+        terminal.KEY_ENTER, terminal.KEY_ENTER, terminal.KEY_ENTER, terminal.KEY_DOWN, terminal.KEY_UP, terminal.KEY_TAB
+        terminal.KEY_BACKSPACE, terminal.KEY_PAGE_DOWN, 'j', 'k', 'p', '/', 'o', 's', 'd'
+    ]
+    let asked: Vec<FormAction> = []
+    let wrong: u64 = 0
+    let applied: u64 = 0
+    let step: u64 = 0
+    // Chance alone may take longer to apply something.
+    while step < 3000 || applied == 0 && step < 30_000 {
+        step += 1
+        let action: FormAction = .None
+        if rng.below(2) == 0 && !asked.is_empty() {
+            // Any earlier request can be answered at any time, more than once.
+            match asked[if rng.below(2) == 0 { asked.len() - 1 } else { rng.below(asked.len()) }] {
+                .LoadDestinations { request } => f.set_destinations(request, form_revisions("d\te\n"), [])
+                .LoadFiles { request, .. } => f.set_files(request, [jjevolved.model.ChangedFile { path: "a", status: .Added }, jjevolved.model.ChangedFile { path: "b", status: .Added }])
+                .Resolve { request, .. } => action = f.set_resolution(request, .One { revision: form_revision("z", "named") })
+                .Prepare { request, squash } => f.set_prepared(request, form_prepared(squash))
+                _ => {}
+            }
+        } else {
+            // Left to chance, the form would hardly ever get as far as applying.
+            if f.step is .Fields && rng.below(3) == 0 { f.field = rng.below(4) }
+            let code = if rng.below(40) == 0 { terminal.KEY_ESCAPE } else { codes[rng.below(codes.len())] }
+            action = f.on_key(code, if rng.below(6) == 0 { terminal.MOD_CTRL } else { 0 })
+        }
+        if rng.below(30) == 0 { f.resize((rng.below(70) + 1).to_u16(), rng.below(18).to_u16()) }
+        if action is .Prepare { squash, .. } { if squash.description == .Some(shown_description(squash.destination.description)) { wrong += 1 } }
+        if action is .Apply { prepared } {
+            applied += 1
+            if prepared.action is .Squash { squash } {
+                if f.squash() is .Some(now) { if !form_same(squash, now) { wrong += 1 } } else { wrong += 1 }
+            }
+            f.report("", false)
+        }
+        if action is .Close {
+            f = form_open([])
+            asked.clear()
+        } else if !(action is .None) && !(action is .Apply { .. }) {
+            asked.push(move action)
+        }
+        let _ = form_rows(f)
+    }
+    assert wrong == 0 && applied > 0
+}
+
+/// Runs jj in a test repository as nobody in particular.
+priv fn form_jj(root: str, args: [str]) -> str needs { std.sys.Process } {
+    let all: Vec<str> = ["--config", "user.name=Test", "--config", "user.email=test@example.com"]
+    for a in args { all.push(a.clone()) }
+    let ran = std.sys.Process.run(std.sys.Command { program: "jj", args: all, cwd: root.clone(), stdout: .Capture, stderr: .Capture, timeout_ns: 60_000_000_000 }) ?? return "jj didn't run"
+    std.text.from_utf8_lossy(ran.stdout)
+}
+
+test "a squash whose description was edited and put back leaves the stored one byte for byte" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let _ = form_jj(dir.path(), ["git", "init", "repo"])
+        let root = "${dir.path()}/repo"
+        let stored = "base\n\n\ta tab, \u{1b}[31m and  two spaces \n"
+        let _ = form_jj(root, ["describe", "--message=$stored"])
+        let _ = form_jj(root, ["new", "-m", "work"])
+        std.sys.write_text("$root/a", "a\n")?
+        std.sys.write_text("$root/b", "b\n")?
+        let _ = form_jj(root, ["status"])
+        let template = ["log", "--no-graph", "-r", "@-", "-T", "json(description)"]
+        let before = form_jj(root, template)
+        assert before.contains("a tab")
+
+        let revisions = jjevolved.repository.snapshot(root, "@ | @-", true, 5)?.revisions
+        assert revisions[1].description != stored
+        let f = SquashForm.new(revisions[0], ["a"])
+        f.resize(80, 20)
+        let _ = f.on_key(terminal.KEY_ENTER, 0)
+        f.set_destinations(f.request, revisions, [])
+        let _ = f.on_key(terminal.KEY_ENTER, 0)
+        f.field = 2
+        let _ = f.on_key(terminal.KEY_ENTER, 0)
+        form_type(mut f, "x")
+        let _ = f.on_key(terminal.KEY_BACKSPACE, 0)
+        let squash = form_squash(f.on_key('s', terminal.MOD_CTRL))
+        let h = jjevolved.repository.Helper.open(root)
+        defer jjevolved.repository.Helper.release(move h)
+        f.set_prepared(f.request, jjevolved.repository.prepare(h, .Squash { squash })?)
+        f.field = 3
+        let ready = f.on_key(terminal.KEY_ENTER, 0)
+        assert ready is .Apply { .. }
+        if ready is .Apply { prepared } { let _ = jjevolved.repository.apply(root, prepared, { => false })? }
+        assert form_jj(root, template) == before
+        assert form_jj(root, ["file", "list", "-r", "@-"]) == "a\n"
+    }
+}

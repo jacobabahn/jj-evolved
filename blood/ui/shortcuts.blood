@@ -1,0 +1,67 @@
+namespace jjevolved.ui
+
+/// One key and what it does, for the shortcut bar.
+pub struct Shortcut { pub keys: str, pub label: str }
+
+/// Shortcuts in priority order. Those on the left that don't fit are dropped from the end; the right ones stay.
+pub struct ShortcutLine {
+    pub left: Vec<Shortcut>
+    pub right: Vec<Shortcut> = []
+}
+
+priv fn shortcut_width(item: Shortcut, method: ui.tokens.WidthMethod) -> u64 {
+    ui.tokens.str_width_with("${item.keys} ${item.label}", method)
+}
+
+priv fn shortcut_span(items: Vec<Shortcut>, method: ui.tokens.WidthMethod) -> u64 {
+    let total = 0u64
+    let count = 0u64
+    for item in items {
+        if count > 0 { total += 2 }
+        total += shortcut_width(item, method)
+        count += 1
+    }
+    total
+}
+
+priv fn draw_shortcut_pairs<Msg>(mut v: tui.View<Msg>, items: Vec<Shortcut>, count: u64, theme: Theme) {
+    for i in 0..count {
+        if i > 0 { v.span("  ", foreground: theme.muted) }
+        v.span(items[i].keys, foreground: theme.accent, bold: true)
+        v.span(" ${items[i].label}", foreground: theme.muted)
+    }
+}
+
+/// Draws one row per line, `width` columns wide.
+pub fn draw_shortcuts<Msg>(mut v: tui.View<Msg>, lines: Vec<ShortcutLine>, theme: Theme, width: u16) {
+    let method = v.width_method
+    let max_cols = width.to_u64()
+    for line in lines {
+        let right_len = line.right.len()
+        let right_span = if right_len > 0 { shortcut_span(line.right, method) } else { 0u64 }
+        let pinned = if right_len > 0 { right_span + 2 } else { 0u64 }
+        let shown_count = 0u64
+        let shown_span = 0u64
+        for i in 0..line.left.len() {
+            let w = shortcut_width(line.left[i], method)
+            let next_span = shown_span + w + (if shown_count > 0 { 2 } else { 0 })
+            if next_span + pinned <= max_cols {
+                shown_span = next_span
+                shown_count += 1
+            } else {
+                break
+            }
+        }
+        let left_end = shown_span
+        v.rich(width: .fixed(width), height: .fixed(1), foreground: theme.muted) { v =>
+            draw_shortcut_pairs(mut v, line.left, shown_count, theme)
+            if right_len > 0 {
+                let min_pad = if shown_count > 0 { 2 } else { 0 }
+                let natural = if max_cols >= left_end + right_span { max_cols - left_end - right_span } else { 0 }
+                let pad = if natural > min_pad { natural } else { min_pad }
+                if pad > 0 { v.span(std.text.repeat(" ", pad), foreground: theme.muted) }
+                draw_shortcut_pairs(mut v, line.right, right_len, theme)
+            }
+        }
+    }
+}

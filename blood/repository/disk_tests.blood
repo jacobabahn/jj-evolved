@@ -1,0 +1,290 @@
+namespace jjevolved.repository
+
+/// Everything in `d`, a line for each entry.
+priv fn disk_text(d: jjevolved.model.DiskChanges) -> str {
+    let lines: Vec<str> = []
+    if d.is_snapshot { lines.push("snapshot") }
+    if d.other_workspace is .Some(name) { lines.push("of $name") }
+    for p in d.deleted { lines.push("deleted $p") }
+    for p in d.reverted { lines.push("reverted $p") }
+    for p in d.restored { lines.push("restored $p") }
+    std.text.join(lines, "\n")
+}
+
+/// Every file with its content, every operation, and what Git shows: what a preview must leave alone. jj also keeps the
+/// commits of a preview in Git, unreferenced but for its own refs/jj/keep, which show nowhere.
+priv fn state_of(root: str) -> str needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError, std.sys.IoError } {
+    let cmd = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "find . '(' -path ./.jj -o -path ./.git ')' -prune -o -type f -printf '%p %m %T@ ' -exec cat {} \\;; od -c .jj/working_copy/checkout; if [ -d .git ]; then cat .git/HEAD; od -c .git/index; git for-each-ref | grep -v refs/jj/keep/; fi; true")
+    std.sys.in_dir(mut cmd, root)
+    let files = std.sys.Process.run_status(cmd)?
+    assert files.status is .Code { code } && code == 0
+    "${files.stdout}\n${jj(root, ["--ignore-working-copy", "op", "log", "--no-graph", "-T", "id ++ \"\\n\""])?}"
+}
+
+/// A repository whose working copy is a new change on top of files `edited`, `gone` and `old name`.
+priv fn make_files(dir: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { jjevolved.model.JjError, std.sys.IoError } {
+    jj(dir, ["git", "init", "repo"])?
+    let root = "$dir/repo"
+    std.sys.write_text("$root/edited", "one\n")?
+    std.sys.write_text("$root/gone", "gone\n")?
+    std.sys.write_text("$root/old name", "a longer text\nthat jj can\nrecognise elsewhere\n")?
+    jj(root, ["describe", "-m", "base"])?
+    jj(root, ["new", "-m", "work"])?
+    root
+}
+
+/// The review of undoing the latest operation, checked to leave everything alone.
+priv fn review_undo(root: str) -> jjevolved.model.PreparedMutation needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError, std.sys.IoError } {
+    let h = helper_with(root, real_helper(), IDLE_NS)
+    defer Helper.release(move h)
+    let operation = latest_operation(root)?
+    // Preparing starts with this, as every jj command would. It notes the latest operation in the workspace's own records.
+    jj(root, ["status"])?
+    let before = state_of(root)?
+    let p = prepare(h, .Undo { operation })?
+    assert state_of(root)? == before
+    p
+}
+
+test "undoing a snapshot lists the edits it takes off the disk, and applying does just that" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = make_files(dir.path())?
+        std.sys.write_text("$root/edited", "two\n")?
+        std.sys.Fs.remove("$root/gone")?
+        std.sys.write_text("$root/new file", "new\n")?
+        std.sys.write_text("$root/x\nA \u{1b}[31mfake", "odd\n")?
+        std.sys.Fs.rename("$root/old name", "$root/renamed")?
+        jj(root, ["status"])?
+        let p = review_undo(root)?
+        let d = p.disk.clone()
+        d.deleted.sort()
+        d.restored.sort()
+        assert disk_text(d) == "snapshot\ndeleted \"x\\nA \\u001b[31mfake\"\ndeleted new file\ndeleted renamed\nreverted edited\nrestored gone\nrestored old name"
+        assert p.summary.starts_with("Undo this exact operation by applying its inverse:\n\n")
+
+        assert apply_outcome(root, p) == "done"
+        assert std.sys.Fs.read_text("$root/edited")? == "one\n"
+        assert std.sys.Fs.read_text("$root/gone")? == "gone\n"
+        assert std.sys.Fs.exists("$root/old name")?
+        for path in ["new file", "renamed", "x\nA \u{1b}[31mfake"] { assert !std.sys.Fs.exists("$root/$path")? }
+    }
+}
+
+test "undoing a rebase keeps the edits of the snapshot below it" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = make_files(dir.path())?
+        jj(root, ["new", "-m", "side", "subject(base)"])?
+        std.sys.write_text("$root/from side", "side\n")?
+        jj(root, ["new", "-m", "mine", "subject(work)"])?
+        std.sys.write_text("$root/edited", "my edit\n")?
+        // Snapshots the edit first, as an operation of its own.
+        jj(root, ["rebase", "--revisions", "subject(mine)", "--onto", "subject(side)"])?
+        let p = review_undo(root)?
+        assert disk_text(p.disk) == "deleted from side"
+        assert apply_outcome(root, p) == "done"
+        assert !std.sys.Fs.exists("$root/from side")?
+        assert std.sys.Fs.read_text("$root/edited")? == "my edit\n"
+    }
+}
+
+test "an undo that touches no file lists none, whatever its description says" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = make_files(dir.path())?
+        jj(root, ["describe", "-m", "snapshot working copy"])?
+        assert disk_text(review_undo(root)?.disk) == ""
+        // jj says "Nothing changed." to this one.
+        jj(root, ["git", "remote", "add", "origin", "/nowhere"])?
+        assert disk_text(review_undo(root)?.disk) == ""
+    }
+}
+
+test "undoing another workspace's snapshot names that workspace, whose edits go when it's updated" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = make_files(dir.path())?
+        let other = "${dir.path()}/other"
+        jj(root, ["workspace", "add", "--name", "the other", other.clone()])?
+        std.sys.write_text("$other/theirs", "theirs\n")?
+        jj(other, ["status"])?
+        let p = review_undo(root)?
+        assert disk_text(p.disk) == "snapshot\nof \"the other\"@"
+        // In that workspace it's an ordinary snapshot.
+        assert disk_text(review_undo(other)?.disk) == "snapshot\ndeleted theirs"
+
+        assert apply_outcome(root, p) == "done"
+        assert std.sys.Fs.exists("$other/theirs")?
+        jj(other, ["workspace", "update-stale"])?
+        assert !std.sys.Fs.exists("$other/theirs")?
+    }
+}
+
+test "files a sparse working copy doesn't have aren't listed" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = make_files(dir.path())?
+        for folder in ["in side", "out"] {
+            std.sys.Fs.make_dir_all("$root/$folder")?
+            std.sys.write_text("$root/$folder/f", "x\n")?
+        }
+        jj(root, ["status"])?
+        jj(root, ["sparse", "set", "--clear", "--add", "in side"])?
+        // Setting patterns made no operation, so the snapshot is still the latest one.
+        let p = review_undo(root)?
+        assert disk_text(p.disk) == "snapshot\ndeleted in side/f"
+        assert apply_outcome(root, p) == "done"
+        assert !std.sys.Fs.exists("$root/in side/f")?
+    }
+}
+
+test "an undo whose files can't be listed isn't prepared" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        jj(dir.path(), ["git", "init", "repo"])?
+        // The latest operation made the workspace, so its undo leaves no working copy to compare with.
+        let said = try { review_undo("${dir.path()}/repo")?.summary } catch {
+            jjevolved.model.JjError { message } => message
+            std.sys.IoError { .. } => "couldn't read the files"
+        }
+        assert said.contains("doesn't have a working-copy commit")
+    }
+}
+
+test "a sparse pattern holds itself and what is below it" {
+    assert is_on_disk("a/b", ["."])
+    assert is_on_disk("a/b", ["x", "a"])
+    assert is_on_disk("a/b", ["a/b"])
+    assert !is_on_disk("ab", ["a", ""])
+    assert !is_on_disk("a", ["a/b"])
+    assert !is_on_disk("a", [""])
+    // Can't be told from two patterns, so it's listed.
+    assert is_on_disk("n\nl/f", ["n", "l"])
+}
+
+test "who made a snapshot comes from jj's record, and an unreadable one fails" {
+    let empty = jjevolved.model.DiskChanges {}
+    let some = jjevolved.model.DiskChanges { deleted: ["a"] }
+    assert recorded(empty, "[\"ab\",\"false\",\"x@\"]", "\"default@\"") == ""
+    assert recorded(empty, "[\"ab\",\"true\",\"default@\"]", "\"default@\"") == "snapshot"
+    assert recorded(some, "[\"ab\",\"true\",\"\"]", "\"default@\"") == "snapshot\ndeleted a"
+    assert recorded(empty, "[\"ab\",\"true\",\"\"]", "\"default@\"") == "snapshot\nof "
+    // Two workspaces can share a change.
+    assert recorded(some, "[\"ab\",\"true\",\"x@\"]", "\"default@\"") == "snapshot\nof x@\ndeleted a"
+    for record in ["", "[\"ab\",\"true\"]", "[\"cd\",\"true\",\"x@\"]", "[\"ab\",\"maybe\",\"x@\"]"] {
+        assert recorded(some, record, "\"default@\"") == "Unexpected jj operation record. Cannot tell what this undo does to files."
+    }
+    for current in ["", "\"\""] {
+        assert recorded(some, "[\"ab\",\"true\",\"x@\"]", current) == "Unexpected jj operation record. Cannot tell what this undo does to files."
+    }
+}
+
+priv fn recorded(changes: jjevolved.model.DiskChanges, record: str, current: str) -> str {
+    let d = changes.clone()
+    try {
+        record_snapshot(mut d, "ab", record, current)?
+        disk_text(d)
+    } catch { jjevolved.model.JjError { message } => message }
+}
+
+test "a file record that can't be read fails" {
+    provide { std.sys.Host } {
+        for bad in ["nope\n", "[\"added\",\"a\"]\n", "[\"moved\",\"a\",\"a\"]\n"] {
+            let message = try { parse_disk_changes("", "", "", bad, ["."])?; "" } catch { jjevolved.model.JjError { message } => message }
+            assert message.starts_with("Unexpected jj file ")
+        }
+    }
+}
+
+test "a path is shown on one line, quoted only when it has to be" {
+    assert shown_path("a b/ünï\"✓\\.txt") == "a b/ünï\"✓\\.txt"
+    assert shown_path("a\nD b") == "\"a\\nD b\""
+    assert shown_path("\"a\"") == "\"\\\"a\\\"\""
+    assert shown_path("\u{85}\t\u{7f}") == "\"\\u0085\\u0009\\u007f\""
+}
+
+/// A delete/modify conflict exists on disk even though its first side lacks the file. jj can then report a copy or
+/// rename over it. In the copy case the same source also supplies run.sh, which really is absent.
+priv fn check_overwrite(kind: str, rename: bool) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.ProcSys } fails { jjevolved.model.JjError, std.sys.IoError, std.Malformed } {
+    let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    jj(dir.path(), ["git", "init", "repo"])?
+    let root = "${dir.path()}/repo"
+    let initial = if rename { ":" } else { "seq 10 > a.txt" }
+    let extra = if rename { ":" } else { "seq 10 > run.sh" }
+    let _ = sh(root, "
+        echo old > b.txt; $initial; jj describe -m start
+        jj new -m base; rm b.txt; jj new 'subject(start)' -m work
+        echo changed > b.txt; seq 10 | sed s/1/new/ > a.txt; jj rebase -r @ -d 'subject(base)'
+        jj new 'subject(start)' -m target; seq 10 > b.txt; $extra; jj new -m sibling
+        jj new 'subject(target)' -m mine; jj restore --from 'subject(work)'")?
+    let diff = jj(root, ["diff", "--from", "@", "--to", "@-", "-T", "status ++ \" \" ++ source.path() ++ \" \" ++ path ++ \"\\n\""])?
+    assert diff.contains(if rename { "renamed a.txt b.txt\n" } else { "copied a.txt b.txt\n" })
+    if !rename { assert diff.contains("copied a.txt run.sh\n") }
+    assert std.sys.Fs.exists("$root/b.txt")?
+    let p = match kind {
+        "undo" => review_undo(root)?
+        "abandon" => review(root, .Abandon { revision: the(root, "@")? })?
+        _ => review(root, .Squash { squash: jjevolved.model.Squash { revision: the(root, "@")?, destination: the(root, "subject(sibling)")? } })?
+    }
+    let d = p.disk.clone()
+    d.reverted.sort()
+    assert disk_text(d) == (if rename { "deleted a.txt\nreverted b.txt" } else { "reverted a.txt\nreverted b.txt\nrestored run.sh" })
+    assert apply_outcome(root, p) == "done"
+    assert std.sys.Fs.exists("$root/a.txt")? == !rename
+    assert std.sys.Fs.exists("$root/run.sh")? == !rename
+    assert std.sys.Fs.read_text("$root/b.txt")? == "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n"
+}
+
+test "undo distinguishes overwrites from restorations" {
+    provide { std.sys.Host, std.sys.ProcSys } { for rename in [false, true] { check_overwrite("undo", rename)? } }
+}
+
+test "abandon distinguishes overwrites from restorations" {
+    provide { std.sys.Host, std.sys.ProcSys } { for rename in [false, true] { check_overwrite("abandon", rename)? } }
+}
+
+test "squash distinguishes overwrites from restorations" {
+    provide { std.sys.Host, std.sys.ProcSys } { for rename in [false, true] { check_overwrite("squash", rename)? } }
+}
+
+test "one source renamed twice is counted once, with exact paths even in a sparse review" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = make_files(dir.path())?
+        let odd = "glob:*\n\"?"
+        std.sys.write_text("$root/$odd", "before")?
+        jj(root, ["status"])?
+        let before = op_id(root)?
+        std.sys.Fs.remove("$root/gone")?
+        std.sys.write_text("$root/$odd", "after")?
+        std.sys.write_text("$root/extra", "after")?
+        jj(root, ["status"])?
+        let after = op_id(root)?
+        let rows = "[\"renamed\",\"gone\",${std.json.encode<str>(odd)}]\n[\"renamed\",\"gone\",\"extra\"]\n"
+        let all = parse_disk_changes(root, before, after, rows, ["."])?
+        assert all.deleted == ["gone"] && all.reverted == [shown_path(odd)] && all.restored == ["extra"]
+        assert disk_text(parse_disk_changes(root, before, after, rows, ["gone"])?) == "deleted gone\nreverted ${shown_path(odd)}"
+        let failed = try { let _ = parse_disk_changes(root, "invalid", after, rows, ["."])?; false } catch { jjevolved.model.JjError { .. } => true }
+        assert failed
+    }
+}
+
+test "a copy lookup refuses malformed, unexpected and repeated paths" {
+    let paths: Set<str> = Set.new()
+    let _ = paths.insert("a")
+    for bad in ["", "\"a\"", "\"a\"\n\n", "a\n", "\"b\"\n", "\"a\"\n\"a\"\n"] {
+        let failed = try { let _ = listed_paths(bad, paths)?; false } catch { jjevolved.model.JjError { .. } => true }
+        assert failed
+    }
+}

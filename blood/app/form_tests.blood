@@ -1,0 +1,389 @@
+namespace jjevolved.app
+
+/// The files of b with the form opened over them for a.txt; `w`, `a` and b are in the graph.
+priv fn sf_open() -> State {
+    let s = mt_ready("a b w")
+    mt_pick(mut s, "b")
+    mt_key(mut s, 'l')
+    let request = s.files_request
+    let files: Vec<jjevolved.model.ChangedFile> = []
+    for path in ["a.txt", "b.txt"] { files.push(jjevolved.model.ChangedFile { path: path.clone(), status: .Modified }) }
+    s.on_reply(.Filed { request, revision: mt_revision("b"), files }, 0)
+    mt_key(mut s, ' ')
+    mt_key(mut s, 'S')
+    s.effects.clear()
+    s
+}
+
+/// The form's request asked for last.
+priv fn sf_asked(mut s: State) -> (u64, jjevolved.history.FormAction) {
+    let found: (u64, jjevolved.history.FormAction) = (0, .None)
+    for e in s.effects { if e is .Run(.Form { form, ask }) { found = (form, ask.clone()) } }
+    s.effects.clear()
+    found
+}
+
+priv fn sf_answer(mut s: State, form: u64, ask: jjevolved.history.FormAction, answer: FormAnswer, now: u64) {
+    s.on_reply(.FormAnswered { form, request: form_request(ask), answer: answer.clone() }, now)
+}
+
+priv fn sf_destinations(mut s: State, now: u64) {
+    let (form, ask) = sf_asked(mut s)
+    sf_answer(mut s, form, ask, .Destinations { revisions: s.graph.snapshot.revisions.clone(), bookmarks: [] }, now)
+}
+
+priv fn sf_prepared(mut s: State, now: u64) -> jjevolved.model.Squash {
+    let (form, ask) = sf_asked(mut s)
+    let squash = if ask is .Prepare { squash, .. } { squash.clone() } else { jjevolved.model.Squash { revision: mt_revision("-"), destination: mt_revision("-") } }
+    sf_answer(mut s, form, ask, .Prepared { prepared: mt_plan(.Squash { squash: squash.clone() }) }, now)
+    squash
+}
+
+/// The review of squashing a.txt into a, on screen since 0, with Apply selected.
+priv fn sf_reviewing() -> State {
+    let s = sf_open()
+    mt_key(mut s, terminal.KEY_ENTER)
+    sf_destinations(mut s, 0)
+    mt_key(mut s, terminal.KEY_ENTER)
+    let _ = sf_prepared(mut s, 0)
+    mt_key(mut s, 'k')
+    s
+}
+
+priv fn sf_written(mut s: State, failure: Option<jjevolved.model.ApplyError>) {
+    mt_enter(mut s, 2 * SECOND)
+    assert mt_asked(mut s) == "write Squashed change-b into change-a."
+    s.on_reply(.Written { failure: failure.clone() }, 3 * SECOND)
+}
+
+test "form: S squashes the marked files, and Escape goes back to the list as it was" {
+    let s = sf_open()
+    assert mt_mode(s) == "form" && !s.is_busy && !s.is_live() && s.graph.is_expanded()
+    mt_key(mut s, terminal.KEY_ENTER)
+    assert mt_message(s) == "Loading destinations…"
+    sf_destinations(mut s, 0)
+    // The list has a and w, not the source.
+    mt_key(mut s, terminal.KEY_ENTER)
+    let squash = sf_prepared(mut s, 0)
+    assert squash.revision.commit_id == "cb" && squash.destination.commit_id == "ca" && squash.files == ["a.txt"] && squash.description.is_none()
+    mt_key(mut s, terminal.KEY_ESCAPE)
+    assert mt_mode(s) == "files" && s.graph.files.marked() == ["a.txt"] && s.graph.files.selected_path() == .Some("a.txt")
+    assert s.preview_title == "a.txt" && s.message == "" && s.graph.is_expanded()
+}
+
+test "form: S refuses files read from a commit the change isn't anymore, until the new ones are listed" {
+    let s = sf_open()
+    mt_key(mut s, terminal.KEY_ESCAPE)
+    s.effects.clear()
+    let next = mt_snapshot("a b w")
+    next.revisions[1].commit_id = "cb2"
+    s.on_tick(9 * SECOND)
+    let check = s.request
+    s.effects.clear()
+    s.on_reply(.Loaded { request: check, revset: "log", limit: 200, operation: "op-2", snapshot: next.clone() }, 9 * SECOND)
+    assert mt_asked(mut s) == "files cb2"
+    for _ in 0..3 {
+        mt_key(mut s, 'S', 10 * SECOND)
+        assert mt_mode(s) == "files" && s.is_error && s.message.starts_with("The change was rewritten") && !mt_asked(mut s).contains("files")
+    }
+    // A read that failed is tried again by S.
+    s.on_reply(.FilesFailed { request: s.files_request, message: "jj failed" }, 10 * SECOND)
+    mt_key(mut s, 'S', 11 * SECOND)
+    assert mt_mode(s) == "files" && mt_asked(mut s).contains("files cb2")
+    s.on_reply(.Filed { request: s.files_request, revision: next.revisions[1].clone(), files: [jjevolved.model.ChangedFile { path: "b.txt", status: .Modified }] }, 11 * SECOND)
+    assert s.graph.files.marked().is_empty() && s.message == "1 selected file left the change."
+    mt_key(mut s, 'S', 12 * SECOND)
+    assert mt_mode(s) == "form" && s.form.source.commit_id == "cb2"
+}
+
+test "form: once the files are listed again it says that S can be pressed" {
+    let s = sf_open()
+    mt_key(mut s, terminal.KEY_ESCAPE)
+    let next = mt_snapshot("a b w")
+    next.revisions[1].commit_id = "cb2"
+    s.on_tick(0)
+    let check = s.request
+    s.on_reply(.Loaded { request: check, revset: "log", limit: 200, operation: "op-2", snapshot: next.clone() }, 0)
+    mt_key(mut s, 'S')
+    assert s.is_error
+    let files: Vec<jjevolved.model.ChangedFile> = []
+    for path in ["a.txt", "b.txt", "c.txt"] { files.push(jjevolved.model.ChangedFile { path: path.clone(), status: .Modified }) }
+    s.on_reply(.Filed { request: s.files_request, revision: next.revisions[1].clone(), files }, 0)
+    assert s.message == "The files of the rewritten change are listed. Press S again to squash." && !s.is_error && s.graph.files.marked() == ["a.txt"]
+}
+
+test "form: Enter applies the review once and then shows the destination" {
+    let s = sf_reviewing()
+    sf_written(mut s, .None)
+    assert mt_mode(s) == "browse" && !s.graph.is_expanded() && mt_asked(mut s) == "load 200" && s.message == "Refreshing…"
+    mt_loaded(mut s, "a w", "op-2", 3 * SECOND)
+    assert s.message == "Squashed change-b into change-a." && mt_selected(s) == "ca" && !s.is_busy
+}
+
+test "form: a held, repeated or early Enter doesn't apply" {
+    let s = sf_reviewing()
+    mt_enter(mut s, 700 * MT_MS)
+    mt_key(mut s, terminal.KEY_ENTER, 2 * SECOND, 0, terminal.KEY_REPEAT)
+    mt_enter(mut s, 2 * SECOND + 700 * MT_MS)
+    assert mt_asked(mut s) == ""
+    // A new preview starts the wait again, and so does its first draw.
+    mt_key(mut s, 'p', 5 * SECOND)
+    let _ = sf_prepared(mut s, 6 * SECOND)
+    mt_enter(mut s, 6 * SECOND + 400 * MT_MS)
+    assert mt_asked(mut s) == ""
+    s.on_drawn(8 * SECOND)
+    mt_enter(mut s, 8 * SECOND + 400 * MT_MS)
+    assert mt_asked(mut s) == ""
+    s.on_drawn(9 * SECOND)
+    mt_enter(mut s, 10 * SECOND)
+    assert mt_asked(mut s).starts_with("write ")
+    mt_enter(mut s, 12 * SECOND)
+    mt_key(mut s, terminal.KEY_ESCAPE, 12 * SECOND)
+    assert mt_asked(mut s) == "" && mt_mode(s) == "form"
+}
+
+test "form: a refused write keeps the form, to be reviewed again on the commits there are now" {
+    let s = sf_reviewing()
+    sf_written(mut s, .Some(.Refused("Repository changed.")))
+    assert mt_mode(s) == "form" && s.unseen_failure == "Repository changed." && mt_asked(mut s) == "load 200"
+    let next = mt_snapshot("a b w")
+    next.revisions[1].commit_id = "cb2"
+    let request = s.request
+    s.on_reply(.Loaded { request, revset: "log", limit: 200, operation: "op-2", snapshot: next }, 3 * SECOND)
+    assert mt_mode(s) == "form" && mt_is_error(s) && mt_message(s).starts_with("Repository changed. The change was rewritten")
+    s.effects.clear()
+    // Its files were chosen from another commit, so nothing goes on before they are chosen again.
+    mt_enter(mut s, 5 * SECOND)
+    mt_key(mut s, 'p', 5 * SECOND)
+    assert mt_asked(mut s) == "" && mt_message(s).starts_with("The change was rewritten") && screen_app(s).contains("1 selected, choose again")
+    mt_key(mut s, 'k', 5 * SECOND)
+    mt_key(mut s, 'k', 5 * SECOND)
+    mt_enter(mut s, 7 * SECOND)
+    let (form, ask) = sf_asked(mut s)
+    assert ask is .LoadFiles { source, .. } && source == "cb2"
+    let files: Vec<jjevolved.model.ChangedFile> = [jjevolved.model.ChangedFile { path: "a.txt", status: .Modified }, jjevolved.model.ChangedFile { path: "c.txt", status: .Modified }]
+    sf_answer(mut s, form, ask, .Files { files }, 7 * SECOND)
+    mt_key(mut s, 'j', 7 * SECOND)
+    mt_enter(mut s, 9 * SECOND)
+    let squash = sf_prepared(mut s, 9 * SECOND)
+    assert squash.revision.commit_id == "cb2" && squash.files == ["a.txt"]
+    mt_key(mut s, terminal.KEY_ESCAPE, 5 * SECOND)
+    // The list reads the files of the new commit.
+    assert mt_mode(s) == "files" && mt_asked(mut s) == "files cb2"
+}
+
+/// A write of the review was refused, and the destination is now cx with this stored description.
+priv fn sf_refused(mut s: State, description: str) {
+    sf_written(mut s, .Some(.Refused("Repository changed.")))
+    sf_moved(mut s, description)
+}
+
+/// The reload that follows a failure.
+priv fn sf_moved(mut s: State, description: str) {
+    let next = mt_snapshot("a b w")
+    next.revisions[0].commit_id = "cx"
+    next.revisions[0].raw_description = .Some(description.clone())
+    let request = s.request
+    s.on_reply(.Loaded { request, revset: "log", limit: 200, operation: "op-2", snapshot: next }, 3 * SECOND)
+    s.effects.clear()
+}
+
+test "form: a destination that only has another commit is squashed into as it is now" {
+    let s = sf_reviewing()
+    sf_refused(mut s, "About a")
+    assert mt_message(s) == "Repository changed. Updated meanwhile: check the files, then press p to preview again."
+    mt_enter(mut s, 5 * SECOND)
+    let squash = sf_prepared(mut s, 5 * SECOND)
+    assert squash.destination.commit_id == "cx" && squash.description.is_none()
+}
+
+test "form: a written description never replaces one that was changed elsewhere before the user saw it" {
+    // The second one looks like the one the user saw.
+    for text in ["Someone else's", "About\u{1} a"] {
+        let s = sf_reviewing()
+        mt_key(mut s, 'k')
+        mt_key(mut s, terminal.KEY_ENTER)
+        mt_key(mut s, '!')
+        mt_ctrl(mut s, 's')
+        assert sf_prepared(mut s, 0).description == .Some("About a!")
+        mt_key(mut s, 'j')
+        mt_enter(mut s, 2 * SECOND)
+        s.effects.clear()
+        s.on_reply(.Written { failure: .Some(.Refused("Repository changed.")) }, 3 * SECOND)
+        sf_moved(mut s, text)
+        assert mt_message(s) == "Repository changed. The destination's description was changed elsewhere. Open Description to see it; your text is kept."
+        for i in 0..3 {
+            mt_key(mut s, 'p', (5 + i) * SECOND)
+            mt_enter(mut s, (5 + i) * SECOND + 900 * MT_MS)
+            assert mt_asked(mut s) == "" && mt_message(s).starts_with("The destination's description was changed elsewhere.")
+        }
+        mt_key(mut s, 'k', 9 * SECOND)
+        mt_enter(mut s, 10 * SECOND)
+        assert s.form.is_editing() && mt_message(s).starts_with("Changed elsewhere, so the new text came up.")
+        // Looking isn't deciding.
+        mt_key(mut s, terminal.KEY_ESCAPE, 10 * SECOND)
+        assert !s.form.is_editing()
+        mt_key(mut s, 'p', 10 * SECOND)
+        assert mt_asked(mut s) == ""
+        mt_enter(mut s, 12 * SECOND)
+        mt_ctrl(mut s, '-', 12 * SECOND)
+        mt_ctrl(mut s, 's', 12 * SECOND)
+        assert sf_prepared(mut s, 12 * SECOND).description == .Some("About a!")
+    }
+}
+
+test "form: a preview that can't be made reads the history again, as the commits may be other ones" {
+    let s = sf_reviewing()
+    mt_key(mut s, 'p', SECOND)
+    let (form, ask) = sf_asked(mut s)
+    sf_answer(mut s, form, ask, .Failed { message: "The selected revision has changed." }, SECOND)
+    assert s.is_busy && mt_asked(mut s) == "load 200"
+    sf_moved(mut s, "About a")
+    assert !s.is_busy && mt_message(s).starts_with("The selected revision has changed. Updated meanwhile")
+    mt_key(mut s, 'p', 5 * SECOND)
+    assert sf_prepared(mut s, 5 * SECOND).destination.commit_id == "cx"
+}
+
+test "form: the editor says when a changed text would lose characters" {
+    let s = sf_open()
+    mt_key(mut s, terminal.KEY_ENTER)
+    let (form, ask) = sf_asked(mut s)
+    let into = mt_revision("a")
+    into.raw_description = .Some("Abo\u{1}ut a\n")
+    sf_answer(mut s, form, ask, .Destinations { revisions: [into], bookmarks: [] }, 0)
+    mt_key(mut s, terminal.KEY_ENTER)
+    assert sf_prepared(mut s, 0).description.is_none()
+    mt_key(mut s, 'k')
+    mt_key(mut s, 'k')
+    mt_enter(mut s, 2 * SECOND)
+    assert mt_message(s) == jjevolved.history.DROPS_NOTE
+    mt_key(mut s, 'x', 2 * SECOND)
+    mt_key(mut s, terminal.KEY_ESCAPE, 2 * SECOND)
+    mt_key(mut s, 'y', 2 * SECOND)
+    assert mt_message(s) == jjevolved.history.DROPS_NOTE && !mt_is_error(s)
+}
+
+test "form: a failed or unknown write closes the form and keeps its message" {
+    for failure in mt_failures() {
+        if failure is .Refused { .. } { continue }
+        let s = sf_reviewing()
+        sf_written(mut s, .Some(failure.clone()))
+        assert mt_mode(s) == "browse" && s.message == write_failure(failure) && s.is_error && !s.graph.is_expanded()
+        mt_loaded(mut s, "a b w", "op-2", 3 * SECOND)
+        mt_focus(mut s, 4 * SECOND)
+        assert s.message == write_failure(failure) && s.is_error
+    }
+}
+
+test "form: a preview that fails or gets old keeps the form and can't be applied" {
+    let s = sf_reviewing()
+    mt_key(mut s, 'p', SECOND)
+    let (form, ask) = sf_asked(mut s)
+    sf_answer(mut s, form, ask, .Failed { message: "jj said no" }, SECOND)
+    assert mt_mode(s) == "form" && mt_message(s) == "jj said no" && mt_is_error(s)
+    s.effects.clear()
+    mt_loaded(mut s, "a b w", "op", SECOND)
+    assert mt_mode(s) == "form" && mt_message(s) == "jj said no" && mt_is_error(s)
+    s.effects.clear()
+    mt_enter(mut s, 3 * SECOND)
+    let _ = sf_prepared(mut s, 3 * SECOND)
+    mt_focus(mut s, 4 * SECOND)
+    assert mt_message(s) == "Preview may be stale. Press p to review again."
+    mt_enter(mut s, 6 * SECOND)
+    assert mt_asked(mut s).starts_with("prepare ")
+}
+
+test "form: an answer to an earlier form is dropped" {
+    let s = sf_open()
+    mt_key(mut s, terminal.KEY_ENTER)
+    let (form, ask) = sf_asked(mut s)
+    mt_key(mut s, terminal.KEY_ESCAPE)
+    mt_key(mut s, 'S')
+    s.effects.clear()
+    mt_key(mut s, terminal.KEY_ENTER)
+    let (next, again) = sf_asked(mut s)
+    assert next != form && form_request(ask) == form_request(again)
+    sf_answer(mut s, form, ask, .Failed { message: "old" }, 0)
+    assert mt_message(s) == "Loading destinations…"
+}
+
+test "form: while jj looks up a search, only the last one typed waits" {
+    let s = sf_open()
+    mt_key(mut s, terminal.KEY_ENTER)
+    sf_destinations(mut s, 0)
+    for code: u32 in "/abc".chars() { mt_key(mut s, code) }
+    assert mt_asked(mut s) == "resolve a"
+    sf_answer(mut s, s.form_work.id, .Resolve { request: s.form_work.asked[0].1, query: "a" }, .Resolved { resolution: .Nothing { message: "no" } }, 0)
+    assert mt_asked(mut s) == "resolve abc"
+}
+
+test "form: text goes to the description, pasted or typed, and is never a command" {
+    let s = sf_reviewing()
+    mt_key(mut s, 'k')
+    mt_key(mut s, terminal.KEY_ENTER, 9 * SECOND)
+    assert s.form.is_editing()
+    for code: u32 in "qnS".chars() { mt_key(mut s, code, 9 * SECOND) }
+    s.on_paste("\nu", 9 * SECOND)
+    mt_ctrl(mut s, 's', 9 * SECOND)
+    let squash = sf_prepared(mut s, 9 * SECOND)
+    assert squash.description == .Some("About aqnS\nu") && mt_mode(s) == "form"
+}
+
+test "form: it is drawn at every size, with the review only where there is room" {
+    let s = sf_reviewing()
+    for (cols, rows) in [(100u32, 30u32), (130u32, 40u32), (40u32, 12u32), (20u32, 7u32), (3u32, 3u32), (1u32, 1u32)] {
+        s.on_event(.Resize { cols, rows, width: 0, height: 0, inband: false }, 0)
+        let app = tui.TestApp.new<Msg>(s.cols, s.rows)
+        app.draw { mut v => draw(s, mut v) }
+        assert app.contains("summary") == s.form.reviewed().is_some()
+        if rows == 30 { assert app.contains("Squash changes · change-b") && app.contains("Source change-b") && app.contains("Destination: change-a About a") }
+    }
+}
+
+test "form: nothing is applied while a search is still being looked up" {
+    let s = sf_reviewing()
+    mt_key(mut s, 'j')
+    mt_key(mut s, terminal.KEY_ENTER, 2 * SECOND)
+    sf_destinations(mut s, 2 * SECOND)
+    mt_key(mut s, '/', 2 * SECOND)
+    mt_key(mut s, 'a', 2 * SECOND)
+    let (form, ask) = sf_asked(mut s)
+    for _ in 0..2 { mt_key(mut s, terminal.KEY_ESCAPE, 2 * SECOND) }
+    mt_key(mut s, 'k', 2 * SECOND)
+    assert s.form.is_at_apply()
+    mt_enter(mut s, 4 * SECOND)
+    assert mt_asked(mut s) == "" && mt_message(s) == "Still reading the repository. Press Enter again in a moment."
+    sf_answer(mut s, form, ask, .Resolved { resolution: .Nothing { message: "no" } }, 4 * SECOND)
+    mt_enter(mut s, 6 * SECOND)
+    assert mt_asked(mut s).starts_with("write ")
+}
+
+test "a paste whose Esc left the squash description resumes it without applying" {
+    let s = sf_reviewing()
+    mt_key(mut s, 'k')
+    mt_key(mut s, terminal.KEY_ENTER, 9 * SECOND)
+    let field = s.paste_field()
+    mt_key(mut s, terminal.KEY_ESCAPE, 10 * SECOND)
+    assert !s.form.is_editing()
+    s.effects.clear()
+    s.late_paste(field, "n", 11 * SECOND)
+    assert s.form.is_editing() && s.effects.is_empty()
+    mt_ctrl(mut s, 's', 12 * SECOND)
+    let squash = sf_prepared(mut s, 12 * SECOND)
+    assert squash.description == .Some("About an")
+}
+
+test "a write guard failure keeps squash choices and typed descriptions after reload" {
+    let form = sf_reviewing()
+    sf_written(mut form, .Some(.Failed(jjevolved.repository.REWRITTEN_MESSAGE)))
+    mt_loaded(mut form, "a b w", "new")
+    assert mt_mode(form) == "form" && mt_message(form).contains("rewritten since review")
+    let s = mt_describing()
+    mt_ctrl(mut s, 's')
+    mt_prepared(mut s)
+    s.on_reply(.Written { failure: .Some(.Failed(jjevolved.repository.REWRITTEN_MESSAGE)) }, SECOND)
+    let next = mt_snapshot("a b w")
+    next.revisions[1].commit_id = "cb2"
+    s.on_reply(.Loaded { request: s.request, revset: "log", limit: 200, operation: "new", snapshot: next }, 2 * SECOND)
+    assert mt_mode(s) == "describe" && s.editor.value() == "About b!" && s.message.contains("rewritten since review")
+}

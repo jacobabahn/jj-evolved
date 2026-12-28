@@ -1,0 +1,167 @@
+/// Changes to a repository, and what a review of one shows.
+namespace jjevolved.model
+
+/// Where a rebase puts its changes: onto the destination; before it, which also moves the destination and its
+/// descendants onto them; after it, which also moves the destination's children and their descendants onto them; or
+/// between two revisions, after the destination and before `insert_before`.
+@derive(Copy, Eq)
+pub enum RebaseTarget { Onto, Before, After, Between }
+
+pub struct Rebase {
+    pub revision: Revision
+    pub destination: Revision
+    /// Moves the revision's descendants too. Without it they fill the gap.
+    pub descendants: bool
+    pub target: RebaseTarget = RebaseTarget.Onto
+    /// The second boundary, which only `Between` has.
+    pub insert_before: Option<Revision> = .None
+}
+
+pub struct Operation {
+    pub id: str
+    pub description: str
+    /// When it ended, in jj's words, such as "5 minutes ago".
+    pub time: str
+    pub is_current: bool
+}
+
+pub struct Squash {
+    pub revision: Revision
+    pub destination: Revision
+    /// Exact paths. Empty means every file. `prepare` adds the old paths of renamed files, so a rename moves whole.
+    pub files: Vec<str> = []
+    /// The destination's new description. None keeps the one it has, byte for byte.
+    pub description: Option<str> = .None
+}
+
+/// `prepare` can fill in details, so apply what it returns and not what it was given.
+pub enum Mutation {
+    /// Makes an empty child and moves the working copy to it.
+    New { parent: Revision }
+    /// Makes a revision the working copy.
+    Edit { revision: Revision }
+    Describe { revision: Revision, description: str }
+    Squash { squash: Squash }
+    /// Removes a revision. Its descendants move onto its parents.
+    Abandon { revision: Revision }
+    Rebase { rebase: Rebase }
+    Undo { operation: Operation }
+    /// Makes a local bookmark.
+    BookmarkCreate { name: str, revision: Revision }
+    /// Moves a local bookmark, backwards too.
+    BookmarkMove { name: str, revision: Revision }
+    BookmarkRename { name: str, new_name: str }
+    /// Deletes a local bookmark, and with `push` also on `remotes`, which are all that track it.
+    BookmarkDelete { name: str, remotes: Vec<str>, push: bool }
+    Track { remote: str, name: str }
+    Untrack { remote: str, name: str }
+    Fetch { remote: str }
+    /// Fetches from each in turn. They are the ones the user saw, and it is refused if they have changed.
+    FetchAll { remotes: Vec<Remote> }
+    /// Pushes one bookmark, or its deletion when it was deleted here.
+    Push { remote: str, name: str }
+    /// Puts the bookmark on the revision, tracks it on the remote and pushes it.
+    Publish { remote: str, name: str, revision: Revision }
+}
+
+/// A change ID a tree shows, and its shortest unique prefix there.
+pub struct ChangePrefix { pub change_id: str, pub prefix: str }
+
+/// jj's graph before and after a mutation, as text: ● marks what moves and ↳ what follows it.
+pub struct TreeComparison {
+    pub before: str
+    pub after: str
+    pub before_prefixes: Vec<ChangePrefix>
+    pub after_prefixes: Vec<ChangePrefix>
+    /// How many changes the mutation leaves conflicted that weren't before.
+    pub new_conflicts: u64
+}
+
+/// A mutation as it was reviewed. Applying it is refused once `operation_id` isn't the current operation.
+pub struct PreparedMutation {
+    pub action: Mutation
+    pub operation_id: str
+    pub summary: str
+    /// Only for a rebase and a squash.
+    pub trees: Option<TreeComparison>
+    /// Known for an abandon, a squash and an undo. The others leave it empty, though they can change files too.
+    pub disk: DiskChanges = DiskChanges {}
+    /// Why an action that is otherwise applied at once must stop for a review, such as a push that deletes a bookmark.
+    pub caution: Option<str> = .None
+    /// The remotes it was reviewed against. Applying it is refused when one is gone or has another URL. Mask their URLs
+    /// with `jjevolved.repository.mask_passwords` before showing them.
+    pub remotes: Vec<Remote> = []
+}
+
+/// A mutation that was applied.
+pub struct Applied {
+    /// What a fetch or push did, ready to show. Empty for a local change.
+    pub report: str = ""
+    /// The full ID of the commit that has an edit made while a fetch ran, when that isn't in the folder now.
+    pub kept_edit: Option<str> = .None
+}
+
+/// Whether applying it contacts a remote, and so whether it can be cancelled.
+pub fn is_network(m: Mutation) -> bool {
+    match m {
+        .Fetch { .. } => true
+        .FetchAll { .. } => true
+        .Push { .. } => true
+        .Publish { .. } => true
+        .BookmarkDelete { push, .. } => push
+        _ => false
+    }
+}
+
+/// What applying does to the files in the working copy. Every path is safe to show, on one line.
+pub struct DiskChanges {
+    /// The undone operation is a snapshot of a working copy, so what goes are edits the user made.
+    pub is_snapshot: bool = false
+    /// Set when that was another workspace's working copy: its name as jj writes it, `name@`, or empty when jj doesn't know.
+    /// Its files change once it is updated. Files can be listed here as well, when both workspaces share a change.
+    pub other_workspace: Option<str> = .None
+    /// Files that get an earlier content back.
+    pub reverted: Vec<str> = []
+    pub deleted: Vec<str> = []
+    /// Files that aren't there now.
+    pub restored: Vec<str> = []
+}
+
+pub fn DiskChanges.count(d: DiskChanges) -> u64 { d.reverted.len() + d.deleted.len() + d.restored.len() }
+
+/// Why a prepared mutation wasn't applied. Each `message` is ready to show.
+pub enum ApplyError {
+    /// Nothing was started.
+    Refused { message: str }
+    /// jj said that it failed. Earlier commands of the same action may be done, which the message says.
+    Failed { message: str }
+    /// jj was started and didn't say how it ended, so the change may have been made. Refresh, and never repeat it.
+    Unknown { message: str }
+}
+
+/// The rebase's target in words, such as "onto abc" or "between abc and def".
+pub fn rebase_target_text(r: Rebase) -> str {
+    let destination = short_change_id(r.destination)
+    match r.target {
+        .Onto => "onto $destination"
+        .Before => "before $destination"
+        .After => "after $destination"
+        .Between => "between $destination and ${match r.insert_before { .Some(b) => short_change_id(b), .None => "…" }}"
+    }
+}
+
+/// A target's name for controls and hints.
+pub fn rebase_target_name(t: RebaseTarget) -> str {
+    match t {
+        .Onto => "Onto"
+        .Before => "Insert before"
+        .After => "Insert after"
+        .Between => "Between two revisions"
+    }
+}
+
+/// A revision in a review: both IDs and the whole description.
+pub fn label(r: Revision) -> str {
+    let description = r.description.trim()
+    "${short_change_id(r)} / ${r.commit_id[0..std.num.min(12, r.commit_id.len())]} ${if description.is_empty() { "(no description)" } else { description }}"
+}

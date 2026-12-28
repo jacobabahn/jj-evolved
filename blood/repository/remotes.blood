@@ -1,0 +1,546 @@
+/// Reviewing and applying fetches, pushes and what a bookmark does on remotes.
+///
+/// One action can be several jj commands. Each runs once, and the first failure ends the action. A push, and each command
+/// before it, runs on the operation the one before made, so another jj command in between stops it instead of being pushed.
+namespace jjevolved.repository
+
+priv const NETWORK_TIMEOUT_NS: u64 = 600_000_000_000
+
+priv fn never_undone() -> str {
+    "This publishes commits to the remote. Local undo cannot undo a push. JJ rejects a push if the remote changed since the last fetch."
+}
+
+/// What a review of a remote action adds to its summary.
+priv struct RemoteReview { summary: str, caution: Option<str> = .None, remotes: Vec<jjevolved.model.Remote> = [] }
+
+priv fn find_remote(remotes: [jjevolved.model.Remote], name: str) -> jjevolved.model.Remote fails { jjevolved.model.JjError } {
+    for r in remotes { if r.name == name { return r.clone() } }
+    fail jj_error("This Git remote no longer exists. Reload remotes.")
+}
+
+/// The local bookmark `name` with an empty `remote`, or the one there.
+priv fn find_bookmark(bookmarks: [jjevolved.model.Bookmark], name: str, remote: str) -> Option<jjevolved.model.Bookmark> {
+    for b in bookmarks { if b.name == name && b.remote == remote { return .Some(b.clone()) } }
+    .None
+}
+
+priv fn targets_or(b: Option<jjevolved.model.Bookmark>, none: str) -> str {
+    match b { .Some(b) if !b.targets.is_empty() => std.text.join(b.targets, ", "), _ => none.clone() }
+}
+
+/// The review of one remote's action.
+priv fn review_remote(h: Helper, remote: str, operation_id: str, kind: jjevolved.model.Mutation) -> RemoteReview needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    let at = find_remote(parse_remotes(run(h.root, ["--ignore-working-copy", "git", "remote", "list"])?)?, remote)?
+    let bookmarks = jj_bookmarks(h.root, operation_id)?
+    let head = "Remote: ${at.name}\nURL: ${mask_passwords(at.url)}\n\n"
+    let caution: Option<str> = .None
+    match kind {
+        .Fetch { .. } => {
+            head.push("Fetch bookmarks and commits from this remote. Tracked bookmarks may update local bookmarks and the working copy. No local commits are pushed.")
+        }
+        .Push { name, .. } => {
+            let local = find_bookmark(bookmarks, name, "")
+            let previous = find_bookmark(bookmarks, name, remote)
+            let is_deletion_known = match previous { .Some(p) => p.is_tracked, .None => false }
+            if local.is_none() && !is_deletion_known { fail jj_error("No local or tracked deleted bookmark to push.") }
+            check_no_conflict(local, previous)?
+            match jjevolved.model.push_route(name, remote, bookmarks) {
+                .Refuse { reason } => fail jj_error(reason)
+                .Publish { tracking, .. } => fail jj_error("$name tracks ${std.text.join(tracking, ", ")}, so jj will not create $name@$remote until it is tracked. Push it from Git remotes › $remote › Push bookmark, which tracks it first.")
+                .Push => {}
+            }
+            head.push("Push only bookmark: $name\nLast fetched target: ${targets_or(previous, "(absent)")}\nNew target: ${targets_or(local, "(delete remote bookmark)")}\n\n")
+            // It says what jj would do, and doesn't contact the remote.
+            let args: Vec<str> = ["--at-op", operation_id.clone()]
+            args.append_move(push_args(remote, name))
+            args.push("--dry-run")
+            let said = run_output(h.root, args)?
+            let dry_run = mask_passwords("${said.stdout}${said.stderr}")
+            caution = push_caution(name, remote, dry_run)?
+            head.push("$dry_run\n${never_undone()}")
+        }
+        .Publish { name, revision, .. } => {
+            let review = review_publish(h, name, remote, revision, bookmarks, operation_id)?
+            caution = review.caution.clone()
+            head.push("${review.summary}\n\n${never_undone()}")
+        }
+        .Track { name, .. } => {
+            let .Some(there) = find_bookmark(bookmarks, name, remote) else { fail jj_error("This remote bookmark no longer exists. Fetch and reload bookmarks.") }
+            head.push("Track $name@$remote\nTargets: ${std.text.join(there.targets, ", ")}\n\nImport this remote bookmark as a local bookmark. Future fetches update it; a differing local bookmark may become conflicted.")
+        }
+        .Untrack { name, .. } => {
+            let .Some(there) = find_bookmark(bookmarks, name, remote) else { fail jj_error("This remote bookmark no longer exists. Fetch and reload bookmarks.") }
+            let has_local = match find_bookmark(bookmarks, name, "") { .Some(b) => !b.targets.is_empty(), .None => false }
+            head.push("Untrack $name@$remote\nTargets: ${std.text.join(there.targets, ", ")}\n\n")
+            head.push(if has_local {
+                "Stop propagating future remote updates to the local bookmark. The local bookmark and remote target remain."
+            } else {
+                "There is no local bookmark $name: it was deleted here, and a push would delete $name@$remote on the remote too. Untracking cancels that: $name@$remote stays on the remote, and a later push will no longer delete it."
+            })
+        }
+        _ => fail jj_error("Expected a remote action.")
+    }
+    let summary = match caution { .Some(why) => "Warning: $why\n\n$head", .None => head }
+    RemoteReview { summary, caution, remotes: [at] }
+}
+
+priv fn check_no_conflict(local: Option<jjevolved.model.Bookmark>, there: Option<jjevolved.model.Bookmark>) fails { jjevolved.model.JjError } {
+    for b in [local.clone(), there.clone()] {
+        if b is .Some(b) && b.has_conflict { fail jj_error("Resolve this bookmark's conflict before pushing.") }
+    }
+}
+
+/// The remotes to fetch from must still be the ones the user saw, so that none is fetched from unseen.
+priv fn review_fetch_all(root: str, remotes: [jjevolved.model.Remote]) -> RemoteReview needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    if remotes.is_empty() { fail jj_error("No Git remotes configured. Add one with jj git remote add in your terminal.") }
+    let configured = parse_remotes(run(root, ["--ignore-working-copy", "git", "remote", "list"])?)?
+    if configured.len() != remotes.len() || !has_remotes(configured, remotes) {
+        fail jj_error("Remote configuration changed since these remotes were listed. Open the Git menu again.")
+    }
+    let lines: Vec<str> = []
+    for r in remotes { lines.push("  ${r.name}  ${mask_passwords(r.url)}") }
+    let summary = "Fetch from all ${remotes.len()} remotes, one at a time:\n${std.text.join(lines, "\n")}\n\nFetch bookmarks and commits from each remote. Tracked bookmarks may update local bookmarks and the working copy. No local commits are pushed."
+    let kept: Vec<jjevolved.model.Remote> = []
+    for r in remotes { kept.push(r.clone()) }
+    RemoteReview { summary, remotes: kept }
+}
+
+priv fn has_remotes(configured: [jjevolved.model.Remote], wanted: [jjevolved.model.Remote]) -> bool {
+    for w in wanted { if !configured.any({ c => c.name == w.name && c.url == w.url }) { return false } }
+    true
+}
+
+/// Where a bookmark is, for publishing it on a revision.
+priv struct PublishState { local: Option<jjevolved.model.Bookmark>, there: Option<jjevolved.model.Bookmark>, is_placed: bool }
+
+priv fn publish_state(name: str, remote: str, commit_id: str, bookmarks: [jjevolved.model.Bookmark]) -> PublishState fails { jjevolved.model.JjError } {
+    let local = find_bookmark(bookmarks, name, "")
+    let there = find_bookmark(bookmarks, name, remote)
+    check_no_conflict(local, there)?
+    if there is .Some(t) && !t.is_tracked {
+        fail jj_error("$name@$remote already exists and is not tracked. Track it from the bookmark browser, or choose another name.")
+    }
+    let is_placed = match local { .Some(b) => b.targets.len() == 1 && b.targets[0] == commit_id, .None => false }
+    PublishState { local, there, is_placed }
+}
+
+/// A publish has no dry run, because its bookmark isn't there yet. What it does is worked out from the history.
+priv fn review_publish(h: Helper, name: str, remote: str, revision: jjevolved.model.Revision, bookmarks: [jjevolved.model.Bookmark], operation_id: str) -> RemoteReview needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    if name.is_empty() { fail jj_error("Enter a bookmark name.") }
+    let _ = new_bookmark_name(name)?
+    let target = revision.commit_id.clone()
+    let state = publish_state(name, remote, target, bookmarks)?
+    let commits = log_revisions(h, h.bulk, "(::$target ~ ::remote_bookmarks(remote=${exact_name(remote)})) ~ root()", operation_id, .None)?
+    // jj refuses these only when it pushes, after the bookmark would have been made.
+    for c in commits {
+        if c.has_conflict { fail jj_error("JJ will not push ${jjevolved.model.label(c)} because it has conflicts. Resolve them first.") }
+        if c.description.trim().is_empty() { fail jj_error("JJ will not push ${jjevolved.model.label(c)} because it has no description. Describe it first.") }
+    }
+    let previous = targets_or(state.there, "")
+    let advance: u64 = 0
+    let old = match state.local { .Some(b) if !state.is_placed && b.targets.len() == 1 => b.targets[0].clone(), _ => "" }
+    if !old.is_empty() {
+        // The old target is in the answer only when it is an ancestor. It isn't counted.
+        let path = log_revisions(h, h.bulk, "($old & ::$target) | $old..$target", operation_id, .None)?
+        if path.any({ r => r.commit_id == old }) { advance = path.len() - 1 }
+    }
+    let count = "$advance commit${plural_s(advance)}"
+    let summary = "Publish ${subject(revision)}\n\n"
+    if advance > 0 { summary.push("Advance bookmark $name by $count to this change, then push it.\n  from $old\n  to   $target\n\n") }
+    let now_at = targets_or(state.local, "")
+    let how = if state.is_placed { "already on this change" } else if advance > 0 { "advance $count" } else if now_at.is_empty() { "create" } else { "move from $now_at" }
+    summary.push("Bookmark: $name ($how)\nTracking: ${if state.there.is_some() { "already tracking" } else { "start tracking" }} $name@$remote\n")
+    let push = if previous == target { "remote is already up to date" } else if previous.is_empty() { "add $name@$remote at $target" } else { "move $name@$remote from $previous to $target" }
+    summary.push("Push:     $push\n\n")
+    let lines: Vec<str> = []
+    for c in commits { lines.push("  ${subject(c)}") }
+    summary.push(if lines.is_empty() { "No new commits to publish." } else { "Commits to publish (${lines.len()}):\n${std.text.join(lines, "\n")}" })
+
+    let caution: Option<str> = .None
+    if state.there is .Some(t) && t.targets.len() == 1 && t.targets[0] != target {
+        let from = t.targets[0].clone()
+        if log_revisions(h, h.fast, "$from & ::$target", operation_id, .None)?.is_empty() {
+            let is_back = !log_revisions(h, h.fast, "$target & ::$from", operation_id, .None)?.is_empty()
+            caution = .Some(drops(name, remote, if is_back { "backward" } else { "sideways" }))
+        }
+    }
+    RemoteReview { summary, caution }
+}
+
+/// A description's body can have lines that look like part of the review.
+priv fn subject(r: jjevolved.model.Revision) -> str { jjevolved.model.label(r).split("\n")[0].clone() }
+
+/// "a", "a and b" or "a, b and c".
+priv fn listed(items: [str]) -> str {
+    let n = items.len()
+    if n < 2 { return joined(items, "") }
+    "${joined(items[0..n - 1], ", ")} and ${items[n - 1]}"
+}
+
+/// The review of deleting a bookmark. It names every remote that tracks it, since a later push would delete it there.
+priv fn review_deletion(root: str, name: str, remotes: [str], push: bool, bookmarks: [jjevolved.model.Bookmark]) -> RemoteReview needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    let tracked: Vec<jjevolved.model.Bookmark> = []
+    let there: Vec<str> = []
+    for b in bookmarks {
+        if b.name != name || !jjevolved.model.is_real_remote(b) || !b.is_tracked || b.targets.is_empty() { continue }
+        tracked.push(b.clone())
+        there.push("$name@${b.remote}")
+    }
+    let is_one = tracked.len() == 1
+    if !push {
+        let stays = if is_one { "stays on the remote, where a later push of this bookmark would delete it" } else { "stay on their remotes, where a later push of this bookmark to each would delete it there" }
+        return RemoteReview { summary: if tracked.is_empty() { "Local deletion only. Remote bookmarks are not pushed." } else { "Local deletion only. ${listed(there)} $stays." } }
+    }
+    if remotes.is_empty() { fail jj_error("$name@a remote is no longer a tracked remote bookmark. Reload bookmarks.") }
+    for r in remotes {
+        if !tracked.any({ b => b.remote == r }) { fail jj_error("$name@$r is no longer a tracked remote bookmark. Reload bookmarks.") }
+    }
+    let added: Vec<str> = []
+    for b in tracked { if !remotes.any({ r => r == b.remote }) { added.push("$name@${b.remote}") } }
+    if !added.is_empty() { fail jj_error("${listed(added)} now ${if added.len() == 1 { "tracks" } else { "track" }} this bookmark too. Reload bookmarks.") }
+    let configured = parse_remotes(run(root, ["--ignore-working-copy", "git", "remote", "list"])?)?
+    let chosen: Vec<jjevolved.model.Remote> = []
+    let lines: Vec<str> = []
+    let names: Vec<str> = []
+    for r in remotes {
+        let at = find_remote(configured, r)?
+        let what = "delete $name@$r, last fetched at ${targets_or(find_bookmark(tracked, name, r), "")}"
+        lines.push(if remotes.len() == 1 { "Then push the deletion to $r (${mask_passwords(at.url)}):\n  $what" } else { "  $r (${mask_passwords(at.url)}): $what" })
+        names.push(r.clone())
+        chosen.push(at)
+    }
+    let where_to = std.text.join(lines, "\n")
+    if names.len() > 1 {
+        where_to = "Then push the deletion to each of the ${names.len()} remotes that track it, one at a time:\n$where_to\n\nIf a push fails, the remotes before it keep the deletion and the ones after it are not pushed."
+    }
+    let pushes = if names.len() == 1 { "push" } else { "pushes" }
+    let last = if names.len() == 1 { "push" } else { "last push" }
+    RemoteReview { remotes: chosen, summary: "$where_to\n\nDeleting the bookmark on ${listed(names)} cannot be undone locally. Undo does not bring back the local bookmark either: the deletion and the $pushes are separate operations, and undo reverts the $last, which changes nothing here. To get the local bookmark back, restore the operation before the deletion from operation history. JJ rejects a push if the remote changed since the last fetch." }
+}
+
+// Applying
+
+/// Since jj 0.46 --remote is a pattern too, so it names exactly one.
+priv fn push_args(remote: str, name: str) -> Vec<str> { ["git", "push", "--remote", exact_name(remote), "--bookmark", exact_name(name)] }
+
+priv fn fetch_args(remote: str) -> Vec<str> { ["git", "fetch", "--remote", exact_name(remote)] }
+
+/// Runs a fetch or push on `operation_id` and answers what jj printed. With --at-op jj leaves the files in the folder alone.
+priv fn network(root: str, operation_id: str, args: [str], is_cancelled: () -> bool) -> str needs { std.sys.Process, std.sys.Env, std.sys.ProcSys } fails { jjevolved.model.ApplyError } {
+    let all: Vec<str> = ["--at-op", operation_id.clone()]
+    for a in args { all.push(a.clone()) }
+    run_once(root, all, NETWORK_TIMEOUT_NS, WRITE_GRACE_NS, is_cancelled) catch {
+        e => fail match e {
+            .Failed { message } => jjevolved.model.ApplyError.Failed { message: with_hint(message) }
+            _ => e.clone()
+        }
+    }
+}
+
+/// jj's reason for a failed fetch or push, with what to do unless jj refused before it contacted the remote.
+priv fn with_hint(message: str) -> str {
+    let lines: Vec<str> = []
+    let is_local = false
+    for line in message.split("\n") {
+        // jj announces a fetch before it starts.
+        if line.starts_with("Fetching from Git remotes: ") { continue }
+        for start in [
+            "Refusing to create new remote bookmark", "Non-tracking remote bookmark", "No git remote named", "No git remotes to fetch from", "Won't push commit"
+        ] { is_local = is_local || line.starts_with("Error: $start") }
+        is_local = is_local || line.starts_with("Error: Bookmark ") && line.contains(" is conflicted")
+        lines.push(line.clone())
+    }
+    let said = std.text.join(lines, "\n")
+    if is_local { return said }
+    "$said\nRemote operation failed. For authentication, configure Git credentials or SSH in your terminal. After a rejected push, fetch and push again. If the connection was interrupted, fetch to check the remote before retrying."
+}
+
+/// The newest operation, if it is `previous` or was made directly on it. Otherwise another jj command came in between.
+priv fn operation_after(root: str, previous: str, output: str) -> Option<str> needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    let line = run(root, ["--ignore-working-copy", "op", "log", "--no-graph", "--limit", "1", "-T", "id ++ \" \" ++ parents.map(|p| p.id()).join(\",\")"])?.trim()
+    if line.starts_with("$previous ") { return .Some(previous.clone()) }
+    // jj makes no operation when nothing changed, so a new one isn't its own.
+    if has_line(output, "Nothing changed.") || !line.ends_with(" $previous") { return .None }
+    .Some(line.split(" ")[0].clone())
+}
+
+/// Runs a local step before a push and answers its operation. It ignores the working copy, so that edited files can't slip in.
+priv fn local_step(root: str, args: [str], previous: str, interrupted: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.ProcSys } fails { jjevolved.model.ApplyError } {
+    let all: Vec<str> = ["--ignore-working-copy"]
+    for a in args { all.push(a.clone()) }
+    let output = run_once(root, all, TIMEOUT_NS, WRITE_GRACE_NS, { => false }) catch { e => fail with_advice(e) }
+    next_step(root, previous, output, interrupted)?
+}
+
+priv fn next_step(root: str, previous: str, output: str, interrupted: str) -> str needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.ApplyError } {
+    let next = operation_after(root, previous, output) catch {
+        jjevolved.model.JjError { message } => fail .Failed { message: "$interrupted\n$message" }
+    }
+    next ?? fail .Failed { message: interrupted.clone() }
+}
+
+/// `prepared` was checked: its operation is the newest and its remotes are the same.
+priv fn apply_remote(root: str, prepared: jjevolved.model.PreparedMutation, is_cancelled: () -> bool) -> jjevolved.model.Applied needs { std.sys.Process, std.sys.Env, std.sys.ProcSys } fails { jjevolved.model.ApplyError } {
+    let at = prepared.operation_id.clone()
+    match prepared.action {
+        .Fetch { remote } => apply_fetches(root, [remote.clone()], false, at, is_cancelled)?
+        .FetchAll { remotes } => {
+            let names: Vec<str> = []
+            for r in remotes { names.push(r.name.clone()) }
+            apply_fetches(root, names, true, at, is_cancelled)?
+        }
+        .Push { remote, name } => {
+            let output = network(root, at, push_args(remote, name), is_cancelled) catch {
+                e => fail match e {
+                    .Refused { message } => jjevolved.model.ApplyError.Refused { message: "$message Nothing was sent to $remote." }
+                    .Unknown { message } => jjevolved.model.ApplyError.Unknown { message: "$message\n$name@$remote may already have the new target; fetch to check before pushing again." }
+                    _ => e.clone()
+                }
+            }
+            pushed("Pushed", name, remote, output)?
+        }
+        .Publish { remote, name, revision } => apply_publish(root, name, remote, revision.commit_id, at, is_cancelled)?
+        .BookmarkDelete { name, remotes, .. } => apply_deletion(root, name, remotes, at, is_cancelled)?
+        _ => fail .Refused { message: "Expected a remote action." }
+    }
+}
+
+/// A push that matched nothing did nothing.
+priv fn pushed(verb: str, name: str, remote: str, output: str) -> jjevolved.model.Applied fails { jjevolved.model.ApplyError } {
+    let text = push_report(verb, name, remote, output) catch { jjevolved.model.JjError { message } => fail .Failed { message } }
+    jjevolved.model.Applied { report: terminal_text(text) }
+}
+
+priv fn apply_publish(root: str, name: str, remote: str, commit_id: str, operation_id: str, is_cancelled: () -> bool) -> jjevolved.model.Applied needs { std.sys.Process, std.sys.Env, std.sys.ProcSys } fails { jjevolved.model.ApplyError } {
+    // As of the reviewed operation, which is what the push sends. A later move of the bookmark must not pass for the reviewed one.
+    let state = try { publish_state(name, remote, commit_id, jj_bookmarks(root, operation_id)?)? } catch {
+        jjevolved.model.JjError { message } => fail .Refused { message }
+    }
+    let quoted = new_bookmark_name(name) catch { jjevolved.model.JjError { message } => fail .Refused { message } }
+    if is_cancelled() { fail .Refused { message: "Cancelled. Nothing was sent to $remote." } }
+    let interrupted = "Another jj command changed the repository during this publish, so nothing was pushed to $remote. Check the bookmark $name, then publish again."
+    let at = operation_id.clone()
+    if !state.is_placed {
+        let args: Vec<str> = if state.local.is_some() { ["bookmark", "set", "--allow-backwards"] } else { ["bookmark", "create"] }
+        args.append_move(["--revision", commit_id.clone(), "--", quoted])
+        at = local_step(root, args, at, interrupted)?
+    }
+    if state.there.is_none() {
+        at = local_step(root, ["bookmark", "track", "--remote", exact_name(remote), "--", exact_name(name)], at, interrupted) catch {
+            e => fail after_step(e, "The local bookmark $name is set, but nothing was sent to $remote.")
+        }
+    }
+    let kept = "The local bookmark $name is set and tracks $remote"
+    let output = network(root, at, push_args(remote, name), is_cancelled) catch {
+        e => fail match e {
+            .Refused { message } => jjevolved.model.ApplyError.Failed { message: "$message Nothing was sent to $remote.\n$kept. Publish again to push it." }
+            .Failed { message } => jjevolved.model.ApplyError.Failed { message: "$message\n$kept; only the push failed. Publish again to retry." }
+            .Unknown { message } => jjevolved.model.ApplyError.Unknown { message: "$message\nThe remote may already have the new target; fetch to check.\n$kept. Publish again to retry." }
+        }
+    }
+    pushed("Published", name, remote, output)?
+}
+
+/// `e` of a later step, which can't be `Refused` any more, with what the earlier ones did.
+priv fn after_step(e: jjevolved.model.ApplyError, done: str) -> jjevolved.model.ApplyError {
+    match e {
+        .Refused { message } => jjevolved.model.ApplyError.Failed { message: "$message\n$done" }
+        .Failed { message } => jjevolved.model.ApplyError.Failed { message: "$message\n$done" }
+        .Unknown { message } => jjevolved.model.ApplyError.Unknown { message: "$message\n$done" }
+    }
+}
+
+/// Deletes the bookmark here, then on each remote in turn.
+priv fn apply_deletion(root: str, name: str, remotes: [str], operation_id: str, is_cancelled: () -> bool) -> jjevolved.model.Applied needs { std.sys.Process, std.sys.Env, std.sys.ProcSys } fails { jjevolved.model.ApplyError } {
+    if is_cancelled() { fail .Refused { message: "Cancelled. Nothing was deleted." } }
+    let retry = "To retry, open the bookmark browser and choose $name, then Push deletion. To keep the bookmark instead, restore the operation before the deletion from operation history."
+    let interrupted = "Another jj command changed the repository during this deletion"
+    let at = local_step(root, ["bookmark", "delete", "--", exact_name(name)], operation_id, "$interrupted, so nothing was pushed. ${kept_on(name, [], remotes)}. $retry")?
+    let was: Vec<str> = []
+    let i: u64 = 0
+    while i < remotes.len() {
+        let remote = remotes[i].clone()
+        let after = remotes[i + 1..]
+        let others = if after.is_empty() { "" } else { " Not pushed: ${joined(after, ", ")}." }
+        let done = remotes[0..i]
+        let which = if remotes.len() == 1 { "" } else { " to $remote" }
+        let output = network(root, at, push_args(remote, name), is_cancelled) catch {
+            e => fail match e {
+                .Refused { message } => jjevolved.model.ApplyError.Failed { message: "$message Nothing was sent to $remote.$others\n${kept_on(name, done, remotes[i..])}. $retry" }
+                .Failed { message } => jjevolved.model.ApplyError.Failed { message: "$message\n${kept_on(name, done, remotes[i..])}; only the push$which failed.$others $retry" }
+                .Unknown { message } => jjevolved.model.ApplyError.Unknown { message: "$message\n$name@$remote may already be deleted; fetch to check.$others\n${kept_on(name, done, after)}. $retry" }
+            }
+        }
+        check_matched(name, remote, output) catch {
+            jjevolved.model.JjError { message } => fail .Failed { message: "$message\n${kept_on(name, done, remotes[i..])}.$others $retry" }
+        }
+        if change_of(name, output) is .Some(c) && c.kind == .Delete {
+            was.push(if remotes.len() == 1 { short_commit(c.from) } else { "${short_commit(c.from)} on $remote" })
+        }
+        i += 1
+        if i < remotes.len() { at = next_step(root, at, output, "$interrupted.$others ${kept_on(name, remotes[0..i], after)}. $retry")? }
+    }
+    let gone = if was.is_empty() { "" } else { "\nwas ${std.text.join(was, ", ")}" }
+    jjevolved.model.Applied { report: terminal_text("Deleted $name here and on ${joined(remotes, ", ")}$gone") }
+}
+
+/// Where a bookmark is gone and where it is left, after a deletion that stopped.
+priv fn kept_on(name: str, done: [str], left: [str]) -> str {
+    let gone: Vec<str> = []
+    for r in done { gone.push("$name@$r") }
+    let rest: Vec<str> = []
+    for r in left { rest.push("$name@$r") }
+    let text = "The local bookmark $name was deleted"
+    if !gone.is_empty() { text.push(", and so was ${listed(gone)}") }
+    if !rest.is_empty() { text.push(", but ${listed(rest)} still ${if rest.len() == 1 { "exists" } else { "exist" }}") }
+    text
+}
+
+/// Fetches from each remote in turn. One `jj git fetch` for all would stop at the first failure without saying what the
+/// others brought.
+priv fn apply_fetches(root: str, remotes: [str], is_all: bool, operation_id: str, is_cancelled: () -> bool) -> jjevolved.model.Applied needs { std.sys.Process, std.sys.Env, std.sys.ProcSys } fails { jjevolved.model.ApplyError } {
+    let before = jj_bookmarks(root, operation_id) catch { jjevolved.model.JjError { message } => fail .Refused { message } }
+    let change = working_copy_change(root, operation_id)
+    let at = operation_id.clone()
+    let is_alone = true
+    let results: Vec<(str, str)> = []
+    let failure: Option<jjevolved.model.ApplyError> = .None
+    for i in 0..remotes.len() {
+        let remote = remotes[i].clone()
+        let output = ""
+        match (try network(root, at, fetch_args(remote), is_cancelled)) {
+            .Ok(said) => {
+                output = said.clone()
+                results.push((remote.clone(), said.clone()))
+            }
+            .Err(e) => failure = .Some(if is_all { after_fetches(e, results, remote, remotes[i + 1..]) } else { e.clone() })
+        }
+        // A fetch that was stopped can have landed all the same.
+        match (try operation_after(root, at, output)) {
+            .Ok(next) => if next is .Some(id) && (id == at || is_fetch(root, id)) { at = id.clone() } else { is_alone = false }
+            .Err(_) => is_alone = false
+        }
+        if failure.is_some() { break }
+        if !is_alone && i + 1 < remotes.len() {
+            failure = .Some(.Failed { message: "Another jj command changed the repository during this fetch. Fetched ${fetched_names(results)}; not fetched: ${joined(remotes[i + 1..], ", ")}." })
+            break
+        }
+    }
+    let folder = if results.is_empty() && at == operation_id && is_alone { jjevolved.model.Applied {} } else {
+        update_folder(root, change, operation_id, if is_alone { .Some(at) } else { .None })
+    }
+    if failure is .Some(e) {
+        if folder.report.is_empty() { fail e.clone() }
+        fail after_step(e, folder.report)
+    }
+    let report = if is_all { fetch_all_report(results) } else { fetch_report(results[0].0, results[0].1) }
+    // The fetch is done, so when the bookmarks can't be read again only their conflicts go unmentioned.
+    let conflicted: Vec<str> = []
+    for b in jj_bookmarks(root, "@") ?? [] {
+        let was = match find_bookmark(before, b.name, "") { .Some(w) => w.has_conflict, .None => false }
+        if b.remote.is_empty() && b.has_conflict && !was { conflicted.push(b.name.clone()) }
+    }
+    report = with_conflicts(report, conflicted)
+    if !folder.report.is_empty() { report.push("\n${folder.report}") }
+    jjevolved.model.Applied { report: terminal_text(report), kept_edit: folder.kept_edit }
+}
+
+priv fn fetched_names(results: [(str, str)]) -> str {
+    let names: Vec<str> = []
+    for r in results { names.push(r.0.clone()) }
+    std.text.join(names, ", ")
+}
+
+/// `e` of a fetch from several, with what the others did.
+priv fn after_fetches(e: jjevolved.model.ApplyError, results: [(str, str)], remote: str, left: [str]) -> jjevolved.model.ApplyError {
+    let done = if results.is_empty() { if e is .Unknown { .. } { "Nothing was fetched before it." } else { "Nothing was fetched." } } else { "Fetched ${fetched_names(results)}." }
+    let rest = if left.is_empty() { "" } else { "; not fetched: ${joined(left, ", ")}" }
+    match e {
+        .Refused { message } => if results.is_empty() { .Refused { message: "$message Nothing was fetched." } } else { .Failed { message: "$message $done Not started: $remote$rest." } }
+        .Failed { message } => jjevolved.model.ApplyError.Failed { message: "$message\n$done Failed on $remote$rest." }
+        .Unknown { message } => jjevolved.model.ApplyError.Unknown { message: "$message $done Stopped during $remote$rest." }
+    }
+}
+
+/// Whether an operation is a fetch. After one that failed, the newest operation can be another command's.
+priv fn is_fetch(root: str, operation_id: str) -> bool needs { std.sys.Process, std.sys.Env } {
+    (run(root, ["--ignore-working-copy", "--at-op", operation_id.clone(), "op", "log", "--no-graph", "--limit", "1", "-T", "description"]) ?? "").starts_with("fetch from git remote")
+}
+
+/// Whether the fetches moved the working copy to another commit, and nothing came after them. `fetched` is their last operation.
+priv fn moved_folder(root: str, before: str, fetched: str) -> bool needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    let was = working_copy_commit(root, before)?
+    op_id(root)? == fetched && was != working_copy_commit(root, fetched)?
+}
+
+priv fn working_copy_commit(root: str, operation_id: str) -> str needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    run(root, ["--ignore-working-copy", "--at-op", operation_id.clone(), "log", "--no-graph", "-r", "@", "-T", "commit_id"])?
+}
+
+/// Whether `head` only joins the fetch with a snapshot of the folder as it was before the fetch, which holds the edits made meanwhile.
+priv fn joins_snapshot(root: str, head: str, before: str, fetched: str) -> bool needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    let template = "parents.map(|p| p.id() ++ \" \" ++ p.parents().map(|q| q.id()).join(\",\") ++ \" \" ++ p.description().first_line()).join(\"\\n\")"
+    let parents = run(root, ["--ignore-working-copy", "--at-op", head.clone(), "op", "log", "--no-graph", "--limit", "1", "-T", template])?.trim().split("\n")
+    parents.len() == 2 && parents.any({ p => p.starts_with("$fetched ") }) && parents.any({ p => p.ends_with(" $before snapshot working copy") })
+}
+
+/// The change ID of the working copy as of an operation, or empty.
+priv fn working_copy_change(root: str, operation_id: str) -> str needs { std.sys.Process, std.sys.Env } {
+    run(root, ["--ignore-working-copy", "--at-op", operation_id.clone(), "log", "--no-graph", "-r", "@", "-T", "change_id"]) ?? ""
+}
+
+/// The commits of a change as of an operation, without the working copy's own.
+priv fn other_versions(root: str, change: str, operation_id: str) -> Vec<str> needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    let ids: Vec<str> = []
+    let output = run(root, [
+        "--ignore-working-copy", "--at-op", operation_id.clone(), "log", "--no-graph", "-r", "change_id($change) ~ @", "-T", "commit_id ++ \"\\n\""
+    ])?
+    for line in output.split("\n") { if !line.is_empty() { ids.push(line.clone()) } }
+    ids
+}
+
+/// Brings the files in the folder up to date when a fetch rewrote the change they belong to. The folder was up to date at
+/// `before`: applying is refused otherwise. `fetched` is the last fetch's operation, or none when another command ran
+/// meanwhile. The folder is updated only when it is certain that the fetch made it stale. jj saves edits before it changes files, so one made while the fetch ran
+/// stays in the repository, but in another version of the change. Which one to keep is the user's decision.
+priv fn update_folder(root: str, change: str, before: str, fetched: Option<str>) -> jjevolved.model.Applied needs { std.sys.Process, std.sys.Env, std.sys.ProcSys } {
+    match (try run(root, ["status"])) {
+        .Ok(_) => return jjevolved.model.Applied {}
+        .Err(jjevolved.model.JjError { message }) => if !message.contains("working copy is stale") {
+            return jjevolved.model.Applied { report: "The working copy could not be checked after the fetch: $message" }
+        }
+    }
+    let own = fetched ?? ""
+    if own.is_empty() || !(moved_folder(root, before, own) ?? false) {
+        return jjevolved.model.Applied { report: "The files in the folder are out of date, and another jj command may have caused that, so they were left as they are. Run `jj workspace update-stale` in a terminal. It saves your edits first." }
+    }
+    let by_hand = "The fetch rewrote the change you are on, but the files in the folder may not be updated. Your edits are still there. Run `jj workspace update-stale` in a terminal."
+    let said = run_once(root, ["workspace", "update-stale"], TIMEOUT_NS, WRITE_GRACE_NS, { => false }) catch {
+        jjevolved.model.ApplyError.Refused { message } => return jjevolved.model.Applied { report: "$by_hand\n$message" }
+        jjevolved.model.ApplyError.Failed { message } => return jjevolved.model.Applied { report: "$by_hand\n$message" }
+        jjevolved.model.ApplyError.Unknown { message } => return jjevolved.model.Applied { report: "$by_hand\n$message" }
+    }
+    let report = "The fetch rewrote the change you are on, and the files in the folder were updated."
+    for line in said.split("\n") { if line.starts_with("Added ") && line.contains(" files, modified ") { report = "$report ${line.trim()}." } }
+    let is_edit = false
+    let versions = try {
+        let head = op_id(root)?
+        if head == own { return jjevolved.model.Applied { report } }
+        is_edit = joins_snapshot(root, head, before, own)?
+        let known = other_versions(root, change, own)?
+        let found: Vec<str> = []
+        for id in other_versions(root, change, head)? { if !known.contains(id) { found.push(id.clone()) } }
+        found
+    } catch {
+        jjevolved.model.JjError { message } => return jjevolved.model.Applied { report: "$report\nAn edit made during the fetch may be in another version of this change. It could not be looked up: $message" }
+    }
+    if versions.is_empty() { return jjevolved.model.Applied { report } }
+    let id = versions[0].clone()
+    if versions.len() > 1 || !is_edit {
+        return jjevolved.model.Applied { report: "$report\nThis change now has other versions: ${std.text.join(versions, ", ")}. If you edited files during the fetch, the edits may be in one of them. To go to one, select it and press e, or run jj edit with its ID." }
+    }
+    jjevolved.model.Applied {
+        report: "$report\nAn edit made during the fetch was kept, but is not in the folder now. It is in commit ${id[0..std.num.min(12, id.len())]}, another version of this change. To go to it, select it and press e, or run jj edit $id."
+        kept_edit: .Some(id)
+    }
+}

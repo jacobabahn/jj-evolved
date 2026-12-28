@@ -1,0 +1,56 @@
+namespace jjevolved.repository
+
+/// Only jj's own attributes identify the command. Never search a patch or a
+/// description for a command to clean up: both can contain an exact copy.
+priv fn readable_operation(root: str, id: str, shown: str) -> str needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    if !shown.contains("'--config=jje.write=") { return shown.clone() }
+    let args = run(root, ["--ignore-working-copy", "--at-op", id.clone(), "op", "log", "--no-graph", "-n1", "-T", "self.attributes()"])?
+    let readable = readable_args(args)
+    if readable == args { return shown.clone() }
+    let pos = shown.find("\nargs: ") ?? return shown.clone()
+    let at = pos + 1
+    if !shown[at..].starts_with(args) { return shown.clone() }
+    "${shown[0..at]}$readable${shown[at + args.len()..]}"
+}
+
+/// jj 0.47.1 quotes these exact flags. Stop before any free-form argument,
+/// including a message, bookmark name or path.
+priv fn readable_args(args: str) -> str {
+    let plain = "args: jj --no-pager "
+    let color = "$plain'--color=never' "
+    let prefix = if args.starts_with(color) { color.clone() } else { plain.clone() }
+    let start = "$prefix'--config=jje.write="
+    if !args.starts_with(start) { return args.clone() }
+    let bytes: [u8] = args
+    let at = start.len()
+    while at < bytes.len() && std.text.is_ascii_digit(bytes[at]) { at += 1 }
+    if at == start.len() || !args[at..].starts_with("' ") { return args.clone() }
+    at += 2
+    let out = prefix.clone()
+    for _ in 0..3 {
+        let flag = ""
+        for word in ["new ", "edit ", "abandon ", "describe --editor ", "describe ", "squash --from ", "--into ",
+                     "rebase --source ", "rebase --revisions ", "--onto ", "--insert-before ", "--insert-after "] {
+            if args[at..].starts_with(word) { flag = word.clone(); break }
+        }
+        if flag.is_empty() { break }
+        let start_id = at + flag.len()
+        if !args[start_id..].starts_with("'exactly(") { break }
+        let first = start_id + "'exactly(".len()
+        let end = first
+        while end < bytes.len() && is_hex_digit(bytes[end]) { end += 1 }
+        if end - first != 40 && end - first != 64 { break }
+        let id = args[first..end].clone()
+        let guard = "'${visible(id)}'"
+        if !args[start_id..].starts_with(guard) { break }
+        let next = start_id + guard.len()
+        if next < bytes.len() && bytes[next] != ' ' { break }
+        out.push("$flag$id")
+        at = next
+        if at == bytes.len() { break }
+        out.push(" ")
+        at += 1
+    }
+    out.push(args[at..])
+    out
+}

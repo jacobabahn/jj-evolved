@@ -1,0 +1,311 @@
+namespace jjevolved.app
+
+priv fn at_jobs(mut s: State) -> str {
+    let out: Vec<str> = []
+    for e in s.effects {
+        if e is .Run(.Navigate { expression, .. }) { out.push("find $expression") }
+        if e is .Run(.Status { .. }) { out.push("status") }
+        if e is .Run(.Prepare { action, .. }) { out.push(if action is .Edit { .. } { "prepare edit" } else { "prepare" }) }
+        if e is .Run(.Files { revision, .. }) { out.push("files ${revision.commit_id}") }
+    }
+    s.effects.clear()
+    std.text.join(out, ", ")
+}
+
+test "actions: Space lists them, the filter narrows them and Enter starts one" {
+    let s = mt_ready("a b w")
+    mt_pick(mut s, "b")
+    s.effects.clear()
+    mt_key(mut s, ' ')
+    assert mt_mode(s) == "pick" && s.picker.title == "Actions"
+    mt_key(mut s, '/')
+    for c: u32 in "changed files".chars() { mt_key(mut s, c) }
+    mt_key(mut s, terminal.KEY_ENTER)
+    assert mt_mode(s) == "browse" && s.is_busy && at_jobs(mut s) == "files cb"
+}
+
+test "actions: Edit is reviewed here, and the menu itself writes nothing" {
+    let s = mt_ready("a b w")
+    mt_pick(mut s, "b")
+    s.effects.clear()
+    mt_key(mut s, ' ')
+    mt_key(mut s, '/')
+    for c: u32 in "make working".chars() { mt_key(mut s, c) }
+    assert s.effects.is_empty()
+    mt_key(mut s, terminal.KEY_ENTER)
+    assert at_jobs(mut s) == "prepare edit" && !(s.work is .PrepareNow)
+}
+
+test "actions: Squash opens the form for every file of the change" {
+    let s = mt_ready("a b w")
+    mt_pick(mut s, "b")
+    mt_key(mut s, ' ')
+    mt_key(mut s, '/')
+    for c: u32 in "squash".chars() { mt_key(mut s, c) }
+    s.effects.clear()
+    mt_key(mut s, terminal.KEY_ENTER)
+    assert mt_mode(s) == "form" && s.form.source.commit_id == "cb" && at_jobs(mut s) == ""
+    mt_key(mut s, terminal.KEY_ESCAPE)
+    assert mt_mode(s) == "browse"
+}
+
+test "actions: Escape clears the filter first and then closes the menu" {
+    let s = mt_ready("a w")
+    s.effects.clear()
+    mt_key(mut s, ' ')
+    mt_key(mut s, '/')
+    s.on_paste("zzz\nq", 0)
+    assert s.picker.is_empty() && s.message.starts_with("No matching actions.")
+    mt_key(mut s, terminal.KEY_ENTER)
+    assert mt_mode(s) == "pick" && s.effects.is_empty()
+    mt_key(mut s, terminal.KEY_ESCAPE)
+    assert mt_mode(s) == "pick" && !s.picker.is_empty()
+    mt_key(mut s, terminal.KEY_ESCAPE)
+    assert mt_mode(s) == "browse"
+}
+
+test "navigation: one target is selected, several are listed, none is said" {
+    let s = mt_ready("a b w")
+    s.effects.clear()
+    mt_key(mut s, '[')
+    assert s.is_busy && at_jobs(mut s).starts_with("find parents(")
+    let request = s.request
+    s.on_reply(.Navigated { request, targets: [mt_revision("b")], included: [] }, 0)
+    assert mt_selected(s) == "cb" && !s.is_busy
+    mt_key(mut s, ']')
+    assert at_jobs(mut s) == "find children(cb)"
+    let again = s.request
+    s.on_reply(.Navigated { request: again, targets: [mt_revision("a"), mt_revision("w")], included: ["ca"] }, 0)
+    assert mt_mode(s) == "pick" && s.picker.title == "Choose child"
+    mt_key(mut s, 'j')
+    mt_key(mut s, terminal.KEY_ENTER)
+    assert mt_mode(s) == "browse" && mt_selected(s) == "cw"
+    mt_key(mut s, ']')
+    let last = s.request
+    s.on_reply(.Navigated { request: last, targets: [], included: [] }, 0)
+    assert s.preview.diff.text == "No child." && !s.is_busy && mt_selected(s) == "cw"
+}
+
+test "status: w shows it until the user goes elsewhere, and a late one isn't shown" {
+    let s = mt_ready("a b w")
+    s.effects.clear()
+    mt_key(mut s, 'w')
+    assert at_jobs(mut s) == "status" && s.preview_title == "Working-copy status"
+    let request = s.diff_request
+    s.on_reply(.StatusRead { request, text: "clean", is_error: false }, 0)
+    assert s.preview.diff.text == "clean"
+    mt_key(mut s, 'w')
+    let late = s.diff_request
+    mt_key(mut s, 'k')
+    mt_key(mut s, 'j')
+    mt_key(mut s, 'k')
+    s.on_reply(.StatusRead { request: late, text: "late", is_error: false }, 0)
+    assert s.preview_title == "Change preview" && s.preview.diff.text != "late"
+}
+
+test "last error: ^E shows all of it, and Escape returns to the diff" {
+    let s = mt_ready("a b w")
+    s.on_key('e', terminal.MOD_CTRL, false, 0)
+    assert s.message == "No error has been reported."
+    s.report("first line\nsecond line", true)
+    s.report("Ready.", false)
+    s.on_key('e', terminal.MOD_CTRL, false, 0)
+    assert s.preview_title == "Last error" && s.preview.diff.text.starts_with("first line\nsecond line")
+    mt_key(mut s, terminal.KEY_ESCAPE)
+    assert s.preview_title == "Change preview"
+}
+
+/// Starts the entry of the menu whose name has `word`.
+priv fn at_choose(mut s: State, word: str) {
+    mt_key(mut s, ' ')
+    mt_key(mut s, '/')
+    for c: u32 in word.chars() { mt_key(mut s, c) }
+    mt_key(mut s, terminal.KEY_ENTER)
+}
+
+priv fn at_status(mut s: State) {
+    mt_key(mut s, 'w')
+    let request = s.diff_request
+    s.on_reply(.StatusRead { request, text: "clean", is_error: false }, 0)
+    assert s.preview_title == "Working-copy status" && s.preview.diff.text == "clean"
+}
+
+/// The parents of b, a and w, in a list with the preview of a read.
+priv fn at_listing() -> State {
+    let s = mt_ready("a b w")
+    mt_pick(mut s, "b")
+    s.effects.clear()
+    mt_key(mut s, '[')
+    s.on_reply(.Navigated { request: s.request, targets: [mt_revision("a"), mt_revision("w")], included: ["ca"] }, 0)
+    s
+}
+
+/// The diffs asked for since the last call.
+priv fn at_diffs(mut s: State) -> str {
+    let out: Vec<str> = []
+    for e in s.effects { if e is .Run(.Diff { revision, is_plain, .. }) { out.push("${revision.commit_id}${if is_plain { " plain" } else { "" }}") } }
+    s.effects.clear()
+    std.text.join(out, ", ")
+}
+
+test "actions: Escape in a review goes back to the entry it was started from" {
+    for word in ["make working", "abandon", "undo"] {
+        let s = mt_ready("a b w")
+        mt_pick(mut s, "b")
+        at_choose(mut s, word)
+        let entry = s.picker.selection()
+        assert mt_mode(s) == "pick" && s.is_busy && s.message.ends_with("…")
+        // Nothing else can be started meanwhile.
+        mt_key(mut s, terminal.KEY_ENTER)
+        mt_key(mut s, terminal.KEY_ESCAPE)
+        assert mt_mode(s) == "pick" && s.is_busy
+        mt_prepared(mut s)
+        assert mt_mode(s) == "review" && mt_is_ready(s)
+        // A new preview of it goes back there too.
+        mt_key(mut s, 'p')
+        mt_prepared(mut s)
+        assert screen_app(s).contains("Esc back")
+        mt_key(mut s, terminal.KEY_ESCAPE)
+        assert mt_mode(s) == "pick" && s.picker.selection() == entry && !s.is_busy && s.message == "" && mt_selected(s) == "cb"
+        assert screen_app(s).contains("Source ") && s.effects.is_empty()
+        mt_key(mut s, terminal.KEY_ESCAPE)
+        assert mt_mode(s) == "browse"
+    }
+}
+
+test "actions: a review that can't be made is explained in the menu" {
+    let s = mt_ready("a b w")
+    at_choose(mut s, "undo")
+    mt_failed(mut s, "Files were just edited.")
+    assert mt_mode(s) == "pick" && s.is_error && s.message == "Files were just edited." && !s.is_busy
+    assert screen_app(s).contains("Files were just edited.")
+    mt_key(mut s, terminal.KEY_ESCAPE)
+    mt_key(mut s, terminal.KEY_ESCAPE)
+    assert mt_mode(s) == "browse" && s.message == ""
+}
+
+test "actions: a review opened by its key still goes back to the graph" {
+    let s = mt_ready("a b w")
+    mt_key(mut s, 'a')
+    mt_prepared(mut s)
+    assert mt_mode(s) == "review" && screen_app(s).contains("Esc cancel") && screen_app(s).contains("Source ")
+    mt_key(mut s, terminal.KEY_ESCAPE)
+    assert mt_mode(s) == "browse"
+}
+
+test "actions: Escape in the editor goes back to the menu, and keeps asking about changed text" {
+    let s = mt_ready("a b w")
+    at_choose(mut s, "describe")
+    assert mt_mode(s) == "describe" && screen_app(s).contains("Esc back")
+    mt_key(mut s, 'x')
+    mt_key(mut s, terminal.KEY_ESCAPE)
+    assert mt_mode(s) == "describe"
+    mt_key(mut s, 'y')
+    mt_key(mut s, terminal.KEY_ESCAPE)
+    mt_key(mut s, terminal.KEY_ESCAPE)
+    assert mt_mode(s) == "pick" && s.picker.selection() == .Some(1) && !s.is_error
+    mt_key(mut s, terminal.KEY_ESCAPE)
+    mt_enter(mut s, 10 * SECOND)
+    assert mt_mode(s) == "describe" && screen_app(s).contains("Esc cancel")
+}
+
+test "navigation: the list previews what is selected, and gives the preview back" {
+    let s = at_listing()
+    assert at_diffs(mut s) == "ca plain" && s.pick_title == "Selection preview"
+    let old = s.diff_request
+    mt_key(mut s, 'k')
+    assert at_diffs(mut s) == ""
+    mt_key(mut s, 'j')
+    assert at_diffs(mut s) == "cw plain"
+    let behind = s.preview.diff.text.clone()
+    s.on_reply(.Diffed { request: old, commit_id: "ca", diff: jjevolved.preview.parse("old") }, 0)
+    assert s.pick_view.diff.text != "old"
+    let text = ""
+    for i in 0..60 { text.push("line $i\n") }
+    s.on_reply(.Diffed { request: s.diff_request, commit_id: "cw", diff: jjevolved.preview.parse(text.clone()) }, 0)
+    assert s.pick_view.diff.text == text && s.preview.diff.text == behind && s.diffs.all({ c => c.diff.text != text })
+    mt_key(mut s, terminal.KEY_PAGE_DOWN)
+    let page = s.pick_view.top.line
+    assert page > 0 && s.picker.selection() == .Some(1)
+    s.on_event(.Mouse { kind: terminal.MOUSE_SCROLL_DOWN, button: 0, col: 50, row: 5, mods: 0 }, 0)
+    assert s.pick_view.top.line == page + 3
+    mt_key(mut s, 'k')
+    s.on_reply(.DiffFailed { request: s.diff_request, message: "gone" }, 0)
+    assert s.pick_title == "Preview error" && s.pick_view.diff.text == "gone" && s.preview.diff.text == behind
+    s.effects.clear()
+    mt_key(mut s, terminal.KEY_ESCAPE)
+    assert at_diffs(mut s) == "cb" && mt_selected(s) == "cb"
+}
+
+test "navigation: the list and its preview are drawn at every size" {
+    for (cols, rows, has_preview) in at_sizes() {
+        let s = at_listing()
+        s.on_event(.Resize { cols, rows, width: 0, height: 0, inband: false }, 0)
+        let app = screen_app(s)
+        assert app.contains("─ Selection preview ─") == has_preview
+        if cols >= 40 && rows > 7 { assert app.contains("Source ") && app.contains("▶") }
+        mt_key(mut s, terminal.KEY_PAGE_DOWN)
+    }
+}
+
+priv fn at_sizes() -> Vec<(u32, u32, bool)> { [(150, 40, true), (100, 24, true), (60, 15, true), (40, 10, true), (40, 7, false), (20, 6, false), (3, 3, false), (1, 1, false)] }
+
+test "navigation: that there is no child is said in the preview, until the next diff" {
+    let s = mt_ready("a b w")
+    mt_pick(mut s, "w")
+    s.report("Something", false)
+    at_status(mut s)
+    mt_key(mut s, ']')
+    s.on_reply(.Navigated { request: s.request, targets: [], included: [] }, 0)
+    assert s.preview_title == "Navigation" && s.preview.diff.text == "No child." && s.message == "Something"
+    // An old answer doesn't replace it, and going where the user is already does.
+    s.effects.clear()
+    mt_key(mut s, '[')
+    s.on_reply(.Navigated { request: s.request, targets: [mt_revision("w")], included: [] }, 0)
+    assert mt_selected(s) == "cw" && s.preview_title == "Change preview" && s.message == "Something"
+    mt_key(mut s, 'p')
+    mt_key(mut s, ']')
+    s.on_reply(.Navigated { request: s.request, targets: [], included: [] }, 0)
+    assert s.message == "No child."
+}
+
+test "navigation: the message from before comes back, an error too" {
+    let s = mt_ready("a b w")
+    s.report("Broken", true)
+    mt_key(mut s, '[')
+    assert s.message == "Finding revision…" && !s.is_error
+    s.on_reply(.Navigated { request: s.request, targets: [mt_revision("b")], included: [] }, 0)
+    assert s.message == "Broken" && s.is_error
+    s.report("", false)
+    mt_key(mut s, '[')
+    s.on_reply(.Navigated { request: s.request, targets: [mt_revision("x")], included: [] }, 0)
+    assert s.is_busy && s.message == "Finding revision…"
+    mt_failed(mut s, "no x")
+    assert s.message == "no x" && s.is_error
+}
+
+test "status: @, ^R and closing a box go back to the diff; a refresh by itself keeps it" {
+    let s = mt_ready("a b w")
+    mt_pick(mut s, "w")
+    at_status(mut s)
+    mt_key(mut s, '@')
+    assert s.preview_title == "Change preview" && s.aside == Aside.None
+
+    at_status(mut s)
+    mt_focus(mut s)
+    mt_loaded(mut s, "a b w")
+    assert s.aside == Aside.Status
+    mt_ctrl(mut s, 'r')
+    assert s.preview_title == "Working-copy status"
+    mt_loaded(mut s, "a b w")
+    assert s.preview_title == "Change preview" && s.aside == Aside.None
+
+    let keys: Vec<u32> = [' ', 'S', 'L', 'a']
+    for key in keys {
+        at_status(mut s)
+        mt_key(mut s, key)
+        if key == 'a' { mt_prepared(mut s) }
+        mt_key(mut s, terminal.KEY_ESCAPE)
+        assert mt_mode(s) == "browse" && s.preview_title == "Change preview"
+    }
+}

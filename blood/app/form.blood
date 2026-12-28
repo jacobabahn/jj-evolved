@@ -1,0 +1,238 @@
+/// The squash form in the app: opening it, reading what it asks for, and applying its review.
+namespace jjevolved.app
+
+/// The most revisions a search counts that names several.
+const RESOLVE_LIMIT: u64 = 100
+
+/// The form while it is open. What was chosen and typed is in `State.form`.
+pub struct OpenForm {
+    /// The files list it was opened from, still open behind it. None goes back to browsing.
+    pub back: Option<Files> = .None
+}
+
+/// What the form is waiting for, and how long its review has been on screen.
+pub struct FormWork {
+    /// Another number for every form, so that no answer reaches a later one.
+    pub id: u64 = 0
+    /// The form and request of every job that isn't answered yet.
+    pub asked: Vec<(u64, u64)> = []
+    /// The search jj is looking up, and the one to look up after it. Those typed in between are skipped.
+    pub resolving: Option<(u64, u64)> = .None
+    pub waiting: Option<jjevolved.history.FormAction> = .None
+    /// When the review came up, or once it was drawn, since when it is on screen.
+    pub shown_ns: Option<u64> = .None
+    pub is_drawn: bool = false
+}
+
+/// An answer to one of the form's requests.
+pub enum FormAnswer {
+    Destinations { revisions: Vec<jjevolved.model.Revision>, bookmarks: Vec<jjevolved.model.Bookmark> }
+    Files { files: Vec<jjevolved.model.ChangedFile> }
+    Resolved { resolution: jjevolved.model.Resolution }
+    Prepared { prepared: jjevolved.model.PreparedMutation }
+    Failed { message: str }
+}
+
+/// Opens the form for the selected change, with `files` of it. None of them means every file.
+fn State.start_form(mut s: State, files: Vec<str>) {
+    if s.is_busy || s.operation.is_empty() { return }
+    let .Some(source) = s.graph.snapshot.revisions.get_cloned(s.graph.selected) else {
+        s.report("Select a revision first.", true)
+        return
+    }
+    let back: Option<Files> = if s.mode.clone() is .Files { files: open } { .Some(open) } else { .None }
+    // The graph stays as it is behind the form, so a check under way is dropped.
+    s.request += 1
+    s.is_checking = false
+    s.report("", false)
+    s.form = jjevolved.history.SquashForm.new(source, files)
+    s.form.width_method = s.editor.width_method
+    s.form_work.id += 1
+    s.form_work.waiting = .None
+    s.form_work.shown_ns = .None
+    s.mode = .Form { form: OpenForm { back } }
+    s.fit_panes()
+    s.fit_form()
+}
+
+/// `S` in the files list: squashes the marked files, or else the selected one.
+fn State.squash_files(mut s: State) {
+    if s.mode.clone() is .Files { files } && !s.has_current_files(files) { return }
+    let .Some(targets) = s.graph.files.targets() else {
+        s.report("No file to select.", false)
+        return
+    }
+    s.start_form(targets.paths)
+}
+
+/// The form has the box without its border, the source's two lines and the rows for a message.
+fn State.fit_form(mut s: State) {
+    let (width, height) = overlay_size(s)
+    let around = 4 + MESSAGE_ROWS.to_u16()
+    s.form.resize(if width > 2 { width - 2 } else { 1 }, if height > around { height - around } else { 0 })
+}
+
+/// Notes since when the review has been on screen. It starts anew when the review was away in between.
+fn State.watch_form(mut s: State, now: u64) {
+    if !(s.mode is .Form { .. }) || s.form.reviewed().is_none() {
+        s.form_work.shown_ns = .None
+    } else if s.form_work.shown_ns.is_none() {
+        s.form_work.shown_ns = .Some(now)
+        s.form_work.is_drawn = false
+    }
+}
+
+fn State.on_form_drawn(mut s: State, now: u64) {
+    if s.form_work.shown_ns.is_none() || s.form_work.is_drawn { return }
+    s.form_work.shown_ns = .Some(now)
+    s.form_work.is_drawn = true
+}
+
+/// `is_repeat` is true when Enter was already down, or was a moment ago.
+fn State.on_form_key(mut s: State, code: u32, mods: u8, is_held: bool, is_repeat: bool, now: u64) {
+    if s.is_busy { return }
+    if code == terminal.KEY_ENTER {
+        // A held Enter still breaks lines in the description.
+        if is_held && !s.form.is_editing() { return }
+        if s.form.is_at_apply() {
+            if is_repeat { return }
+            if s.form_work.shown_ns is .Some(shown) && now < shown + REVIEW_NS { return }
+            // Nothing else may be under way when a write starts.
+            if !s.form_work.asked.is_empty() {
+                s.report("Still reading the repository. Press Enter again in a moment.", false)
+                return
+            }
+        }
+    }
+    let action = s.form.on_key(code, mods)
+    s.do_form(move action, now)
+}
+
+fn State.paste_form(mut s: State, text: str, now: u64) {
+    if s.is_busy { return }
+    let action = s.form.paste(text)
+    s.do_form(move action, now)
+}
+
+/// Does what the form asked for.
+priv fn State.do_form(mut s: State, move action: jjevolved.history.FormAction, now: u64) {
+    match action {
+        .None => {}
+        .Close => s.close_form(now)
+        .Apply { prepared } => s.write(prepared.clone())
+        .Resolve { .. } => if s.form_work.resolving.is_some() { s.form_work.waiting = .Some(action.clone()) } else { s.ask_form(action) }
+        _ => s.ask_form(action)
+    }
+    s.watch_form(now)
+}
+
+priv fn State.ask_form(mut s: State, ask: jjevolved.history.FormAction) {
+    let key = (s.form_work.id, form_request(ask))
+    s.form_work.asked.push(key)
+    if ask is .Resolve { .. } { s.form_work.resolving = .Some(key) }
+    s.effects.push(.Run(.Form { form: s.form_work.id, ask: ask.clone() }))
+}
+
+priv fn form_request(ask: jjevolved.history.FormAction) -> u64 {
+    match ask {
+        .LoadDestinations { request } => request
+        .LoadFiles { request } => request
+        .Resolve { request, .. } => request
+        .Prepare { request, .. } => request
+        .None | .Close | .Apply { .. } => 0
+    }
+}
+
+fn State.on_form_answer(mut s: State, form: u64, request: u64, answer: FormAnswer, now: u64) {
+    let .Some(at) = s.form_work.asked.find_index({ a => a.0 == form && a.1 == request }) else { return }
+    s.form_work.asked.try_remove(at)
+    if s.form_work.resolving is .Some(looked_up) && looked_up.0 == form && looked_up.1 == request { s.form_work.resolving = .None }
+    if form == s.form_work.id && s.mode is .Form { .. } {
+        let next: jjevolved.history.FormAction = .None
+        match answer {
+            .Destinations { revisions, bookmarks } => s.form.set_destinations(request, revisions, bookmarks)
+            .Files { files } => s.form.set_files(request, files)
+            .Resolved { resolution } => next = s.form.set_resolution(request, resolution)
+            .Prepared { prepared } => {
+                s.form.set_prefixes(s.graph.snapshot.revisions)
+                s.form.set_prepared(request, prepared)
+            }
+            .Failed { message } => if s.form.fail(request, message) && !s.is_busy {
+                // Perhaps the revisions were only updated. Reading the history again tells.
+                s.hold(message)
+                let limit = s.limit
+                s.load(.AfterFailedWrite, limit, now)
+            }
+        }
+        s.do_form(move next, now)
+    }
+    if s.form_work.resolving.is_none() && std.mem.replace(mut s.form_work.waiting, .None) is .Some(ask) && s.mode is .Form { .. } { s.ask_form(ask) }
+}
+
+/// Escape: back to the files list, or to browsing.
+priv fn State.close_form(mut s: State, now: u64) {
+    let .Form { form } = s.mode.clone() else { return }
+    s.mode = if form.back is .Some(files) { .Files { files } } else { .Browse }
+    s.report("", false)
+    s.fit_panes()
+    s.return_to_diff()
+    s.follow_files()
+    s.refresh_if_wanted(now)
+}
+
+/// The write of the form's review is over. Only when nothing was started does the form stay open, to be reviewed again.
+fn State.end_form(mut s: State, failure: Option<jjevolved.model.ApplyError>) {
+    if !(s.mode is .Form { .. }) { return }
+    if failure is .Some(.Failed { message }) && message == jjevolved.repository.REWRITTEN_MESSAGE {
+        s.form.report(message, true)
+        s.form_work.shown_ns = .None
+        return
+    }
+    if failure is .Some(.Refused { message }) {
+        s.form.report(message, true)
+        s.form_work.shown_ns = .None
+        return
+    }
+    s.files_request += 1
+    s.is_reading_files = false
+    let height = s.rows_inside()
+    s.graph.collapse(height)
+    s.browse()
+}
+
+/// The write was refused, and the history was read again: usually something else changed the repository.
+fn State.follow_form(mut s: State) {
+    if !(s.mode is .Form { .. }) { return }
+    let more = s.form.follow(s.graph.snapshot.revisions)
+    if !more.is_empty() { s.hold("${s.message_shown()} $more") }
+}
+
+/// Reads what the form asked for. It always answers, if only with why it couldn't.
+fn answer_form(helper: jjevolved.repository.Helper, form: u64, ask: jjevolved.history.FormAction) -> Reply needs { std.sys.Process, std.sys.Env } {
+    let answer: FormAnswer = try {
+        match ask {
+            .LoadDestinations { .. } => .Destinations { revisions: helper.revisions("all()", .None)?, bookmarks: helper.bookmarks()? }
+            .LoadFiles { source, .. } => .Files { files: helper.files(source)? }
+            .Resolve { query, .. } => .Resolved { resolution: helper.resolve(query, RESOLVE_LIMIT) }
+            .Prepare { squash, .. } => .Prepared { prepared: jjevolved.repository.prepare(helper, .Squash { squash: squash.clone() })? }
+            .None | .Close | .Apply { .. } => .Failed { message: "The form asked for nothing." }
+        }
+    } catch { jjevolved.model.JjError { message } => .Failed { message } }
+    .FormAnswered { form, request: form_request(ask), answer }
+}
+
+/// Draws the form over the rest of the screen, under its source and what there is to say.
+fn draw_form(s: State, mut v: tui.View<Msg>) {
+    let theme = s.theme
+    let width = s.form.width
+    let lines = message_lines(s.form.message, width.to_u64())
+    let color = if s.form.is_error { theme.conflict } else { theme.muted }
+    draw_overlay(s, mut v, "squash", "Squash changes · ${change_start(s.form.source)}") { mut v =>
+        draw_source_lines(mut v, s.form.source, false, theme, width)
+        for i in 0..MESSAGE_ROWS {
+            let line: str = if i < lines.len() { lines[i].clone() } else { "" }
+            v.text(line, width: .fixed(width), height: .fixed(1), foreground: color)
+        }
+        s.form.draw(mut v, theme)
+    }
+}

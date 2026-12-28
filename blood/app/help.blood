@@ -1,0 +1,177 @@
+/// The help overlay.
+namespace jjevolved.app
+
+/// A key and what it does. A section's title has no key.
+priv const HELP: [(str, str); 53] = [
+    ("", "Navigate")
+    ("j/k, down/up", "Move through revisions")
+    ("Tab", "Switch focus between the revisions and the preview")
+    ("@/[/]", "Jump to the working copy / parent / child; choose when there are several")
+    ("^O", "Return from a temporary view of a revision outside the revset")
+    ("^L", "Load 200 more revisions, keeping the selection")
+    ("^R", "Refresh history now; external changes also refresh automatically")
+    ("?", "Show this help")
+    ("^E", "Show the last error in full; Esc or d returns to the diff")
+    ("q/^C", "Quit")
+    ("", "Preview pane")
+    ("p", "Hide or show the preview; the graph expands when hidden")
+    ("PgDn/PgUp", "Scroll the preview by page")
+    ("j/k, down/up", "Scroll the preview by line while it has the focus")
+    ("^N/^P", "Scroll the preview by line, keeping graph focus")
+    ("^D/^U", "Scroll the preview by half page")
+    ("d", "Show the selected revision's diff")
+    ("l/right", "Expand changed files under the revision; j/k file, Enter focus diff, Esc/h/l collapse")
+    ("Space", "In changed files, select or unselect the highlighted file, marked ✓")
+    ("c", "In changed files, unselect every file")
+    ("/", "In changed files, show only paths containing the typed text, ignoring case; selections stay when hidden, and Esc clears the filter before collapsing")
+    ("S", "In changed files, squash the selected files, or the highlighted one, in the squash form with them as its files")
+    ("w", "Working-copy status; Esc returns to the change preview")
+    ("", "Search & revsets")
+    ("L", "Enter a revset; empty restores the jj log default; recent revsets are suggested on open")
+    ("Tab, ^N/^P", "While entering a revset, take the next / previous suggestion")
+    ("/", "Search descriptions, bookmarks and ID prefixes in the active revset")
+    ("'/\"", "Next / previous search match, wrapping")
+    ("Esc", "Clear the accepted search")
+    ("/", "While choosing a destination, search all revisions by text, tag or ID, or type a revset that names one revision")
+    ("", "Edit changes")
+    ("Enter", "Describe the selected change in the app, including multiline text")
+    ("^S/^D", "Save the description")
+    ("Enter", "Apply / confirm; newline in the description editor")
+    ("Esc", "Cancel; press twice to discard description edits")
+    ("D", "Describe the selected change in JJ's configured editor")
+    ("n", "Create an empty child of the selection immediately")
+    ("e", "Make the selection the working copy immediately")
+    ("r", "Choose a rebase destination in the graph")
+    ("Tab", "While choosing a rebase destination, include descendants; ^L and p also apply")
+    ("m", "While choosing a rebase destination, switch the target: onto it, insert before it, insert after it, or between two revisions (Enter picks the one to go after, then the one to go before; Esc goes back to the first)")
+    ("S", "Choose a squash destination in the graph")
+    ("a", "Preview abandoning the selected change")
+    ("Space", "Action menu grouped by task, showing each item's key; / filters by name")
+    ("", "History & recovery")
+    ("u", "Preview undo of the latest operation")
+    ("", "Symbols")
+    ("@", "Working copy")
+    ("!", "Conflict")
+    ("●", "Change that will move in the pending rebase or squash")
+    ("↳", "Existing change a rebase before, after or between moves onto the rebased changes")
+    ("~", "Omitted history in the ancestry lines")
+    ("[bookmark]", "Bookmark label")
+]
+priv const HELP_NOTE: str = "Commands use your installed jj and its repository rules."
+/// As wide as in the original, whose longest key is one this port lacks.
+priv const HELP_KEYS: u16 = 17
+
+priv enum HelpRow {
+    Blank
+    Title { text: str }
+    /// `keys` is empty on the rows a long text wraps onto.
+    Entry { keys: str, text: str }
+    Note { text: str }
+}
+
+priv fn help_rows(width: u16) -> Vec<HelpRow> {
+    let inside = width.to_u64().saturating_sub(2)
+    let out: Vec<HelpRow> = []
+    for (keys, text) in HELP {
+        if keys.is_empty() {
+            if !out.is_empty() { out.push(.Blank) }
+            out.push(.Title { text: text.clone() })
+            continue
+        }
+        let shown = keys.clone()
+        for line in overlay_wrap(text, inside.saturating_sub(HELP_KEYS.to_u64())) {
+            out.push(.Entry { keys: std.mem.replace(mut shown, ""), text: line.clone() })
+        }
+    }
+    out.push(.Blank)
+    for line in overlay_wrap(HELP_NOTE, inside) { out.push(.Note { text: line.clone() }) }
+    out
+}
+
+/// The largest first row the help overlay can have.
+pub fn help_scroll_max(s: State) -> u64 {
+    let (width, height) = overlay_size(s)
+    help_rows(width).len().saturating_sub(height.to_u64().saturating_sub(2))
+}
+
+/// Draws the help over the rest of the screen, from its row `first` on.
+pub fn draw_help(s: State, mut v: tui.View<Msg>, first: u64) {
+    let (width, height) = overlay_size(s)
+    let rows = help_rows(width)
+    let from = std.num.min(first, help_scroll_max(s))
+    let to = std.num.min(rows.len(), from + height.to_u64().saturating_sub(2))
+    let accent = s.theme.accent
+    draw_overlay(s, mut v, "help", "Help · jjui keys") { mut v =>
+        for i in from..to {
+            match rows[i] {
+                .Blank => v.spacer(.Fill, .fixed(1))
+                .Title { text } => v.text(text, height: .fixed(1), foreground: accent, bold: true, underline: true)
+                .Entry { keys, text } => v.row(height: .fixed(1)) { mut v =>
+                    v.text(keys, width: .fixed(HELP_KEYS), height: .fixed(1), foreground: accent, bold: true)
+                    v.text(text, height: .fixed(1), foreground: s.theme.text)
+                }
+                .Note { text } => v.text(text, height: .fixed(1), foreground: s.theme.muted)
+            }
+        }
+    }
+}
+
+priv fn help_test_state(cols: u16, rows: u16) -> State {
+    let s = State.new("/tmp/repo", cols, rows, 0)
+    s.operation = "op-1"
+    s.revset = "all()"
+    s.message = "Ready."
+    s
+}
+
+test "help scroll maximum follows the terminal size" {
+    let small = help_test_state(80u16, 24u16)
+    let max_small = help_scroll_max(small)
+    assert max_small > 0u64
+    let large = help_test_state(200u16, 80u16)
+    assert help_scroll_max(large) == 0u64
+    let tiny = help_test_state(40u16, 10u16)
+    assert help_scroll_max(tiny) > max_small
+}
+
+test "help overlay shows and scrolls to the end" {
+    let s = help_test_state(80u16, 56u16)
+    s.help = .Some(0)
+    let app = tui.TestApp.new<Msg>(80u16, 56u16)
+    let _ = app.draw { mut v => draw(s, mut v) }
+    assert app.contains("Help · jjui keys")
+    assert app.contains("Navigate")
+    assert app.contains("Preview pane")
+    assert app.contains("Edit changes")
+    assert app.contains("j/k, down/up")
+    assert !app.contains("Commands use your installed jj and its repository rules.")
+
+    let max_first = help_scroll_max(s)
+    s.help = .Some(max_first)
+    let _ = app.draw { mut v => draw(s, mut v) }
+    assert app.contains("Commands use your installed jj and its repository rules.")
+    assert app.contains("[bookmark]")
+    assert !app.contains("Navigate")
+
+    s.help = .Some(999999u64)
+    let _ = app.draw { mut v => draw(s, mut v) }
+    assert app.contains("Commands use your installed jj and its repository rules.")
+}
+
+test "help overlay fits large and small terminals" {
+    let large = help_test_state(200u16, 80u16)
+    large.help = .Some(0)
+    let big_app = tui.TestApp.new<Msg>(200u16, 80u16)
+    let _ = big_app.draw { mut v => draw(large, mut v) }
+    assert big_app.contains("Help · jjui keys")
+    assert big_app.contains("Commands use your installed jj and its repository rules.")
+    assert big_app.contains("[bookmark]")
+
+    let mid = help_test_state(40u16, 10u16)
+    mid.help = .Some(help_scroll_max(mid))
+    let mid_app = tui.TestApp.new<Msg>(40u16, 10u16)
+    let _ = mid_app.draw { mut v => draw(mid, mut v) }
+    assert mid_app.contains("Help · jjui keys")
+    assert mid_app.contains("Commands use your installed jj and its")
+    assert mid_app.contains("repository rules.")
+}

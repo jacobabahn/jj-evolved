@@ -1,0 +1,557 @@
+namespace jjevolved.revisions
+
+priv fn graph_test_revision(commit: str, change: str) -> jjevolved.model.Revision {
+    jjevolved.model.Revision {
+        commit_id: commit.clone()
+        change_id: change.clone()
+        change_prefix: ""
+        description: ""
+        author: ""
+        bookmarks: ""
+        tags: ""
+        parents: []
+        is_working_copy: false
+        has_conflict: false
+    }
+}
+
+priv fn graph_test_empty_snapshot() -> jjevolved.model.Snapshot {
+    jjevolved.model.Snapshot { root: "", revisions: [], graph: [], has_more: false }
+}
+
+priv fn graph_test_linear(n: u64) -> jjevolved.model.Snapshot {
+    let revs = Vec.with_capacity<jjevolved.model.Revision>(n)
+    let rows = Vec.with_capacity<jjevolved.model.GraphRow>(n * 2u64)
+    let i = 0u64
+    while i < n {
+        let prefix = if i == 0 { "@  " } else { "○  " }
+        revs.push(jjevolved.model.Revision {
+            commit_id: "commit${i}"
+            change_id: "rev${i}"
+            change_prefix: ""
+            description: "change number ${i}"
+            author: ""
+            bookmarks: ""
+            tags: ""
+            parents: []
+            is_working_copy: false
+            has_conflict: false
+        })
+        rows.push(jjevolved.model.GraphRow.Revision { rev: i, prefix })
+        rows.push(jjevolved.model.GraphRow.Description { rev: i, prefix: "│  " })
+        i += 1
+    }
+    jjevolved.model.Snapshot { root: "root", revisions: revs, graph: rows, has_more: false }
+}
+
+priv fn graph_test_with_edges(n: u64) -> jjevolved.model.Snapshot {
+    let revs = Vec.with_capacity<jjevolved.model.Revision>(n)
+    let rows = Vec.with_capacity<jjevolved.model.GraphRow>(n * 3u64)
+    let i = 0u64
+    while i < n {
+        let prefix = if i == 0 { "@  " } else { "○  " }
+        revs.push(jjevolved.model.Revision {
+            commit_id: "commit${i}"
+            change_id: "rev${i}"
+            change_prefix: ""
+            description: "change number ${i}"
+            author: ""
+            bookmarks: ""
+            tags: ""
+            parents: []
+            is_working_copy: false
+            has_conflict: false
+        })
+        rows.push(jjevolved.model.GraphRow.Revision { rev: i, prefix })
+        rows.push(jjevolved.model.GraphRow.Description { rev: i, prefix: "│  " })
+        rows.push(jjevolved.model.GraphRow.Edge { text: "│  edge ${i}" })
+        i += 1
+    }
+    jjevolved.model.Snapshot { root: "root", revisions: revs, graph: rows, has_more: false }
+}
+
+priv fn graph_test_expected_snapshot() -> jjevolved.model.Snapshot {
+    let revs = Vec.with_capacity<jjevolved.model.Revision>(2)
+    revs.push(jjevolved.model.Revision {
+        commit_id: "commit0"
+        change_id: "rtpnyzrkvwxyz"
+        change_prefix: "r"
+        description: ""
+        author: ""
+        bookmarks: ""
+        tags: ""
+        parents: []
+        is_working_copy: false
+        has_conflict: true
+    })
+    revs.push(jjevolved.model.Revision {
+        commit_id: "commit1"
+        change_id: "wozqnmxxabcde"
+        change_prefix: "w"
+        description: "change number 12"
+        author: ""
+        bookmarks: "main"
+        tags: ""
+        parents: []
+        is_working_copy: false
+        has_conflict: false
+    })
+    let graph = Vec.with_capacity<jjevolved.model.GraphRow>(4)
+    graph.push(jjevolved.model.GraphRow.Revision { rev: 0, prefix: "@  " })
+    graph.push(jjevolved.model.GraphRow.Description { rev: 0, prefix: "│  " })
+    graph.push(jjevolved.model.GraphRow.Revision { rev: 1, prefix: "×  " })
+    graph.push(jjevolved.model.GraphRow.Description { rev: 1, prefix: "│  " })
+    jjevolved.model.Snapshot { root: "root", revisions: revs, graph, has_more: false }
+}
+
+priv fn graph_test_theme() -> jjevolved.ui.Theme {
+    jjevolved.ui.Theme.terminal()
+}
+
+priv fn graph_test_draw(mut app: tui.TestApp<u64>, g: GraphView, theme: jjevolved.ui.Theme, width: u16, height: u16) {
+    app.rt.set_theme(theme.to_tui(.Truecolor))
+    let _ = app.draw { mut v => g.draw(mut v, theme, width, height, { rev => rev }, { at => at }) }
+}
+
+priv fn graph_test_clicked_rev(mut app: tui.TestApp<u64>, col: u16, row: u16) -> u64 {
+    let hit = app.click(col, row)
+    if hit is .Some(i) {
+        app.rt.view.msgs[i.to_u64()]
+    } else {
+        std.u64.MAX
+    }
+}
+
+test "graph draws the expected rows" {
+    let g = GraphView.new()
+    g.set_content(move graph_test_expected_snapshot(), 4)
+    let app = tui.TestApp.new<u64>(30, 4)
+    graph_test_draw(mut app, g, graph_test_theme(), 30, 4)
+    assert app.row(0) == "┃  @  rtpnyzrk ! conflict"
+    assert app.row(1) == "┃  │  (no description)"
+    assert app.row(2) == "   ×  wozqnmxx [main]"
+    assert app.row(3) == "   │  change number 12"
+    assert app.rt.node_count() == 6u64
+    let clipped = tui.TestApp.new<u64>(24, 4)
+    graph_test_draw(mut clipped, g, graph_test_theme(), 24, 4)
+    assert clipped.row(0).contains("…")
+    assert clipped.row(1) == "┃  │  (no description)"
+}
+
+test "graph selection movement scrolls and clamps" {
+    let g = GraphView.new()
+    g.set_content(move graph_test_linear(5), 2)
+    assert g.selected == 0u64 && g.scroll == 0u64
+    g.select(9, 2)
+    assert g.selected == 4u64 && g.scroll == 7u64
+    g.select(0, 2)
+    assert g.selected == 0u64 && g.scroll == 0u64
+    g.move_by(1, 2)
+    assert g.selected == 1u64 && g.scroll == 1u64
+    g.move_by(1, 2)
+    assert g.selected == 2u64 && g.scroll == 3u64
+    g.move_by(1, 2)
+    assert g.selected == 3u64 && g.scroll == 5u64
+    g.move_by(1, 2)
+    assert g.selected == 4u64 && g.scroll == 7u64
+    g.move_by(std.i64.MAX, 2)
+    assert g.selected == 4u64 && g.scroll == 7u64
+    g.move_by(std.i64.MIN, 2)
+    assert g.selected == 0u64 && g.scroll == 0u64
+    g.move_by(2, 2)
+    assert g.selected == 2u64 && g.scroll == 3u64
+    g.select(4, 2)
+    assert g.selected == 4u64 && g.scroll == 7u64
+    g.select(3, 2)
+    assert g.selected == 3u64 && g.scroll == 6u64
+    g.select(2, 2)
+    assert g.selected == 2u64 && g.scroll == 4u64
+    g.select(1, 2)
+    assert g.selected == 1u64 && g.scroll == 2u64
+    g.select(0, 2)
+    assert g.selected == 0u64 && g.scroll == 0u64
+}
+
+test "graph empty and extreme deltas do not trap" {
+    let g = GraphView.new()
+    g.set_content(move graph_test_empty_snapshot(), 3)
+    assert g.selected == 0u64 && g.scroll == 0u64
+    assert g.selection() is .None
+    g.select(5, 3)
+    g.move_by(std.i64.MAX, 3)
+    g.move_by(std.i64.MIN, 3)
+    g.scroll_by(std.i64.MAX, 3)
+    g.scroll_by(std.i64.MIN, 3)
+    g.reveal(0)
+    assert g.selected == 0u64 && g.scroll == 0u64
+    assert !g.select_working_copy(3)
+    assert g.selection() is .None
+}
+
+test "graph scroll_by moves the view and leaves the selection" {
+    let g = GraphView.new()
+    g.set_content(move graph_test_linear(5), 2)
+    g.select(2, 2)
+    assert g.selected == 2u64 && g.scroll == 3u64
+    g.scroll_by(3, 2)
+    assert g.scroll == 6u64 && g.selected == 2u64
+    g.scroll_by(10, 2)
+    assert g.scroll == 8u64 && g.selected == 2u64
+    g.scroll_by(std.i64.MAX, 2)
+    assert g.scroll == 8u64 && g.selected == 2u64
+    g.scroll_by(-4, 2)
+    assert g.scroll == 4u64 && g.selected == 2u64
+    g.scroll_by(std.i64.MIN, 2)
+    assert g.scroll == 0u64 && g.selected == 2u64
+    g.scroll_by(-1, 2)
+    assert g.scroll == 0u64 && g.selected == 2u64
+    g.scroll_by(1, 20)
+    assert g.scroll == 0u64 && g.selected == 2u64
+}
+
+test "graph set_content follows commit then change id" {
+    let g = GraphView.new()
+    g.set_content(move graph_test_linear(3), 3)
+    g.select(1, 3)
+    assert g.selected == 1u64 && g.scroll == 0u64
+    let next = graph_test_linear(4)
+    next.revisions[1].commit_id = "replacementCommit"
+    next.revisions[2].commit_id = g.snapshot.revisions[1].commit_id.clone()
+    next.revisions[2].change_id = "differentChange"
+    g.set_content(move next, 3)
+    assert g.selected == 2u64 && g.scroll == 2u64
+
+    let g2 = GraphView.new()
+    g2.set_content(move graph_test_linear(3), 3)
+    g2.select(1, 3)
+    let rewritten = graph_test_linear(4)
+    rewritten.revisions[1].commit_id = "replacementCommit"
+    rewritten.revisions[1].change_id = "replacementChange"
+    rewritten.revisions[3].change_id = g2.snapshot.revisions[1].change_id.clone()
+    g2.set_content(move rewritten, 3)
+    assert g2.selected == 3u64 && g2.scroll == 4u64
+}
+
+test "graph set_content ignores divergent change ids" {
+    let g = GraphView.new()
+    g.set_content(move graph_test_linear(3), 3)
+    g.select(1, 3)
+    let next = graph_test_linear(4)
+    next.revisions[0].change_id = "rev1"
+    next.revisions[2].change_id = "rev1"
+    next.revisions[1].commit_id = "replacementCommit"
+    next.revisions[1].change_id = "replacementChange"
+    g.set_content(move next, 3)
+    assert g.selected == 1u64 && g.scroll == 0u64
+}
+
+test "graph set_content handles vanished emptied and first content" {
+    let g = GraphView.new()
+    g.set_content(move graph_test_linear(3), 3)
+    g.select(2, 3)
+    assert g.selected == 2u64 && g.scroll == 2u64
+    g.set_content(move graph_test_linear(2), 3)
+    assert g.selected == 1u64 && g.scroll == 1u64
+
+    let g2 = GraphView.new()
+    g2.set_content(move graph_test_linear(3), 3)
+    g2.select(1, 3)
+    g2.scroll_by(2, 3)
+    g2.set_content(move graph_test_empty_snapshot(), 3)
+    assert g2.selected == 0u64 && g2.scroll == 0u64
+    assert g2.selection() is .None
+
+    let g3 = GraphView.new()
+    g3.selected = 3u64
+    g3.scroll = 5u64
+    g3.set_content(move graph_test_linear(4), 4)
+    assert g3.selected == 0u64 && g3.scroll == 0u64
+}
+
+test "graph set_content keeps an off-screen selection off screen" {
+    let g = GraphView.new()
+    g.set_content(move graph_test_linear(5), 2)
+    g.select(4, 2)
+    g.scroll_by(-7, 2)
+    assert g.selected == 4u64 && g.scroll == 0u64
+    let next = graph_test_linear(5)
+    next.revisions[4].commit_id = g.snapshot.revisions[4].commit_id.clone()
+    next.revisions[4].change_id = "movedChange"
+    g.set_content(move next, 2)
+    assert g.selected == 4u64 && g.scroll == 0u64
+
+    let g2 = GraphView.new()
+    g2.set_content(move graph_test_linear(5), 2)
+    g2.scroll = 7u64
+    let shorter = graph_test_linear(2)
+    shorter.revisions[0].commit_id = g2.snapshot.revisions[0].commit_id.clone()
+    shorter.revisions[0].change_id = "otherChange"
+    g2.set_content(move shorter, 2)
+    assert g2.selected == 0u64 && g2.scroll == 2u64
+}
+
+test "graph selects the first working copy" {
+    let snap = graph_test_linear(4)
+    snap.revisions[1].is_working_copy = true
+    snap.revisions[3].is_working_copy = true
+    let g = GraphView.new()
+    g.set_content(move snap, 2)
+    assert g.select_working_copy(2)
+    assert g.selected == 1u64 && g.scroll == 1u64
+
+    let g2 = GraphView.new()
+    g2.set_content(move graph_test_linear(3), 2)
+    g2.select(2, 2)
+    assert g2.selected == 2u64 && g2.scroll == 3u64
+    assert !g2.select_working_copy(2)
+    assert g2.selected == 2u64 && g2.scroll == 3u64
+}
+
+test "graph clicks send the revision of heading and description rows" {
+    let g = GraphView.new()
+    g.set_content(move graph_test_with_edges(4), 5)
+    g.select(2, 5)
+    g.scroll_by(1, 5)
+    assert g.scroll == 3u64 && g.selected == 2u64
+    let app = tui.TestApp.new<u64>(40, 5)
+    graph_test_draw(mut app, g, graph_test_theme(), 40, 5)
+    assert graph_test_clicked_rev(mut app, 0, 0) == 1u64
+    assert graph_test_clicked_rev(mut app, 0, 1) == 1u64
+    assert graph_test_clicked_rev(mut app, 0, 2) == std.u64.MAX
+    assert graph_test_clicked_rev(mut app, 0, 3) == 2u64
+    assert graph_test_clicked_rev(mut app, 0, 4) == 2u64
+}
+
+test "graph wide descriptions cut cleanly at every size" {
+    let snap = graph_test_linear(3)
+    snap.revisions[0].description = "界界界界界界界界"
+    let g = GraphView.new()
+    g.set_content(move snap, 5)
+    let app = tui.TestApp.new<u64>(30, 5)
+    let theme = graph_test_theme()
+    for w in 0u16..=30u16 {
+        for h in 0u16..=5u16 {
+            graph_test_draw(mut app, g, theme, w, h)
+        }
+    }
+    graph_test_draw(mut app, g, theme, 14, 3)
+    let narrow = app.row(1)
+    assert narrow.contains("界")
+    assert narrow.contains("…")
+    assert !narrow.contains("界界界界界界界界")
+}
+
+test "graph sanitizes hostile descriptions prefixes and bookmarks" {
+    let revs = Vec.with_capacity<jjevolved.model.Revision>(1)
+    revs.push(jjevolved.model.Revision {
+        commit_id: "commit0"
+        change_id: "x\u{1b}[2Jabcdef"
+        change_prefix: ""
+        description: "\u{1b}[2J\u{1b}]0;x\u{7}\r\u{9b}evil"
+        author: ""
+        bookmarks: "main\u{1b}]0;x\u{7}\r\u{9b}"
+        tags: ""
+        parents: []
+        is_working_copy: false
+        has_conflict: true
+    })
+    let rows = Vec.with_capacity<jjevolved.model.GraphRow>(3)
+    rows.push(jjevolved.model.GraphRow.Revision { rev: 0, prefix: "x\u{1b}[2J" })
+    rows.push(jjevolved.model.GraphRow.Description { rev: 0, prefix: "\u{9b}│" })
+    rows.push(jjevolved.model.GraphRow.Edge { text: "e\u{1b}]0;x\u{7}\r" })
+    let snap = jjevolved.model.Snapshot { root: "root", revisions: revs, graph: rows, has_more: false }
+    let g = GraphView.new()
+    g.set_content(move snap, 1)
+    let app = tui.TestApp.new<u64>(80, 1)
+    graph_test_draw(mut app, g, graph_test_theme(), 80, 1)
+    let ansi = app.ansi_str()
+    assert !ansi.contains("\u{1b}[2J")
+    assert !ansi.contains("\u{1b}]0;x\u{7}")
+    assert !ansi.contains("\r")
+    assert !ansi.contains("\u{9b}")
+
+    g.scroll = 1u64
+    let desc_app = tui.TestApp.new<u64>(80, 1)
+    graph_test_draw(mut desc_app, g, graph_test_theme(), 80, 1)
+    let desc_ansi = desc_app.ansi_str()
+    assert !desc_ansi.contains("\u{1b}[2J")
+    assert !desc_ansi.contains("\u{1b}]0;x\u{7}")
+    assert !desc_ansi.contains("\r")
+    assert !desc_ansi.contains("\u{9b}")
+
+    g.scroll = 2u64
+    let edge_app = tui.TestApp.new<u64>(80, 1)
+    graph_test_draw(mut edge_app, g, graph_test_theme(), 80, 1)
+    let edge_ansi = edge_app.ansi_str()
+    assert !edge_ansi.contains("\u{1b}[2J")
+    assert !edge_ansi.contains("\u{1b}]0;x\u{7}")
+    assert !edge_ansi.contains("\r")
+    assert !edge_ansi.contains("\u{9b}")
+}
+
+test "graph selected rows paint the band across the full width" {
+    let g = GraphView.new()
+    g.set_content(move graph_test_linear(2), 4)
+    let theme = jjevolved.ui.Theme.terminal(jjevolved.ui.TerminalColors { background: .Some(0u32), foreground: .Some(0xffffffu32) })
+    assert theme.has_band()
+    let app = tui.TestApp.new<u64>(20, 4)
+    graph_test_draw(mut app, g, theme, 20, 4)
+    let selected_bg = theme.selected.to_term()
+    let panel_bg = theme.panel.to_term()
+    assert app.row(0).starts_with("▌")
+    for col in 0..20u64 {
+        assert terminal.cell_style(app.rt.grid, col, 0).bg == selected_bg
+        assert terminal.cell_style(app.rt.grid, col, 1).bg == selected_bg
+        assert terminal.cell_style(app.rt.grid, col, 2).bg == panel_bg
+        assert terminal.cell_style(app.rt.grid, col, 3).bg == panel_bg
+    }
+}
+
+test "graph selected description is bold without a band" {
+    let g = GraphView.new()
+    g.set_content(move graph_test_linear(2), 4)
+    let theme = graph_test_theme()
+    assert !theme.has_band()
+    let app = tui.TestApp.new<u64>(20, 4)
+    graph_test_draw(mut app, g, theme, 20, 4)
+    let selected_desc = terminal.cell_style(app.rt.grid, 6, 1)
+    assert terminal.attr_has(selected_desc.attr, terminal.ATTR_BOLD)
+    let plain_desc = terminal.cell_style(app.rt.grid, 6, 3)
+    assert !terminal.attr_has(plain_desc.attr, terminal.ATTR_BOLD)
+}
+
+test "graph draws ten thousand revisions from the middle with bounded nodes" {
+    let g = GraphView.new()
+    g.set_content(move graph_test_linear(10000u64), 8)
+    g.select(5000, 8)
+    assert g.selected == 5000u64 && g.scroll == 9993u64
+    let app = tui.TestApp.new<u64>(80, 8)
+    graph_test_draw(mut app, g, graph_test_theme(), 80, 8)
+    assert app.rt.node_count() <= 32u64
+    assert app.row(0).contains("change number 4996")
+    assert app.row(1).contains("rev4997")
+    assert app.row(2).contains("change number 4997")
+    assert app.row(7).contains("rev5000")
+    assert app.row(7).starts_with("┃")
+}
+
+/// The original's own screen, 60 columns wide with its last revision selected, copied from a real repository.
+priv const GRAPH_TEST_ORIGINAL: [str; 10] = [
+    "   │  change number 1"
+    "   ×    kpvtpzok ! con…"
+    "   ├─╮  merge"
+    "   │ ○  vwzruomt [feat…"
+    "   │ │  side branch"
+    "   ○ │  srxrkvmn"
+    "   ├─╯  second 日本語 …"
+    "   ○  wqsrxsyw [main]"
+    "   │  first change"
+    "┃  ◆  zzzzzzzz"
+]
+
+priv fn graph_test_add(mut s: jjevolved.model.Snapshot, change: str, prefix: str, below: str, description: str, bookmarks: str) {
+    let r = graph_test_revision("commit $change", change)
+    r.change_prefix = change[0..1].clone()
+    r.description = description.clone()
+    r.bookmarks = bookmarks.clone()
+    let rev = s.revisions.len()
+    s.revisions.push(move r)
+    s.graph.push(.Revision { rev, prefix: prefix.clone() })
+    s.graph.push(.Description { rev, prefix: below.clone() })
+}
+
+test "graph draws a merge as the original does" {
+    let s = graph_test_empty_snapshot()
+    graph_test_add(mut s, "wyxlrnuw", "×  ", "│  ", "change number 1", "")
+    graph_test_add(mut s, "kpvtpzok", "×    ", "├─╮  ", "merge", "")
+    graph_test_add(mut s, "vwzruomt", "│ ○  ", "│ │  ", "side branch", "feature-x")
+    graph_test_add(mut s, "srxrkvmn", "○ │  ", "├─╯  ", "second 日本語 wide description that is quite long", "")
+    graph_test_add(mut s, "wqsrxsyw", "○  ", "│  ", "first change\nmore", "main")
+    graph_test_add(mut s, "zzzzzzzz", "◆  ", "   ", "", "")
+    s.revisions[0].has_conflict = true
+    s.revisions[1].has_conflict = true
+    let g = GraphView.new()
+    g.set_content(move s, 10)
+    g.move_by(std.i64.MAX, 10)
+    assert g.scroll == 1
+    let app = tui.TestApp.new<u64>(24, 10)
+    graph_test_draw(mut app, g, graph_test_theme(), 24, 10)
+    for at in 0..GRAPH_TEST_ORIGINAL.len() {
+        let row = app.row(at).replace("█", "").replace("▀", "").replace("▄", "")
+        assert row.trim_end() == GRAPH_TEST_ORIGINAL[at]
+    }
+}
+
+test "graph puts the … in the last column, whatever it covers" {
+    let s = graph_test_empty_snapshot()
+    graph_test_add(mut s, "wyxlrnuw", "○  ", "│  ", "ab cd 日本", "main")
+    let g = GraphView.new()
+    g.set_content(move s, 2)
+    let theme = graph_test_theme()
+    let app = tui.TestApp.new<u64>(40, 2)
+    graph_test_draw(mut app, g, theme, 10, 2)
+    assert app.row(1) == "┃  │  ab …"
+    graph_test_draw(mut app, g, theme, 14, 2)
+    assert app.row(1) == "┃  │  ab cd  …"
+    graph_test_draw(mut app, g, theme, 15, 2)
+    assert app.row(1) == "┃  │  ab cd 日…"
+    graph_test_draw(mut app, g, theme, 16, 2)
+    assert app.row(1) == "┃  │  ab cd 日本"
+    graph_test_draw(mut app, g, theme, 18, 2)
+    assert app.row(0) == "┃  ○  wyxlrnuw [m…"
+    let dots = terminal.cell_style(app.rt.grid, 17, 0)
+    assert dots.fg.eq(theme.bookmark.to_term()) && !terminal.attr_has(dots.attr, terminal.ATTR_BOLD)
+    graph_test_draw(mut app, g, theme, 1, 2)
+    assert app.row(0) == "…"
+}
+
+test "graph marks what a rebase moves on heading rows, over the cursor bar" {
+    let g = GraphView.new()
+    g.set_content(move graph_test_linear(3), 6)
+    g.select(1, 6)
+    g.mark("commit1", ["commit1", "commit0"])
+    let theme = graph_test_theme()
+    let app = tui.TestApp.new<u64>(30, 6)
+    graph_test_draw(mut app, g, theme, 30, 6)
+    assert app.row(0) == "●  @  rev0"
+    assert app.row(1) == "   │  change number 0"
+    assert app.row(2) == "●  ○  rev1"
+    assert app.row(3) == "┃  │  change number 1"
+    assert app.row(4) == "   ○  rev2"
+    let dot = terminal.cell_style(app.rt.grid, 0, 0)
+    assert dot.fg.eq(theme.accent.to_term()) && terminal.attr_has(dot.attr, terminal.ATTR_BOLD)
+    // Without its descendants only the source moves; the cursor goes on to a destination.
+    g.mark("commit1", ["commit1"])
+    g.move_by(1, 6)
+    graph_test_draw(mut app, g, theme, 30, 6)
+    assert app.row(0) == "   @  rev0"
+    assert app.row(2) == "●  ○  rev1"
+    assert app.row(3) == "   │  change number 1"
+    assert app.row(4) == "┃  ○  rev2"
+    g.unmark()
+    graph_test_draw(mut app, g, theme, 30, 6)
+    assert app.row(2) == "   ○  rev1"
+    assert g.marked_outside() == 0
+}
+
+test "graph marks follow their commits through new content and count those outside it" {
+    let g = GraphView.new()
+    g.set_content(move graph_test_linear(3), 6)
+    g.mark("commit2", ["commit2", "commit7", "commit8", "commit7"])
+    assert g.marked_outside() == 2
+    let next = graph_test_empty_snapshot()
+    graph_test_add(mut next, "wyxlrnuw", "○  ", "│  ", "new", "")
+    graph_test_add(mut next, "rev2", "○  ", "│  ", "moved down", "")
+    next.revisions[1].commit_id = "commit2"
+    g.set_content(move next, 6)
+    let app = tui.TestApp.new<u64>(30, 6)
+    graph_test_draw(mut app, g, graph_test_theme(), 30, 6)
+    assert app.row(0) == "┃  ○  wyxlrnuw"
+    assert app.row(2) == "●  ○  rev2"
+    assert g.marked_outside() == 2
+    g.set_content(move graph_test_linear(9), 6)
+    assert g.marked_outside() == 0
+    g.set_content(move graph_test_empty_snapshot(), 6)
+    assert g.marked_outside() == 3
+    graph_test_draw(mut app, g, graph_test_theme(), 30, 6)
+}

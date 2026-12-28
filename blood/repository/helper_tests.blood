@@ -1,0 +1,915 @@
+namespace jjevolved.repository
+
+priv const HELPER_TEST_TIMEOUT_NS: u64 = 5_000_000_000
+
+priv fn helper_installed_version() -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("jj")
+    std.sys.arg(mut cmd, "--version")
+    let out = std.sys.Process.run_status(cmd)?
+    out.stdout.trim()
+}
+
+priv fn helper_chmod(path: str, mode: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("chmod")
+    std.sys.arg(mut cmd, mode)
+    std.sys.arg(mut cmd, path)
+    let out = std.sys.Process.run_status(cmd)?
+    assert out.status is .Code { code } && code == 0
+}
+
+priv fn helper_script_text() -> str {
+    r#"#!/bin/sh
+set -u
+export LC_ALL=C
+DIR='@DIR@'
+printf '%s\n' "$$" >> "$DIR/pids"
+printf '%s|%s|%s\n' "$$" "$JJ_INTERACTIVE" "$*" >> "$DIR/starts"
+START=$(cat "$DIR/start")
+VERSION_JSON=$(cat "$DIR/version.json")
+case "$START" in
+  ready)
+    printf '{"ready":true,"jjVersion":%s,"protocol":1,"len":0}\n' "$VERSION_JSON"
+    ;;
+  wrong-version)
+    printf '{"ready":true,"jjVersion":"0.0.1","protocol":1,"len":0}\n'
+    ;;
+  wrong-protocol)
+    printf '{"ready":true,"jjVersion":%s,"protocol":2,"len":0}\n' "$VERSION_JSON"
+    ;;
+  not-ready)
+    printf '{"ready":false,"error":"no","len":0}\n'
+    exit 1
+    ;;
+  crash)
+    exit 1
+    ;;
+  garbage)
+    printf 'this is not json\n'
+    exec sleep 60
+    ;;
+esac
+
+reply_ok() {
+  rid=$1
+  rtext=$2
+  rlen=$(printf '%s' "$rtext" | wc -c | tr -d ' ')
+  printf '{"id":%s,"ok":true,"len":%s}\n' "$rid" "$rlen"
+  printf '%s' "$rtext"
+}
+
+reply_reject() {
+  printf '{"id":%s,"ok":false,"error":"no","len":0}\n' "$1"
+}
+
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$DIR/requests"
+  id=$(printf '%s\n' "$line" | sed -n 's/^{"id":\([0-9][0-9]*\),.*/\1/p')
+  script=$(printf '%s\n' "$line" | sed -n 's/.*"revset":"\([^"]*\)".*/\1/p')
+  if [ -z "$script" ]; then
+    script=$(printf '%s\n' "$line" | sed -n 's/.*"commitId":"\([^"]*\)".*/\1/p')
+  fi
+  case "$line" in
+    *\"kind\":\"opId\"*) [ -n "$script" ] || script=opId ;;
+  esac
+  case "$script" in
+    echo:*)
+      reply_ok "$id" "${script#echo:}"
+      ;;
+    opId)
+      reply_ok "$id" "opId"
+      ;;
+    snapshot)
+      reply_ok "$id" '{"commitId":"0000000000000000000000000000000000000000","changeId":"k","changePrefix":"k","description":"d","author":"A","bookmarks":"","tags":"","parents":[],"workingCopy":false,"conflict":false}'
+      ;;
+    reject)
+      reply_reject "$id"
+      ;;
+    crash)
+      exit 1
+      ;;
+    crash-mid)
+      printf '{"id":%s,"ok":true,"len":100}\n' "$id"
+      printf 'partial'
+      exit 1
+      ;;
+    exit-zero)
+      exit 0
+      ;;
+    garbage)
+      printf 'this is not json\n'
+      ;;
+    negative)
+      printf '{"id":%s,"ok":true,"len":-1}\n' "$id"
+      ;;
+    wrong-id)
+      printf '{"id":%s,"ok":true,"len":0}\n' "$((id + 1000))"
+      ;;
+    exit75)
+      exit 75
+      ;;
+    exit75-once:*)
+      text=${script#exit75-once:}
+      if [ ! -e "$DIR/m-$text" ]; then
+        : > "$DIR/m-$text"
+        exit 75
+      fi
+      reply_ok "$id" "$text"
+      ;;
+    exit75-mid:*)
+      text=${script#exit75-mid:}
+      if [ ! -e "$DIR/m-$text" ]; then
+        : > "$DIR/m-$text"
+        printf '{"id":%s,"ok":true,"len":100}\n' "$id"
+        printf 'partial'
+        exit 75
+      fi
+      reply_ok "$id" "$text"
+      ;;
+    after-reply:*)
+      text=${script#after-reply:}
+      reply_ok "$id" "$text"
+      sleep 0.02
+      exit 1
+      ;;
+    big:*)
+      n=${script#big:}
+      printf '{"id":%s,"ok":true,"len":%s}\n' "$id" "$n"
+      head -c "$n" /dev/zero | tr '\000' x
+      ;;
+    slow:*)
+      rest=${script#slow:}
+      ms=${rest%%:*}
+      text=${rest#*:}
+      sleep "$(($ms / 1000)).$(printf '%03d' "$(($ms % 1000))")"
+      reply_ok "$id" "$text"
+      ;;
+    hang)
+      exec sleep 60
+      ;;
+    split:*)
+      text=${script#split:}
+      tlen=$(printf '%s' "$text" | wc -c | tr -d ' ')
+      hbody=$(printf '{"id":%s,"ok":true,"len":%s}' "$id" "$tlen")
+      hlen=$(printf '%s\n' "$hbody" | wc -c | tr -d ' ')
+      tmp="$DIR/split.$$"
+      printf '%s\n' "$hbody" > "$tmp"
+      printf '%s' "$text" >> "$tmp"
+      dd if="$tmp" bs=1 count=5 2>/dev/null
+      sleep 0.02
+      dd if="$tmp" bs=1 skip=5 count=$((hlen - 5)) 2>/dev/null
+      dd if="$tmp" bs=1 skip="$hlen" count=2 2>/dev/null
+      sleep 0.02
+      if [ "$tlen" -gt 2 ]; then
+        dd if="$tmp" bs=1 skip=$((hlen + 2)) count=$((tlen - 2)) 2>/dev/null
+      fi
+      rm -f "$tmp"
+      ;;
+    *)
+      reply_ok "$id" "other"
+      ;;
+  esac
+done
+"#
+}
+
+priv fn helper_read(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) ?? ""
+}
+
+priv fn helper_lines(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for line in helper_read(path).split("\n") {
+        if !line.is_empty() { out.push(line.clone()) }
+    }
+    out
+}
+
+priv fn helper_pids(dir: str) -> Vec<u64> needs { std.sys.Fs } {
+    let out: Vec<u64> = []
+    for line in helper_lines("${dir}/pids") {
+        let n = std.num.parse_u64(line.trim()) ?? 0
+        if n > 0 { out.push(n) }
+    }
+    out
+}
+
+priv fn helper_requests(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    helper_lines("${dir}/requests")
+}
+
+priv fn helper_req(script: str) -> str {
+    "\"kind\":\"log\",\"revset\":\"$script\",\"template\":\"t\",\"graph\":false"
+}
+
+priv fn helper_wait_request(dir: str, needle: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0..400 {
+        for line in helper_requests(dir) {
+            if line.contains(needle) { return true }
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    false
+}
+
+/// Writes the fake helper, its version, its start mode and makes it executable. Answers its path.
+priv fn helper_script_path(dir: str, start: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let version = helper_installed_version()?
+    let path = "${dir}/fake-helper"
+    std.sys.write_text(path, helper_script_text().replace("@DIR@", dir))?
+    std.sys.write_text("${dir}/version.json", std.json.encode<str>(version))?
+    std.sys.write_text("${dir}/start", start)?
+    helper_chmod(path, "755")?
+    path
+}
+
+priv fn helper_bad_case(root: str, script: str, trigger: str, before: u64) -> (u64, u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    let h = helper_with(root, script, IDLE_NS)
+    defer Helper.release(move h)
+    let answer = ask(h, h.fast, helper_req(trigger), HELPER_TEST_TIMEOUT_NS, { => false })?
+    assert answer is .None
+    let ps1 = helper_pids(root)
+    assert ps1.len() == before + 1
+    let first = ps1[before]
+    let next = ask(h, h.fast, helper_req("echo:next"), HELPER_TEST_TIMEOUT_NS, { => false })?
+    assert next == .Some("next")
+    let ps2 = helper_pids(root)
+    assert ps2.len() == before + 2
+    let second = ps2[before + 1]
+    assert second != first
+    assert !is_running(first)
+    (first, second)
+}
+
+priv fn helper_start_fail_case(root: str, script: str, start: str, before: u64) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError, jjevolved.model.JjError } {
+    std.sys.write_text("${root}/start", start)?
+    let h = helper_with(root, script, IDLE_NS)
+    defer Helper.release(move h)
+    for _ in 0..5 {
+        let answer = ask(h, h.fast, helper_req("echo:x"), HELPER_TEST_TIMEOUT_NS, { => false })?
+        assert answer is .None
+    }
+    assert h.is_disabled.load(.Acquire)
+    assert helper_pids(root).len() == before + 3
+    true
+}
+
+priv fn helper_jj_repo(dir: str) -> str needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    jj(dir, ["git", "init", "repo"])?
+    "${dir}/repo"
+}
+
+test "the fake helper answers, records its launch and serves several requests through one process" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("jj-helper")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let script = helper_script_path(root, "ready")?
+        let pid: u64 = 0
+        {
+            let h = helper_with(root, script, IDLE_NS)
+            defer Helper.release(move h)
+            let answer = ask(h, h.fast, helper_req("echo:hello"), HELPER_TEST_TIMEOUT_NS, { => false })?
+            assert answer == .Some("hello")
+            let empty = ask(h, h.fast, helper_req("echo:"), HELPER_TEST_TIMEOUT_NS, { => false })?
+            assert empty == .Some("")
+            assert h.op_id()? == "opId"
+            assert h.diff("echo:diffed", { => false })? == "diffed"
+            let snap = h.snapshot("snapshot", 2)?
+            assert snap.revisions.len() == 1
+            assert snap.revisions[0].description == "d"
+            let ps = helper_pids(root)
+            assert ps.len() == 1
+            pid = ps[0]
+            assert helper_requests(root).len() == 5
+            let starts = helper_lines("${root}/starts")
+            assert starts.len() == 1
+            assert starts[0] == "${pid}|0|--repository $root --ignore-working-copy --at-op=@ --no-pager --color=never --config ui.log-word-wrap=false serve"
+        }
+        assert !is_running(pid)
+    }
+}
+
+test "ok:false answers none and keeps the helper process" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("jj-helper")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let script = helper_script_path(root, "ready")?
+        let pid: u64 = 0
+        {
+            let h = helper_with(root, script, IDLE_NS)
+            defer Helper.release(move h)
+            let answer = ask(h, h.fast, helper_req("reject"), HELPER_TEST_TIMEOUT_NS, { => false })?
+            assert answer is .None
+            assert h.crashes.load(.Acquire) == 0
+            let next = ask(h, h.fast, helper_req("echo:next"), HELPER_TEST_TIMEOUT_NS, { => false })?
+            assert next == .Some("next")
+            let ps = helper_pids(root)
+            assert ps.len() == 1
+            pid = ps[0]
+            assert helper_requests(root).len() == 2
+        }
+        assert !is_running(pid)
+    }
+}
+
+test "a payload of several MB arrives whole" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("jj-helper")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let script = helper_script_path(root, "ready")?
+        let pid: u64 = 0
+        {
+            let h = helper_with(root, script, IDLE_NS)
+            defer Helper.release(move h)
+            match ask(h, h.fast, helper_req("big:3000000"), HELPER_TEST_TIMEOUT_NS, { => false })? {
+                .Some(text) => {
+                    assert text.len() == 3_000_000
+                    assert text.starts_with("xxx")
+                    assert text.ends_with("xxx")
+                }
+                .None => assert false
+            }
+            let ps = helper_pids(root)
+            assert ps.len() == 1
+            pid = ps[0]
+        }
+        assert !is_running(pid)
+    }
+}
+
+test "a split header and a multi-byte character split across writes read correctly" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("jj-helper")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let script = helper_script_path(root, "ready")?
+        let pid: u64 = 0
+        {
+            let h = helper_with(root, script, IDLE_NS)
+            defer Helper.release(move h)
+            let answer = ask(h, h.fast, helper_req("split:héllo wörld ✓"), HELPER_TEST_TIMEOUT_NS, { => false })?
+            assert answer == .Some("héllo wörld ✓")
+            let ps = helper_pids(root)
+            assert ps.len() == 1
+            pid = ps[0]
+        }
+        assert !is_running(pid)
+    }
+}
+
+test "broken responses answer none and the next read starts a new process" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("jj-helper")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let script = helper_script_path(root, "ready")?
+        for trigger in ["crash", "crash-mid", "exit-zero", "garbage", "negative", "wrong-id"] {
+            let before = helper_pids(root).len()
+            let (first, second) = helper_bad_case(root, script, trigger, before)?
+            assert !is_running(first)
+            assert !is_running(second)
+            assert helper_pids(root).len() == before + 2
+        }
+        assert helper_requests(root).len() == 12
+    }
+}
+
+test "a helper that dies while idle counts as a crash and is replaced" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("jj-helper")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let script = helper_script_path(root, "ready")?
+        let first: u64 = 0
+        let second: u64 = 0
+        {
+            let h = helper_with(root, script, IDLE_NS)
+            defer Helper.release(move h)
+            let answer = ask(h, h.fast, helper_req("after-reply:one"), HELPER_TEST_TIMEOUT_NS, { => false })?
+            assert answer == .Some("one")
+            let ps = helper_pids(root)
+            assert ps.len() == 1
+            first = ps[0]
+            assert !is_running(first)
+            let next = ask(h, h.fast, helper_req("echo:two"), HELPER_TEST_TIMEOUT_NS, { => false })?
+            assert next == .Some("two")
+            assert h.crashes.load(.Acquire) == 1
+            let ps2 = helper_pids(root)
+            assert ps2.len() == 2
+            second = ps2[1]
+            assert second != first
+        }
+        assert !is_running(first)
+        assert !is_running(second)
+    }
+}
+
+test "exit 75 retries once through a new helper without a crash, and a second exit 75 gives none" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("jj-helper")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let script = helper_script_path(root, "ready")?
+        let last: u64 = 0
+        {
+            let h = helper_with(root, script, IDLE_NS)
+            defer Helper.release(move h)
+            assert ask(h, h.fast, helper_req("exit75-once:fresh"), HELPER_TEST_TIMEOUT_NS, { => false })? == .Some("fresh")
+            assert h.crashes.load(.Acquire) == 0
+            assert helper_pids(root).len() == 2
+            assert ask(h, h.fast, helper_req("exit75-mid:whole"), HELPER_TEST_TIMEOUT_NS, { => false })? == .Some("whole")
+            assert h.crashes.load(.Acquire) == 0
+            assert helper_pids(root).len() == 3
+            let second = ask(h, h.fast, helper_req("exit75"), HELPER_TEST_TIMEOUT_NS, { => false })?
+            assert second is .None
+            assert h.crashes.load(.Acquire) == 0
+            let ps = helper_pids(root)
+            assert ps.len() == 4
+            for i in 0..4 { assert !is_running(ps[i]) }
+            assert ask(h, h.fast, helper_req("echo:next"), HELPER_TEST_TIMEOUT_NS, { => false })? == .Some("next")
+            let ps2 = helper_pids(root)
+            assert ps2.len() == 5
+            last = ps2[4]
+        }
+        assert !is_running(last)
+    }
+}
+
+test "a wrong jj version disables the helper at once for good without sending a request" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("jj-helper")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let script = helper_script_path(root, "wrong-version")?
+        let pid: u64 = 0
+        {
+            let h = helper_with(root, script, IDLE_NS)
+            defer Helper.release(move h)
+            let answer = ask(h, h.fast, helper_req("echo:first"), HELPER_TEST_TIMEOUT_NS, { => false })?
+            assert answer is .None
+            assert h.is_disabled.load(.Acquire)
+            let ps = helper_pids(root)
+            assert ps.len() == 1
+            pid = ps[0]
+            for _ in 0..2 {
+                let again = ask(h, h.fast, helper_req("echo:again"), HELPER_TEST_TIMEOUT_NS, { => false })?
+                assert again is .None
+            }
+            assert helper_pids(root).len() == 1
+            assert helper_requests(root).len() == 0
+        }
+        assert !is_running(pid)
+    }
+}
+
+test "a wrong protocol disables the helper at once for good without sending a request" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("jj-helper")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let script = helper_script_path(root, "wrong-protocol")?
+        let pid: u64 = 0
+        {
+            let h = helper_with(root, script, IDLE_NS)
+            defer Helper.release(move h)
+            let answer = ask(h, h.fast, helper_req("echo:first"), HELPER_TEST_TIMEOUT_NS, { => false })?
+            assert answer is .None
+            assert h.is_disabled.load(.Acquire)
+            let ps = helper_pids(root)
+            assert ps.len() == 1
+            pid = ps[0]
+            for _ in 0..2 {
+                let again = ask(h, h.fast, helper_req("echo:again"), HELPER_TEST_TIMEOUT_NS, { => false })?
+                assert again is .None
+            }
+            assert helper_pids(root).len() == 1
+            assert helper_requests(root).len() == 0
+        }
+        assert !is_running(pid)
+    }
+}
+
+test "not ready, a crash or rubbish at start gives none and only three processes ever start" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("jj-helper")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let script = helper_script_path(root, "ready")?
+        for start in ["not-ready", "crash", "garbage"] {
+            let before = helper_pids(root).len()
+            assert helper_start_fail_case(root, script, start, before)?
+            let ps = helper_pids(root)
+            assert ps.len() == before + 3
+            for i in before..before + 3 { assert !is_running(ps[i]) }
+        }
+        assert helper_requests(root).len() == 0
+    }
+}
+
+test "a helper that never becomes ready answers none when the time is up" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("jj-helper")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let script = helper_script_path(root, "hang")?
+        let pid: u64 = 0
+        {
+            let h = helper_with(root, script, IDLE_NS)
+            defer Helper.release(move h)
+            let began = std.sys.Clock.now()
+            let answer = ask(h, h.fast, helper_req("echo:x"), 200_000_000, { => false })?
+            let elapsed = std.sys.Clock.now() - began
+            assert answer is .None
+            assert elapsed >= 150_000_000
+            assert elapsed < 2_000_000_000
+            let ps = helper_pids(root)
+            assert ps.len() == 1
+            pid = ps[0]
+            assert !is_running(pid)
+            assert helper_requests(root).len() == 0
+        }
+        assert !is_running(pid)
+    }
+}
+
+test "a timeout after sending fails with jj's timeout wording and kills the process" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("jj-helper")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let script = helper_script_path(root, "ready")?
+        let first: u64 = 0
+        let second: u64 = 0
+        {
+            let h = helper_with(root, script, IDLE_NS)
+            defer Helper.release(move h)
+            assert ask(h, h.fast, helper_req("echo:warm"), HELPER_TEST_TIMEOUT_NS, { => false })? == .Some("warm")
+            first = helper_pids(root)[0]
+            let said = try {
+                let _ = ask(h, h.fast, helper_req("hang"), 1_000_000_000, { => false })?
+                ""
+            } catch {
+                jjevolved.model.JjError { message } => message
+            }
+            assert said == "jj command exceeded 1 seconds and was stopped."
+            assert !is_running(first)
+            assert helper_pids(root).len() == 1
+            assert ask(h, h.fast, helper_req("echo:next"), HELPER_TEST_TIMEOUT_NS, { => false })? == .Some("next")
+            let ps = helper_pids(root)
+            assert ps.len() == 2
+            second = ps[1]
+            assert second != first
+        }
+        assert !is_running(first)
+        assert !is_running(second)
+    }
+}
+
+test "is_stale before sending fails Cancelled and leaves the helper to answer next" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("jj-helper")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let script = helper_script_path(root, "ready")?
+        let pid: u64 = 0
+        {
+            let h = helper_with(root, script, IDLE_NS)
+            defer Helper.release(move h)
+            assert ask(h, h.fast, helper_req("echo:warm"), HELPER_TEST_TIMEOUT_NS, { => false })? == .Some("warm")
+            let ps = helper_pids(root)
+            assert ps.len() == 1
+            pid = ps[0]
+            let calls = std.sync.Atomic.new(0u64)
+            let said = try {
+                let _ = ask(h, h.fast, helper_req("echo:not-sent"), HELPER_TEST_TIMEOUT_NS, { => calls.fetch_add(1, .AcqRel) > 0 })?;
+                ""
+            } catch {
+                jjevolved.model.JjError { message } => message
+            }
+            assert said == "Cancelled."
+            assert helper_requests(root).len() == 1
+            assert helper_pids(root).len() == 1
+            assert has_idle_process(h)
+            assert ask(h, h.fast, helper_req("echo:next"), HELPER_TEST_TIMEOUT_NS, { => false })? == .Some("next")
+            assert helper_requests(root).len() == 2
+            assert helper_pids(root).len() == 1
+        }
+        assert !is_running(pid)
+    }
+}
+
+test "is_stale while running kills the helper and fails Cancelled, and the next read works" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("jj-helper")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let script = helper_script_path(root, "ready")?
+        let first: u64 = 0
+        let second: u64 = 0
+        {
+            let h = helper_with(root, script, IDLE_NS)
+            defer Helper.release(move h)
+            assert ask(h, h.fast, helper_req("echo:warm"), HELPER_TEST_TIMEOUT_NS, { => false })? == .Some("warm")
+            first = helper_pids(root)[0]
+            let start = std.sys.Clock.now()
+            let stale_at = start + 60_000_000
+            let said = try {
+                let _ = ask(h, h.fast, helper_req("slow:2000:never"), HELPER_TEST_TIMEOUT_NS, { => std.sys.Clock.now() > stale_at })?;
+                ""
+            } catch {
+                jjevolved.model.JjError { message } => message
+            }
+            let elapsed = std.sys.Clock.now() - start
+            assert said == "Cancelled."
+            assert elapsed < 500_000_000
+            assert !is_running(first)
+            assert helper_requests(root).len() == 2
+            assert ask(h, h.fast, helper_req("echo:next"), HELPER_TEST_TIMEOUT_NS, { => false })? == .Some("next")
+            let ps = helper_pids(root)
+            assert ps.len() == 2
+            second = ps[1]
+            assert second != first
+        }
+        assert !is_running(first)
+        assert !is_running(second)
+    }
+}
+
+test "stop from another task sends none, kills its process, and the next read works" {
+    provide {
+        std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.tasks.PoolTasks
+    } {
+        let dir = std.r#test.TempDir.with_prefix("jj-helper")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let script = helper_script_path(root, "ready")?
+        let first: u64 = 0
+        let second: u64 = 0
+        {
+            let h = helper_with(root, script, IDLE_NS)
+            defer Helper.release(move h)
+            scope {
+                let asker = fork {
+                    try {
+                        ask(h, h.fast, helper_req("slow:2000:waiting"), HELPER_TEST_TIMEOUT_NS, { => false })?
+                    } catch {
+                        // Told apart from none: jj must answer this read, so it may not fail.
+                        jjevolved.model.JjError { message } => .Some("failed: $message")
+                    }
+                }
+                assert helper_wait_request(root, "slow:2000:waiting")
+                let ps = helper_pids(root)
+                assert ps.len() == 1
+                first = ps[0]
+                h.stop()
+                let got = std.tasks.Task.join_ok(move asker)
+                assert got is .None
+            }
+            assert !is_running(first)
+            assert ask(h, h.fast, helper_req("echo:next"), HELPER_TEST_TIMEOUT_NS, { => false })? == .Some("next")
+            let ps2 = helper_pids(root)
+            assert ps2.len() == 2
+            second = ps2[1]
+            assert second != first
+        }
+        assert !is_running(first)
+        assert !is_running(second)
+    }
+}
+
+test "close makes later reads fail Cancelled and kills the idle process" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("jj-helper")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let script = helper_script_path(root, "ready")?
+        let pid: u64 = 0
+        {
+            let h = helper_with(root, script, IDLE_NS)
+            defer Helper.release(move h)
+            assert ask(h, h.fast, helper_req("echo:warm"), HELPER_TEST_TIMEOUT_NS, { => false })? == .Some("warm")
+            pid = helper_pids(root)[0]
+            h.close()
+            assert !is_running(pid)
+            let said = try {
+                let _ = h.op_id()?;
+                ""
+            } catch {
+                jjevolved.model.JjError { message } => message
+            }
+            assert said == "Cancelled."
+            let said2 = try {
+                let _ = ask(h, h.fast, helper_req("echo:x"), HELPER_TEST_TIMEOUT_NS, { => false })?;
+                ""
+            } catch {
+                jjevolved.model.JjError { message } => message
+            }
+            assert said2 == "Cancelled."
+            assert helper_pids(root).len() == 1
+        }
+        assert !is_running(pid)
+    }
+}
+
+test "close ends a read another task is running" {
+    provide {
+        std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.tasks.PoolTasks
+    } {
+        let dir = std.r#test.TempDir.with_prefix("jj-helper")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let script = helper_script_path(root, "ready")?
+        let h = helper_with(root, script, IDLE_NS)
+        defer Helper.release(move h)
+        scope {
+            let asker = fork {
+                try {
+                    ask(h, h.fast, helper_req("slow:2000:waiting"), HELPER_TEST_TIMEOUT_NS, { => false })? ?? "none"
+                } catch {
+                    jjevolved.model.JjError { message } => "failed: $message"
+                }
+            }
+            assert helper_wait_request(root, "slow:2000:waiting")
+            let began = std.sys.Clock.now()
+            h.close()
+            assert std.tasks.Task.join_ok(move asker) == "failed: Cancelled."
+            assert std.sys.Clock.now() - began < 1_000_000_000
+        }
+        let ps = helper_pids(root)
+        assert ps.len() == 1
+        assert !is_running(ps[0])
+    }
+}
+
+test "stop_if_idle leaves a recently used process and stops one idle for longer" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("jj-helper")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let script = helper_script_path(root, "ready")?
+        let first: u64 = 0
+        let second: u64 = 0
+        {
+            let h = helper_with(root, script, IDLE_NS)
+            defer Helper.release(move h)
+            assert ask(h, h.fast, helper_req("echo:one"), HELPER_TEST_TIMEOUT_NS, { => false })? == .Some("one")
+            let ps = helper_pids(root)
+            assert ps.len() == 1
+            first = ps[0]
+            h.stop_if_idle(std.sys.Clock.now())
+            assert has_idle_process(h)
+            assert helper_pids(root).len() == 1
+            h.stop_if_idle(std.sys.Clock.now() + IDLE_NS + 1_000_000_000)
+            assert !is_running(first)
+            assert !has_idle_process(h)
+            assert helper_pids(root).len() == 1
+            assert ask(h, h.fast, helper_req("echo:two"), HELPER_TEST_TIMEOUT_NS, { => false })? == .Some("two")
+            let ps2 = helper_pids(root)
+            assert ps2.len() == 2
+            second = ps2[1]
+            assert second != first
+        }
+        assert !is_running(first)
+        assert !is_running(second)
+    }
+}
+
+test "two tasks reading one lane both get their own answers" {
+    provide {
+        std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.tasks.PoolTasks
+    } {
+        let dir = std.r#test.TempDir.with_prefix("jj-helper")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let script = helper_script_path(root, "ready")?
+        let pid: u64 = 0
+        {
+            let h = helper_with(root, script, IDLE_NS)
+            defer Helper.release(move h)
+            scope {
+                let first = fork {
+                    try {
+                        ask(h, h.fast, helper_req("slow:200:first"), HELPER_TEST_TIMEOUT_NS, { => false })?
+                    } catch {
+                        jjevolved.model.JjError { .. } => .None
+                    }
+                }
+                let second = fork {
+                    try {
+                        ask(h, h.fast, helper_req("echo:second"), HELPER_TEST_TIMEOUT_NS, { => false })?
+                    } catch {
+                        jjevolved.model.JjError { .. } => .None
+                    }
+                }
+                assert std.tasks.Task.join_ok(move first) == .Some("first")
+                assert std.tasks.Task.join_ok(move second) == .Some("second")
+            }
+            let ps = helper_pids(root)
+            assert ps.len() == 1
+            pid = ps[0]
+            assert helper_requests(root).len() == 2
+        }
+        assert !is_running(pid)
+    }
+}
+
+test "a slow read on h.bulk does not hold up h.fast" {
+    provide {
+        std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.tasks.PoolTasks
+    } {
+        let dir = std.r#test.TempDir.with_prefix("jj-helper")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let script = helper_script_path(root, "ready")?
+        let first: u64 = 0
+        let second: u64 = 0
+        {
+            let h = helper_with(root, script, IDLE_NS)
+            defer Helper.release(move h)
+            scope {
+                let slow_task = fork {
+                    try {
+                        ask(h, h.bulk, helper_req("slow:600:bulk"), HELPER_TEST_TIMEOUT_NS, { => false })?
+                    } catch {
+                        jjevolved.model.JjError { .. } => .None
+                    }
+                }
+                assert helper_wait_request(root, "slow:600:bulk")
+                let began = std.sys.Clock.now()
+                let fast = try {
+                    ask(h, h.fast, helper_req("echo:fast"), HELPER_TEST_TIMEOUT_NS, { => false })?
+                } catch {
+                    jjevolved.model.JjError { .. } => .None
+                }
+                let elapsed = std.sys.Clock.now() - began
+                assert fast == .Some("fast")
+                assert elapsed < 400_000_000
+                assert std.tasks.Task.join_ok(move slow_task) == .Some("bulk")
+            }
+            let ps = helper_pids(root)
+            assert ps.len() == 2
+            first = ps[0]
+            second = ps[1]
+        }
+        assert !is_running(first)
+        assert !is_running(second)
+    }
+}
+
+test "a missing helper binary answers none silently and op_id still answers from jj" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("jj-helper")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = helper_jj_repo(dir.path())?
+        let binary = "${dir.path()}/missing-helper"
+        {
+            let h = helper_with(root, binary, IDLE_NS)
+            defer Helper.release(move h)
+            let answer = ask(h, h.fast, helper_req("echo:x"), HELPER_TEST_TIMEOUT_NS, { => false })?
+            assert answer is .None
+            assert h.op_id()? == op_id(root)?
+        }
+        assert helper_pids(dir.path()).len() == 0
+        assert helper_requests(dir.path()).len() == 0
+    }
+}
+
+test "an empty helper binary name (off) answers none silently and op_id still answers from jj" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("jj-helper")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = helper_jj_repo(dir.path())?
+        {
+            let h = helper_with(root, "", IDLE_NS)
+            defer Helper.release(move h)
+            assert h.is_disabled.load(.Acquire)
+            let answer = ask(h, h.fast, helper_req("echo:x"), HELPER_TEST_TIMEOUT_NS, { => false })?
+            assert answer is .None
+            assert h.op_id()? == op_id(root)?
+        }
+        assert helper_pids(dir.path()).len() == 0
+        assert helper_requests(dir.path()).len() == 0
+    }
+}
+
+test "a non-executable helper file answers none silently and op_id still answers from jj" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("jj-helper")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = helper_jj_repo(dir.path())?
+        let binary = "${dir.path()}/not-executable"
+        std.sys.write_text(binary, "#!/bin/sh\nexit 0\n")?
+        helper_chmod(binary, "644")?
+        {
+            let h = helper_with(root, binary, IDLE_NS)
+            defer Helper.release(move h)
+            let answer = ask(h, h.fast, helper_req("echo:x"), HELPER_TEST_TIMEOUT_NS, { => false })?
+            assert answer is .None
+            assert h.op_id()? == op_id(root)?
+        }
+        assert helper_pids(dir.path()).len() == 0
+        assert helper_requests(dir.path()).len() == 0
+    }
+}

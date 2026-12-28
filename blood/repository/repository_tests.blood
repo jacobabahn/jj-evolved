@@ -1,0 +1,229 @@
+namespace jjevolved.repository
+
+/// Answers canned output, and writes each command down in `/ran`, one a line.
+layer FakeJj: std.sys.Process needs { std.sys.Fs } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let line = std.text.join(cmd.args, " ")
+        std.sys.write_text("/ran", "${std.sys.Fs.read_text("/ran") ?? ""}${cmd.cwd}: $line\n")?
+        let stdout = if line.contains("-T \"x\"") { "xx" }
+            else if line.contains("--template") { "○  ${BASE_RECORD}\n│  ::jj-evolved-description::\n" }
+            else if line.contains("config get") { std.sys.Fs.read_text("/revset") ?? "" }
+            else if line.contains("--version") { std.sys.Fs.read_text("/version") ?? "" }
+            else if line.contains("diff") { "+\u{1b}]0;x\u{7}\n" }
+            else { "/repo\n" }
+        std.sys.Output { status: .Code { code: 0 }, stdout, stderr: "" }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "/app" }
+    fn pid() -> u32 { 1 }
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } { fail std.os.Errno { code: std.os.ESRCH } }
+    fn ignore_sigpipe() { () }
+    fn exit(code: u8) { () }
+}
+
+priv fn ran() -> str needs { std.sys.Fs } { std.sys.Fs.read_text("/ran") ?? "" }
+
+test "each question asks jj with the original's arguments" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        std.sys.write_text("/version", "jj 0.47.1-abc\n")?
+        provide { std.sys.Process = FakeJj } {
+            assert open("/repo/sub")? == "/repo"
+            assert log_revset("/repo") == "all()"
+            std.sys.write_text("/revset", "mine()\n")?
+            assert log_revset("/repo") == "mine()"
+            op_id("/repo")?
+            snapshot_op_id("/repo")?
+            assert jj_diff("/repo", "abc", []) { => false }? == "+]0;x\n"
+        }
+        assert ran() == "/: --no-pager --color=never --version
+/repo/sub: --no-pager --color=never root
+/repo: --no-pager --color=never --ignore-working-copy config get revsets.log
+/repo: --no-pager --color=never --ignore-working-copy config get revsets.log
+/repo: --no-pager --color=never --ignore-working-copy --at-op=@ op log --no-graph --limit 1 -T id
+/repo: --no-pager --color=never op log --no-graph --limit 1 -T id
+/repo: --no-pager --color=never --ignore-working-copy --at-op=@ diff --revision abc --git --
+"
+    }
+}
+
+test "an old jj is refused before it's asked anything else" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        std.sys.write_text("/version", "jj 0.46.0\n")?
+        provide { std.sys.Process = FakeJj } {
+            let said = open("/repo") catch { jjevolved.model.JjError { message } => message }
+            assert said.starts_with("jj 0.46.0 is too old")
+        }
+        assert ran() == "/: --no-pager --color=never --version\n"
+    }
+}
+
+test "a full page asks whether there is more, and a short one doesn't" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        provide { std.sys.Process = FakeJj } {
+            assert snapshot("/repo", "all()", false, 1)?.has_more
+            assert ran().starts_with("/repo: --no-pager --color=never log --config ui.log-word-wrap=false --limit 1 --revisions all() --template '{'")
+            assert ran().ends_with("/repo: --no-pager --color=never --ignore-working-copy --at-op=@ log --no-graph --limit 2 -r all() -T \"x\"\n")
+            std.sys.write_text("/ran", "")?
+            assert !snapshot("/repo", "all()", true, 2)?.has_more
+            assert ran().starts_with("/repo: --no-pager --color=never --ignore-working-copy --at-op=@ log --config")
+            assert !ran().contains("-T \"x\"")
+            let said = try { snapshot("/repo", "all()", true, 0)?; "" } catch { jjevolved.model.JjError { message } => message }
+            assert said == "History limit must be a positive integer."
+        }
+    }
+}
+
+test "the editor gets the terminal and may prompt" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/h"), ("JJ_INTERACTIVE", "0")])?) } {
+        let cmd = describe_command("/repo", "abc", "--config=jje.write=1")
+        assert std.text.join(cmd.args, " ") == "--no-pager --config=jje.write=1 describe --editor exactly(abc & ::visible_heads(), 1)"
+        assert cmd.cwd == "/repo"
+        assert cmd.stdout is .Inherit
+        assert cmd.stderr is .Inherit
+        assert cmd.env == .Some(["HOME=/h", "JJ_INTERACTIVE=1"])
+    }
+}
+
+/// Runs jj against a test repository as nobody in particular.
+priv fn jj(root: str, args: [str]) -> str needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    let all: Vec<str> = ["--config", "user.name=Test", "--config", "user.email=test@example.com"]
+    for a in args { all.push(a.clone()) }
+    run(root, all)?
+}
+
+test "a real repository: graph, diff, operations and descriptions" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        jj(dir.path(), ["git", "init", "repo"])?
+        let sub = "${dir.path()}/repo/a b"
+        std.sys.Fs.make_dir_all(sub)?
+        let root = open(sub)?
+        assert root == "${dir.path()}/repo"
+        assert !log_revset(root).is_empty()
+
+        std.sys.write_text("$sub/one.txt", "one \u{1b}[31mred\n")?
+        jj(root, ["describe", "-m", "first \u{1b}[31m\n\nbody"])?
+        jj(root, ["new", "-m", "left"])?
+        jj(root, ["new", "-m", "right", "@-"])?
+        jj(root, ["new", "-m", "merge", "subject(left)", "subject(right)"])?
+
+        let s = snapshot(root, "all()", true, 200)?
+        assert s.revisions.len() == 5
+        assert !s.has_more
+        assert s.revisions[0].is_working_copy
+        assert s.revisions[0].parents.len() == 2
+        assert s.revisions[3].description == "first [31m\n\nbody\n"
+        assert snapshot(root, "all()", true, 4)?.has_more
+        assert snapshot(root, "all()", false, 4)?.has_more
+        assert !snapshot(root, "all()", true, 5)?.has_more
+        let bad = try { snapshot(root, "nope(", true, 5)?; "" } catch { jjevolved.model.JjError { message } => message }
+        assert bad.starts_with("Error: Failed to parse revset")
+
+        let patch = jj_diff(root, s.revisions[3].commit_id, []) { => false }?
+        assert patch.contains("diff --git a/a b/one.txt b/a b/one.txt")
+        assert patch.contains("+one [31mred\n")
+        assert (jj_diff(root, s.revisions[0].commit_id, []) { => true } catch { jjevolved.model.JjError { message } => message }) == "Cancelled."
+
+        // Reading leaves an edited file alone; only asking for a snapshot makes an operation.
+        let before = op_id(root)?
+        std.sys.write_text("$sub/two.txt", "two\n")?
+        snapshot(root, "all()", true, 200)?
+        jj_diff(root, s.revisions[0].commit_id, []) { => false }?
+        log_revset(root)
+        assert op_id(root)? == before
+        let after = snapshot_op_id(root)?
+        assert after != before
+        assert op_id(root)? == after
+
+        // The edit rewrote the working copy, so the revision read before it is out of date.
+        let stale = try { check_current(root, s.revisions[0])?; "" } catch { jjevolved.model.JjError { message } => message }
+        assert stale == "The selected revision has changed. Refresh and select it again."
+        let now = snapshot(root, "@", true, 1)?.revisions[0].clone()
+        let reviewed = check_current(root, now)?
+        provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("JJ_EDITOR", "sed -i 1s/.*/edited/")?) } { edit_description(root, now, reviewed)? }
+        assert snapshot(root, "@", true, 1)?.revisions[0].description == "edited\n"
+        let gave_up = try {
+            provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("JJ_EDITOR", "false")?.set("TMPDIR", dir.path())?) } { edit_description(root, snapshot(root, "@", true, 1)?.revisions[0], op_id(root)?)? }
+            ""
+        } catch {
+            jjevolved.model.JjError { message } => message
+            _ => ?
+        }
+        assert gave_up.contains("exit code 1") && gave_up.contains(".jjdescription")
+        let lines = gave_up.split("\n")
+        let path = lines[lines.len() - 1]
+        assert std.sys.Fs.exists(path)?
+        assert std.sys.Fs.read_text(path)?.contains("edited")
+    }
+}
+
+test "external description: never remove the editor's own files or use a directory inside the workspace" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("TMPDIR", root)?) } {
+            assert editor_dir(root).is_empty()
+            std.sys.Fs.make_dir_all("$root/repo")?
+            let path = editor_dir("$root/repo")
+            assert path.starts_with("$root/jj-description-")
+            assert std.sys.Fs.stat(path)?.mode & 0o777 == 0o700
+            std.sys.write_text("$path/backup", "the editor's backup")?
+            close_editor_dir(path)
+            assert std.sys.Fs.read_text("$path/backup")? == "the editor's backup"
+            std.sys.Fs.remove("$path/backup")?
+            close_editor_dir(path)
+            assert !std.sys.Fs.exists(path)?
+        }
+    }
+}
+
+test "external description: report concurrent writes even when jj failed after saving" {
+    provide { std.sys.Host, std.os.Libc } {
+        for (what, inject) in [
+            ("before", ":")
+            ("unchanged", "exit 0")
+            ("empty", ": > \"$1\"; exit 0")
+            ("file", "echo changed > x")
+            ("status", "echo changed > x; jj status >/dev/null")
+            ("describe", "jj describe -m OTHER")
+            ("abandon", "jj abandon @")
+            ("failure", "echo MINE > \"$1\"; exit 1")
+        ] {
+            let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            jj(dir.path(), ["git", "init", "repo"])?
+            let root = "${dir.path()}/repo"
+            std.sys.write_text("$root/x", "original\n")?
+            jj(root, ["describe", "-m", "original"])?
+            let r = snapshot(root, "@", true, 1)?.revisions[0].clone()
+            let reviewed = check_current(root, r)?
+            if what == "before" { jj(root, ["bookmark", "create", "outside", "-r", "@"])? }
+            let editor = "${dir.path()}/edit"
+            std.sys.write_text(editor, "set -e\n$inject\necho MINE > \"$1\"\n")?
+            let report = try {
+                provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("JJ_EDITOR", "sh $editor")?.set("TMPDIR", dir.path())?) } {
+                    edit_description(root, r, reviewed)?
+                }
+            } catch {
+                jjevolved.model.JjError { message } => message
+                _ => ?
+            }
+            if what == "failure" {
+                let lines = report.split("\n")
+                assert report.contains(".jjdescription") && std.sys.Fs.read_text(lines[lines.len() - 1])? == "MINE\n"
+            } else if what == "file" || what == "unchanged" || what == "empty" {
+                assert report.is_empty()
+                let text = snapshot(root, "@", true, 1)?.revisions[0].description
+                assert text == if what == "file" { "MINE\n" } else if what == "empty" { "" } else { "original\n" }
+            } else {
+                assert report.contains("Another jj command") && report.contains(r.change_id[0..8])
+                let versions = snapshot(root, "change_id(${r.change_id})", true, 10)?.revisions
+                assert versions.any({ v => v.description == "MINE\n" })
+                for v in versions { assert report.contains(v.commit_id[0..12]) }
+                if what == "status" || what == "describe" { assert report.contains("is divergent") }
+                if what == "status" || what == "abandon" { assert report.contains("jj status") && report.contains("jj workspace update-stale") }
+            }
+        }
+    }
+}

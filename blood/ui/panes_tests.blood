@@ -1,0 +1,292 @@
+namespace jjevolved.ui
+
+priv fn panes_test_theme() -> Theme {
+    let base = Theme.terminal()
+    Theme {
+        bg: tui.Color.hex(0x101010u32)
+        panel: tui.Color.hex(0x202020u32)
+        text: tui.Color.hex(0xddddddu32)
+        muted: tui.Color.hex(0x808080u32)
+        accent: tui.Color.hex(0x00ffffu32)
+        border: tui.Color.hex(0x888888u32)
+        ..base
+    }
+}
+
+priv fn panes_test_frame(mut app: tui.TestApp<u64>, p: Panes, theme: Theme, left_text: str, right_text: str) {
+    let _ = app.draw { mut v =>
+        draw_panes(mut v, p, theme,
+            { mut lv => lv.text(left_text) },
+            { mut rv => rv.text(right_text) })
+    }
+}
+
+priv fn panes_test_row(app: tui.TestApp<u64>, row: u64) -> str { app.row(row) }
+
+priv fn panes_test_cell(app: tui.TestApp<u64>, col: u64, row: u64) -> str {
+    terminal.cell_text(app.rt.grid, col, row)
+}
+
+priv fn panes_test_fg(app: tui.TestApp<u64>, col: u64, row: u64, c: tui.Color) -> bool {
+    terminal.cell_style(app.rt.grid, col, row).fg.eq(c.to_term())
+}
+
+priv fn panes_test_scroll_cell(app: tui.TestApp<u64>, row: u64) -> str {
+    terminal.cell_text(app.rt.grid, 0u64, row)
+}
+
+test "panes widths and height follow the frame split" {
+    let wide = Panes { width: 100u16, height: 24u16, left_title: "Revisions", right_title: "Change preview" }
+    assert wide.left_width() == 40u16 && wide.right_width() == 57u16 && wide.inner_height() == 22u16
+    let medium = Panes { width: 60u16, height: 12u16, left_title: "Revisions", right_title: "Change preview" }
+    assert medium.left_width() == 24u16 && medium.right_width() == 33u16 && medium.inner_height() == 10u16
+    let narrow = Panes { width: 52u16, height: 10u16, left_title: "Revisions", right_title: "Change preview", is_right_shown: false }
+    assert narrow.left_width() == 50u16 && narrow.right_width() == 0u16 && narrow.inner_height() == 8u16
+    let no_room = Panes { width: 27u16, height: 8u16, left_title: "Revisions", right_title: "Change preview" }
+    assert no_room.left_width() == 24u16 && no_room.right_width() == 0u16
+    let tiny = Panes { width: 1u16, height: 1u16, left_title: "", right_title: "" }
+    assert tiny.left_width() == 0u16 && tiny.right_width() == 0u16 && tiny.inner_height() == 0u16
+}
+
+test "panes draw the three layouts with exact top and bottom rows" {
+    let theme = panes_test_theme()
+    let app = tui.TestApp.new<u64>(100u16, 24u16)
+    app.rt.set_theme(theme.to_tui(.Truecolor))
+    let p = Panes { width: 100u16, height: 24u16, left_title: "Revisions", right_title: "Change preview" }
+    panes_test_frame(mut app, p, theme, "left", "right")
+    assert panes_test_row(app, 0u64) == "┌─ Revisions ────────────────────────────┬── Change preview ───────────────────────────────────────┐"
+    assert panes_test_row(app, 23u64) == "└────────────────────────────────────────┴─────────────────────────────────────────────────────────┘"
+    assert panes_test_cell(app, 0u64, 1u64) == "│" && panes_test_cell(app, 41u64, 1u64) == "│" && panes_test_cell(app, 99u64, 1u64) == "│"
+    assert panes_test_cell(app, 0u64, 23u64) == "└" && panes_test_cell(app, 41u64, 23u64) == "┴" && panes_test_cell(app, 99u64, 23u64) == "┘"
+
+    let app2 = tui.TestApp.new<u64>(60u16, 12u16)
+    app2.rt.set_theme(theme.to_tui(.Truecolor))
+    let p2 = Panes {
+        width: 60u16, height: 12u16, left_title: "Revisions", right_title: "Change preview (focused)", is_right_focused: true
+    }
+    panes_test_frame(mut app2, p2, theme, "left", "right")
+    assert panes_test_row(app2, 0u64) == "┌─ Revisions ────────────┬─ Change preview (focused) ──────┐"
+    assert panes_test_row(app2, 11u64) == "└────────────────────────┴─────────────────────────────────┘"
+
+    let app3 = tui.TestApp.new<u64>(52u16, 10u16)
+    app3.rt.set_theme(theme.to_tui(.Truecolor))
+    let p3 = Panes {
+        width: 52u16, height: 10u16, left_title: "Revisions", right_title: "Change preview", is_right_shown: false
+    }
+    panes_test_frame(mut app3, p3, theme, "left", "right")
+    assert panes_test_row(app3, 0u64) == "┌─ Revisions ──────────────────────────────────────┐"
+    assert panes_test_row(app3, 9u64) == "└──────────────────────────────────────────────────┘"
+    assert panes_test_cell(app3, 0u64, 1u64) == "│" && panes_test_cell(app3, 51u64, 1u64) == "│"
+}
+
+test "panes color divider, titles and lines in both focus states" {
+    let theme = panes_test_theme()
+    let accent = theme.accent
+    let border = theme.border
+
+    let left_focus = tui.TestApp.new<u64>(100u16, 8u16)
+    left_focus.rt.set_theme(theme.to_tui(.Truecolor))
+    let p = Panes { width: 100u16, height: 8u16, left_title: "Revisions", right_title: "Change preview" }
+    panes_test_frame(mut left_focus, p, theme, "L", "R")
+    assert panes_test_fg(left_focus, 0u64, 0u64, accent)
+    assert panes_test_fg(left_focus, 1u64, 0u64, accent)
+    assert panes_test_fg(left_focus, 41u64, 0u64, accent)
+    assert panes_test_fg(left_focus, 42u64, 0u64, border)
+    assert panes_test_fg(left_focus, 99u64, 0u64, border)
+    assert panes_test_fg(left_focus, 0u64, 1u64, accent)
+    assert panes_test_fg(left_focus, 41u64, 1u64, accent)
+    assert panes_test_fg(left_focus, 99u64, 1u64, border)
+    assert panes_test_fg(left_focus, 0u64, 7u64, accent)
+    assert panes_test_fg(left_focus, 41u64, 7u64, accent)
+    assert panes_test_fg(left_focus, 99u64, 7u64, border)
+
+    let right_focus = tui.TestApp.new<u64>(100u16, 8u16)
+    right_focus.rt.set_theme(theme.to_tui(.Truecolor))
+    let pr = Panes {
+        width: 100u16, height: 8u16, left_title: "Revisions", right_title: "Change preview", is_right_focused: true
+    }
+    panes_test_frame(mut right_focus, pr, theme, "L", "R")
+    assert panes_test_fg(right_focus, 0u64, 0u64, border)
+    assert panes_test_fg(right_focus, 41u64, 0u64, accent)
+    assert panes_test_fg(right_focus, 42u64, 0u64, accent)
+    assert panes_test_fg(right_focus, 99u64, 0u64, accent)
+    assert panes_test_fg(right_focus, 0u64, 1u64, border)
+    assert panes_test_fg(right_focus, 41u64, 1u64, accent)
+    assert panes_test_fg(right_focus, 99u64, 1u64, accent)
+    assert panes_test_fg(right_focus, 0u64, 7u64, border)
+    assert panes_test_fg(right_focus, 41u64, 7u64, accent)
+    assert panes_test_fg(right_focus, 99u64, 7u64, accent)
+
+    let hidden = tui.TestApp.new<u64>(100u16, 8u16)
+    hidden.rt.set_theme(theme.to_tui(.Truecolor))
+    let ph = Panes {
+        width: 100u16, height: 8u16, left_title: "Revisions", right_title: "Change preview", is_right_shown: false
+    }
+    panes_test_frame(mut hidden, ph, theme, "L", "R")
+    assert panes_test_fg(hidden, 0u64, 0u64, accent)
+    assert panes_test_fg(hidden, 1u64, 0u64, accent)
+    assert panes_test_fg(hidden, 99u64, 0u64, accent)
+    assert panes_test_fg(hidden, 0u64, 1u64, accent)
+    assert panes_test_fg(hidden, 99u64, 1u64, accent)
+    assert panes_test_fg(hidden, 0u64, 7u64, accent)
+    assert panes_test_fg(hidden, 99u64, 7u64, accent)
+}
+
+test "panes body boxes clip overflowing content inside their own pane" {
+    let theme = panes_test_theme()
+    let app = tui.TestApp.new<u64>(100u16, 8u16)
+    app.rt.set_theme(theme.to_tui(.Truecolor))
+    let p = Panes { width: 100u16, height: 8u16, left_title: "Revisions", right_title: "Change preview" }
+    panes_test_frame(mut app, p, theme,
+        "LLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLEAK",
+        "RRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRLEAK")
+    let row1 = panes_test_row(app, 1u64)
+    assert !row1.contains("LEAK")
+    assert panes_test_cell(app, 0u64, 1u64) == "│"
+    assert panes_test_cell(app, 41u64, 1u64) == "│"
+    assert panes_test_cell(app, 99u64, 1u64) == "│"
+    assert panes_test_cell(app, 40u64, 1u64) == "…"
+    assert panes_test_cell(app, 98u64, 1u64) == "…"
+    assert panes_test_cell(app, 1u64, 1u64) == "L"
+    assert panes_test_cell(app, 42u64, 1u64) == "R"
+}
+
+test "panes leave out titles that do not fit and clean hostile escapes" {
+    let theme = panes_test_theme()
+    let wide = tui.TestApp.new<u64>(60u16, 8u16)
+    wide.rt.set_theme(theme.to_tui(.Truecolor))
+    let pw = Panes {
+        width: 60u16, height: 8u16, left_title: "日本語日本語日本語日本語", right_title: "Change preview"
+    }
+    panes_test_frame(mut wide, pw, theme, "L", "R")
+    let wide_top = panes_test_row(wide, 0u64)
+    assert wide_top.starts_with("┌────────────────────────┬")
+    let small = Panes { width: 40u16, height: 8u16, left_title: "Revisions", right_title: "Change preview" }
+    panes_test_frame(mut wide, small, theme, "L", "R")
+    assert panes_test_row(wide, 0u64) == "┌─ Revisions ────────────┬─────────────┐"
+    let no_room = Panes { width: 26u16, height: 8u16, left_title: "Revisions", right_title: "Change preview" }
+    panes_test_frame(mut wide, no_room, theme, "L", "R")
+    assert panes_test_row(wide, 0u64) == "┌─ Revisions ────────────┬"
+    assert panes_test_row(wide, 7u64) == "└────────────────────────┴"
+    panes_test_frame(mut wide, pw, theme, "L", "R")
+    assert panes_test_cell(wide, 25u64, 0u64) == "┬"
+    assert ui.tokens.str_width_with(wide_top, .Unicode) == 60u64
+
+    let hostile = tui.TestApp.new<u64>(100u16, 8u16)
+    hostile.rt.set_theme(theme.to_tui(.Truecolor))
+    let ph = Panes {
+        width: 100u16, height: 8u16, left_title: "A\u{1b}[31mB\u{202e}C\u{7}D", right_title: "Change preview"
+    }
+    panes_test_frame(mut hostile, ph, theme, "L", "R")
+    let htop = panes_test_row(hostile, 0u64)
+    assert !htop.contains("\u{1b}") && !htop.contains("31m") && !htop.contains("\u{202e}") && !htop.contains("\u{7}")
+    assert htop.contains(" ABCD ")
+}
+
+test "panes draw every small size without trapping in all focus and hidden states" {
+    let theme = panes_test_theme()
+    for w in 0u16..41u16 {
+        for h in 0u16..9u16 {
+            let app = tui.TestApp.new<u64>(w, h)
+            app.rt.set_theme(theme.to_tui(.Truecolor))
+            for state in 0u64..4u64 {
+                let p = Panes {
+                    width: w
+                    height: h
+                    left_title: "Revisions"
+                    right_title: "Change preview"
+                    is_right_shown: state < 2u64
+                    is_right_focused: state == 1u64 || state == 3u64
+                }
+                panes_test_frame(mut app, p, theme, "L", "R")
+                if w >= 4u16 && h >= 3u16 { assert app.rt.node_count() > 0u64 } else { assert app.rt.node_count() == 0u64 }
+            }
+        }
+    }
+}
+
+test "panes normal 100x24 frame passes the frame audit" {
+    let theme = panes_test_theme()
+    let app = tui.TestApp.new<u64>(100u16, 24u16)
+    app.rt.set_theme(theme.to_tui(.Truecolor))
+    let p = Panes { width: 100u16, height: 24u16, left_title: "Revisions", right_title: "Change preview" }
+    panes_test_frame(mut app, p, theme, "left pane body", "right pane body")
+    let issues = tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid)
+    assert issues.len() == 0u64
+}
+
+priv fn panes_test_scrollbar_draw(mut app: tui.TestApp<u64>, theme: Theme, height: u16, total: u64, offset: u64) {
+    let _ = app.draw { mut v => draw_scrollbar(mut v, theme, height, total, offset) }
+}
+
+test "scrollbar draws half-block thumb at the provided examples" {
+    let theme = panes_test_theme()
+    let app = tui.TestApp.new<u64>(1u16, 10u16)
+    app.rt.set_theme(theme.to_tui(.Truecolor))
+    panes_test_scrollbar_draw(mut app, theme, 10u16, 36u64, 0u64)
+    assert panes_test_scroll_cell(app, 0u64) == "█"
+    assert panes_test_scroll_cell(app, 1u64) == "█"
+    assert panes_test_scroll_cell(app, 2u64) == "▀"
+    for r in 3u64..10u64 { assert panes_test_scroll_cell(app, r) == " " }
+    assert panes_test_fg(app, 0u64, 0u64, theme.border)
+
+    panes_test_scrollbar_draw(mut app, theme, 10u16, 36u64, 25u64)
+    for r in 0u64..7u64 { assert panes_test_scroll_cell(app, r) == " " }
+    assert panes_test_scroll_cell(app, 7u64) == "█"
+    assert panes_test_scroll_cell(app, 8u64) == "█"
+    assert panes_test_scroll_cell(app, 9u64) == "▀"
+
+    for past in [26u64, 99] {
+        panes_test_scrollbar_draw(mut app, theme, 10u16, 36u64, past)
+        assert panes_test_scroll_cell(app, 6u64) == " " && panes_test_scroll_cell(app, 7u64) == "▄"
+        assert panes_test_scroll_cell(app, 8u64) == "█" && panes_test_scroll_cell(app, 9u64) == "█"
+    }
+
+    panes_test_scrollbar_draw(mut app, theme, 10u16, 36u64, 5u64)
+    assert panes_test_scroll_cell(app, 0u64) == " "
+    assert panes_test_scroll_cell(app, 1u64) == "▄"
+    assert panes_test_scroll_cell(app, 2u64) == "█"
+    assert panes_test_scroll_cell(app, 3u64) == "█"
+    for r in 4u64..10u64 { assert panes_test_scroll_cell(app, r) == " " }
+}
+
+test "scrollbar omits itself when content fits or height is zero" {
+    let theme = panes_test_theme()
+    let app = tui.TestApp.new<u64>(1u16, 10u16)
+    app.rt.set_theme(theme.to_tui(.Truecolor))
+    panes_test_scrollbar_draw(mut app, theme, 10u16, 10u64, 0u64)
+    assert app.rt.node_count() == 0u64
+    panes_test_scrollbar_draw(mut app, theme, 10u16, 4u64, 0u64)
+    assert app.rt.node_count() == 0u64
+    panes_test_scrollbar_draw(mut app, theme, 0u16, 40u64, 0u64)
+    assert app.rt.node_count() == 0u64
+}
+
+test "panes give the left pane the mode colour while choosing" {
+    let theme = panes_test_theme()
+    let app = tui.TestApp.new<u64>(100u16, 8u16)
+    app.rt.set_theme(theme.to_tui(.Truecolor))
+    let p = Panes {
+        width: 100u16, height: 8u16, left_title: "Rebase: choose destination", right_title: "Change preview", is_choosing: true
+    }
+    panes_test_frame(mut app, p, theme, "L", "R")
+    for row in [0u64, 1, 7] {
+        for col in [0u64, 41] { assert panes_test_fg(app, col, row, theme.mode) }
+        assert panes_test_fg(app, 99u64, row, theme.border)
+    }
+    assert panes_test_fg(app, 3u64, 0u64, theme.mode)
+
+    p.is_right_focused = true
+    panes_test_frame(mut app, p, theme, "L", "R")
+    for row in [0u64, 1, 7] {
+        assert panes_test_fg(app, 0u64, row, theme.mode)
+        for col in [41u64, 99] { assert panes_test_fg(app, col, row, theme.accent) }
+    }
+
+    p.is_right_focused = false
+    p.is_right_shown = false
+    panes_test_frame(mut app, p, theme, "L", "R")
+    for row in [0u64, 1, 7] {
+        for col in [0u64, 99] { assert panes_test_fg(app, col, row, theme.mode) }
+    }
+}

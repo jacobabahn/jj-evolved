@@ -1,0 +1,65 @@
+namespace jjevolved.ui
+
+priv fn picker_test_menu() -> Picker {
+    Picker.new("Actions", [
+        PickRow { name: "Edit", is_header: true }
+        PickRow { id: 1, key: "Enter", name: "Describe", description: "Write the description", is_hotkey: false }
+        PickRow { id: 2, key: "n", name: "New child", description: "Create a child", is_hotkey: true }
+        PickRow { name: "History", is_header: true }
+        PickRow { id: 3, key: "a", name: "Abandon", description: "Remove the change", is_hotkey: true }
+    ])
+}
+
+test "a picker starts on the first row and passes over headers" {
+    let p = picker_test_menu()
+    assert p.selection() == .Some(1)
+    p.step(false)
+    assert p.selection() == .Some(1)
+    p.step(true)
+    p.step(true)
+    assert p.selection() == .Some(3)
+    p.step(true)
+    assert p.selection() == .Some(3)
+    p.step(false)
+    assert p.selection() == .Some(2)
+}
+
+test "filtering drops the headers of empty groups" {
+    let p = picker_test_menu()
+    p.filter("ABAN")
+    assert p.shown.len() == 2 && p.selection() == .Some(3)
+    p.filter("zzz")
+    assert p.is_empty() && p.selection() is .None
+    p.filter("")
+    assert p.shown.len() == 5 && p.selection() == .Some(1)
+}
+
+test "a hotkey finds its shown row only" {
+    let p = picker_test_menu()
+    assert p.hotkey('n') == .Some(2)
+    assert p.hotkey('E') is .None
+    p.filter("abandon")
+    assert p.hotkey('n') is .None
+}
+
+test "a header is never the last row shown" {
+    let p = picker_test_menu()
+    // Rows 0 to 3 would end in the header at 3.
+    assert picker_first(p, 4) == 1
+    p.select(3)
+    assert picker_first(p, 4) == 1
+    assert picker_first(p, 9) == 0
+}
+
+test "a picker draws keys, names, descriptions and the marker" {
+    let app: tui.TestApp<u64> = tui.TestApp.new<u64>(40u16, 10u16)
+    let theme = Theme.terminal()
+    app.rt.set_theme(theme.to_tui(.Truecolor))
+    let p = picker_test_menu()
+    let _ = app.draw { mut v => p.draw(mut v, theme, 40u16, 10u16) }
+    assert app.row(0u64).trim() == ""
+    assert app.row(1u64).contains("── Edit ──")
+    assert app.row(2u64).starts_with(" ▶ Enter  Describe")
+    assert app.row(3u64).starts_with("          Write the description")
+    assert app.row(4u64).starts_with("   n      New child")
+}

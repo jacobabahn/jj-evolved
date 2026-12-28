@@ -1,0 +1,719 @@
+namespace jjevolved.preview
+
+const MIXED_DIFF: str = r#"diff --git a/bin b/bin
+index 20b5be9188..88f37001ce 100644
+Binary files a/bin and b/bin differ
+diff --git a/del.txt b/del.txt
+deleted file mode 100644
+index 286c5f5776..0000000000
+--- a/del.txt
++++ /dev/null
+@@ -1,1 +0,0 @@ gone
+-gone
+diff --git a/empty b/empty
+new file mode 100644
+index 0000000000..e69de29bb2
+diff --git a/empty0 b/empty0
+deleted file mode 100644
+index e69de29bb2..0000000000
+diff --git a/f.txt b/f.txt
+index de980441c3..7be73ce3c1 100644
+--- a/f.txt
++++ b/f.txt
+@@ -1,3 +1,3 @@ a
+ a
+-b
++B
+ c
+diff --git a/link b/link
+new file mode 120000
+index 0000000000..7f66e4fb94
+--- /dev/null
++++ b/link
+@@ -0,0 +1,1 @@ f.txt
++f.txt
+\ No newline at end of file
+diff --git a/mode.sh b/mode.sh
+old mode 100644
+new mode 100755
+diff --git a/ren.txt b/moved.txt
+rename from ren.txt
+rename to moved.txt
+index e8823e1766..a86ab4f32d 100644
+--- a/ren.txt
++++ b/moved.txt
+@@ -2,7 +2,7 @@ five
+ 2
+ 3
+ 4
+-5
++five
+ 6
+ 7
+ 8
+diff --git a/nonl b/nonl
+index 43dd47ea69..64c5e5885a 100644
+--- a/nonl
++++ b/nonl
+@@ -1,1 +1,1 @@ two
+-one
+\ No newline at end of file
++two
+\ No newline at end of file
+diff --git a/pure ren.txt b/pure ren.txt
+new file mode 100644
+index 0000000000..718f4d2ff5
+--- /dev/null
++++ b/pure ren.txt
+@@ -0,0 +1,1 @@ t
++t
+diff --git a/q"é.txt b/q"é.txt
+index bca70f3531..4286f428e3 100644
+--- a/q"é.txt
++++ b/q"é.txt
+@@ -1,1 +1,1 @@ r
+-q
++r
+diff --git a/sp ace.txt b/sp ace.txt
+deleted file mode 100644
+index b4785957bc..0000000000
+--- a/sp ace.txt
++++ /dev/null
+@@ -1,1 +0,0 @@ s
+-s
+diff --git a/tricky b/tricky
+new file mode 100644
+index 0000000000..5e4b5e6f75
+--- /dev/null
++++ b/tricky
+@@ -0,0 +1,2 @@
++-- a/x
++++ b/y
+"#
+
+const CONFLICT_DIFF: str = r#"diff --git a/f.txt b/f.txt
+index 7be73ce3c1..0000000000 100644
+--- a/f.txt
++++ b/f.txt
+@@ -1,3 +1,10 @@ a
+ a
+-B
++<<<<<<< conflict 1 of 1
++%%%%%%% diff from: qvqvmuml ee1c6455
++\\\        to: tpvmnpmt a0db896f "l"
++-B
+++left
+++++++++ lukpkznt a004675a "r"
++right
++>>>>>>> conflict 1 of 1 ends
+ c
+diff --git a/tricky b/tricky
+deleted file mode 100644
+index 5e4b5e6f75..0000000000
+--- a/tricky
++++ /dev/null
+@@ -1,2 +0,0 @@
+--- a/x
+-++ b/y
+"#
+
+const MODIFIED: str = "diff --git a/f.txt b/f.txt\nindex de980441c3..7be73ce3c1 100644\n--- a/f.txt\n+++ b/f.txt\n@@ -1,3 +1,3 @@ a\n a\n-b\n+B\n c\n"
+
+const NEW_FILE: str = "diff --git a/new.txt b/new.txt\nnew file mode 100644\nindex 0000000000..1234567890\n--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1,2 @@\n+one\n+two\n"
+
+const DELETED: str = "diff --git a/del.txt b/del.txt\ndeleted file mode 100644\nindex 286c5f5776..0000000000\n--- a/del.txt\n+++ /dev/null\n@@ -1,1 +0,0 @@ gone\n-gone\n"
+
+const RENAMED: str = "diff --git a/ren.txt b/moved.txt\nrename from ren.txt\nrename to moved.txt\nindex e8823e1766..a86ab4f32d 100644\n--- a/ren.txt\n+++ b/moved.txt\n@@ -2,7 +2,7 @@ five\n 2\n 3\n 4\n-5\n+five\n 6\n 7\n 8\n"
+
+const PURE_RENAME: str = "diff --git a/old.txt b/new.txt\nsimilarity index 100%\nrename from old.txt\nrename to new.txt\n"
+
+const MODE_ONLY: str = "diff --git a/mode.sh b/mode.sh\nold mode 100644\nnew mode 100755\n"
+
+const BINARY: str = "diff --git a/bin b/bin\nindex 20b5be9188..88f37001ce 100644\nBinary files a/bin and b/bin differ\n"
+
+const NEW_EMPTY: str = "diff --git a/empty b/empty\nnew file mode 100644\nindex 0000000000..e69de29bb2\n"
+
+const NONL: str = "diff --git a/nonl b/nonl\nindex 43dd47ea69..64c5e5885a 100644\n--- a/nonl\n+++ b/nonl\n@@ -1,1 +1,1 @@ two\n-one\n\\ No newline at end of file\n+two\n\\ No newline at end of file\n"
+
+const QUOTED_PATH: str = "diff --git a/q\"é.txt b/q\"é.txt\nindex bca70f3531..4286f428e3 100644\n--- a/q\"é.txt\n+++ b/q\"é.txt\n@@ -1,1 +1,1 @@ r\n-q\n+r\n"
+
+const SPACE_PATH: str = "diff --git a/sp ace.txt b/sp ace.txt\ndeleted file mode 100644\nindex b4785957bc..0000000000\n--- a/sp ace.txt\n+++ /dev/null\n@@ -1,1 +0,0 @@ s\n-s\n"
+
+const TRICKY_NEW: str = "diff --git a/tricky b/tricky\nnew file mode 100644\nindex 0000000000..5e4b5e6f75\n--- /dev/null\n+++ b/tricky\n@@ -0,0 +1,2 @@\n+-- a/x\n+++ b/y\n"
+
+const TRICKY_DEL: str = "diff --git a/tricky b/tricky\ndeleted file mode 100644\nindex 5e4b5e6f75..0000000000\n--- a/tricky\n+++ /dev/null\n@@ -1,2 +0,0 @@\n--- a/x\n-++ b/y\n"
+
+priv fn assert_line(d: Diff, i: u64, kind: LineKind, number: u32, text: str) {
+    let l = d.lines[i]
+    assert l.kind == kind
+    assert l.number == number
+    assert d.line_text(i) == text
+    assert !l.continued
+}
+
+priv fn revision() -> jjevolved.model.Revision {
+    jjevolved.model.Revision {
+        commit_id: "0123456789abcdef0123"
+        change_id: "abcdefghijklmnop"
+        change_prefix: "abcd"
+        description: "first\nsecond"
+        author: "Ada"
+        bookmarks: "main"
+        tags: ""
+        parents: ["111111111111111111", "222222222222"]
+        is_working_copy: false
+        has_conflict: false
+    }
+}
+
+test "empty and plain text" {
+    let empty = parse("")
+    assert empty.lines.len() == 0
+    assert empty.files.len() == 0
+    assert empty.change_prefix == 0
+    let d = parse("hello\nworld")
+    assert d.lines.len() == 2
+    assert_line(d, 0, .Text, 0, "hello")
+    assert_line(d, 1, .Text, 0, "world")
+    assert d.lines[1].file == NONE
+    assert d.lines[1].hunk == NONE
+    assert d.files.len() == 0
+    let trailing = parse("hello\n")
+    assert trailing.lines.len() == 1
+    assert_line(trailing, 0, .Text, 0, "hello")
+}
+
+test "modified file" {
+    let d = parse(MODIFIED.clone())
+    assert d.files.len() == 1
+    assert d.files[0].path == "f.txt"
+    assert d.files[0].first == 0
+    assert d.files[0].has_hunks
+    assert d.files[0].digits == 1
+    assert d.lines.len() == 9
+    assert_line(d, 0, .Header, 0, "diff --git a/f.txt b/f.txt")
+    assert_line(d, 1, .Header, 0, "index de980441c3..7be73ce3c1 100644")
+    assert_line(d, 2, .Header, 0, "--- a/f.txt")
+    assert_line(d, 3, .Header, 0, "+++ b/f.txt")
+    assert_line(d, 4, .Hunk, 0, "@@ -1,3 +1,3 @@ a")
+    assert_line(d, 5, .Context, 1, " a")
+    assert_line(d, 6, .Removed, 2, "-b")
+    assert_line(d, 7, .Added, 2, "+B")
+    assert_line(d, 8, .Context, 3, " c")
+    for i in 0..d.lines.len() {
+        assert d.lines[i].file == 0
+        assert d.lines[i].hunk == if i >= 4 { 4 } else { NONE }
+    }
+}
+
+test "new and deleted files" {
+    let n = parse(NEW_FILE.clone())
+    assert n.files.len() == 1
+    assert n.files[0].path == "new.txt"
+    assert n.files[0].has_hunks
+    assert n.files[0].digits == 1
+    assert_line(n, 5, .Hunk, 0, "@@ -0,0 +1,2 @@")
+    assert_line(n, 6, .Added, 1, "+one")
+    assert_line(n, 7, .Added, 2, "+two")
+    let del = parse(DELETED.clone())
+    assert del.files.len() == 1
+    assert del.files[0].path == "del.txt"
+    assert del.files[0].has_hunks
+    assert del.files[0].digits == 1
+    assert_line(del, 5, .Hunk, 0, "@@ -1,1 +0,0 @@ gone")
+    assert_line(del, 6, .Removed, 1, "-gone")
+}
+
+test "renamed file with edits and pure rename" {
+    let d = parse(RENAMED.clone())
+    assert d.files.len() == 1
+    assert d.files[0].path == "moved.txt"
+    assert d.files[0].has_hunks
+    assert d.files[0].digits == 1
+    assert d.lines.len() == 15
+    assert_line(d, 6, .Hunk, 0, "@@ -2,7 +2,7 @@ five")
+    assert_line(d, 7, .Context, 2, " 2")
+    assert_line(d, 10, .Removed, 5, "-5")
+    assert_line(d, 11, .Added, 5, "+five")
+    assert_line(d, 14, .Context, 8, " 8")
+    let pr = parse(PURE_RENAME.clone())
+    assert pr.files.len() == 1
+    assert pr.files[0].path == "new.txt"
+    assert !pr.files[0].has_hunks
+    assert pr.files[0].digits == 1
+    assert pr.lines.len() == 4
+    for i in 0..pr.lines.len() { assert pr.lines[i].kind == .Header }
+}
+
+test "mode-only, binary and new empty file" {
+    let mode = parse(MODE_ONLY.clone())
+    assert mode.files.len() == 1
+    assert mode.files[0].path == "mode.sh"
+    assert !mode.files[0].has_hunks
+    assert mode.lines.len() == 3
+    for i in 0..mode.lines.len() {
+        assert mode.lines[i].kind == .Header
+        assert mode.lines[i].file == 0
+    }
+    let bin = parse(BINARY.clone())
+    assert bin.files.len() == 1
+    assert bin.files[0].path == "bin"
+    assert !bin.files[0].has_hunks
+    assert_line(bin, 2, .Header, 0, "Binary files a/bin and b/bin differ")
+    let empty = parse(NEW_EMPTY.clone())
+    assert empty.files.len() == 1
+    assert empty.files[0].path == "empty"
+    assert !empty.files[0].has_hunks
+    assert empty.lines.len() == 3
+}
+
+test "no newline markers on both sides" {
+    let d = parse(NONL.clone())
+    assert d.files.len() == 1
+    assert d.files[0].path == "nonl"
+    assert d.lines.len() == 9
+    assert_line(d, 4, .Hunk, 0, "@@ -1,1 +1,1 @@ two")
+    assert_line(d, 5, .Removed, 1, "-one")
+    assert_line(d, 6, .NoNewline, 0, "\\ No newline at end of file")
+    assert_line(d, 7, .Added, 1, "+two")
+    assert_line(d, 8, .NoNewline, 0, "\\ No newline at end of file")
+    for i in 5..9 {
+        assert d.lines[i].hunk == 4
+        assert d.lines[i].file == 0
+    }
+}
+
+test "conflict markers are hunk content" {
+    let d = parse(CONFLICT_DIFF.clone())
+    assert d.files.len() == 2
+    assert d.files[0].path == "f.txt"
+    assert d.files[0].has_hunks
+    assert d.files[0].digits == 2
+    assert d.files[1].path == "tricky"
+    assert d.files[1].has_hunks
+    assert d.files[1].digits == 1
+    assert d.lines.len() == 24
+    assert_line(d, 4, .Hunk, 0, "@@ -1,3 +1,10 @@ a")
+    assert_line(d, 5, .Context, 1, " a")
+    assert_line(d, 6, .Removed, 2, "-B")
+    assert_line(d, 7, .Added, 2, "+<<<<<<< conflict 1 of 1")
+    assert_line(d, 10, .Added, 5, "+-B")
+    assert_line(d, 11, .Added, 6, "++left")
+    assert_line(d, 15, .Context, 10, " c")
+    assert d.lines[7].file == 0
+    assert d.lines[7].hunk == 4
+    assert_line(d, 21, .Hunk, 0, "@@ -1,2 +0,0 @@")
+    assert_line(d, 22, .Removed, 1, "--- a/x")
+    assert_line(d, 23, .Removed, 2, "-++ b/y")
+    assert d.lines[22].file == 1
+    assert d.lines[22].hunk == 21
+    assert d.files[1].first == 16
+}
+
+test "paths with spaces, quotes and non-ASCII" {
+    let q = parse(QUOTED_PATH.clone())
+    assert q.files.len() == 1
+    assert q.files[0].path == "q\"é.txt"
+    assert q.files[0].has_hunks
+    assert_line(q, 4, .Hunk, 0, "@@ -1,1 +1,1 @@ r")
+    assert_line(q, 5, .Removed, 1, "-q")
+    assert_line(q, 6, .Added, 1, "+r")
+    let s = parse(SPACE_PATH.clone())
+    assert s.files.len() == 1
+    assert s.files[0].path == "sp ace.txt"
+    let tab = parse("diff --git a/t.txt b/t.txt\n--- a/t.txt\t\n+++ b/t.txt\t\n")
+    assert tab.files.len() == 1
+    assert tab.files[0].path == "t.txt"
+    let two_tabs = parse("diff --git a/t.txt b/t.txt\n+++ b/t.txt\t\t\n")
+    assert two_tabs.files.len() == 1
+    assert two_tabs.files[0].path == "t.txt\t"
+    let fallback = parse("diff --git a/a b/c b/d\n")
+    assert fallback.files.len() == 1
+    assert fallback.files[0].path == "d"
+}
+
+test "content that looks like diff headers" {
+    let n = parse(TRICKY_NEW.clone())
+    assert n.files.len() == 1
+    assert n.files[0].path == "tricky"
+    assert n.files[0].has_hunks
+    assert n.files[0].digits == 1
+    assert n.lines.len() == 8
+    assert_line(n, 5, .Hunk, 0, "@@ -0,0 +1,2 @@")
+    assert_line(n, 6, .Added, 1, "+-- a/x")
+    assert_line(n, 7, .Added, 2, "+++ b/y")
+    let del = parse(TRICKY_DEL.clone())
+    assert del.files.len() == 1
+    assert del.files[0].path == "tricky"
+    assert del.files[0].has_hunks
+    assert del.files[0].digits == 1
+    assert del.lines.len() == 8
+    assert_line(del, 6, .Removed, 1, "--- a/x")
+    assert_line(del, 7, .Removed, 2, "-++ b/y")
+}
+
+test "full mixed jj output" {
+    let d = parse(MIXED_DIFF.clone())
+    assert d.lines.len() == 89
+    assert d.files.len() == 13
+    let paths = ["bin", "del.txt", "empty", "empty0", "f.txt", "link", "mode.sh", "moved.txt", "nonl", "pure ren.txt", "q\"é.txt", "sp ace.txt", "tricky"]
+    let firsts: [u64; 13] = [0, 3, 10, 13, 16, 25, 33, 36, 51, 60, 67, 74, 81]
+    let hunks = [false, true, false, false, true, true, false, true, true, true, true, true, true]
+    for i in 0..13 {
+        assert d.files[i].path == paths[i]
+        assert d.files[i].first == firsts[i]
+        assert d.files[i].has_hunks == hunks[i]
+        assert d.files[i].digits == 1
+        assert d.lines[firsts[i]].kind == .Header
+    }
+    assert_line(d, 77, .Header, 0, "--- a/sp ace.txt")
+    assert_line(d, 78, .Header, 0, "+++ /dev/null")
+    assert_line(d, 87, .Added, 1, "+-- a/x")
+    assert_line(d, 88, .Added, 2, "+++ b/y")
+}
+
+test "malformed and huge hunk numbers" {
+    let before = parse("intro\n@@ -1 +1 @@\n")
+    assert before.lines.len() == 2
+    assert before.lines[0].kind == .Text
+    assert before.lines[1].kind == .Text
+    assert before.files.len() == 0
+    let d = parse("diff --git a/x b/x\nnot a hunk\n@@ nope\n@@ -999999999999999999999 +1 @@\n@@ -1 +1\n")
+    assert d.files.len() == 1
+    assert d.files[0].path == "x"
+    assert !d.files[0].has_hunks
+    assert d.lines.len() == 5
+    for i in 0..5 { assert d.lines[i].kind == .Header }
+    let after = parse("diff --git a/x b/x\n@@ -1,1 +1,1 @@\n-a\n+b\n@@ -1 +1\n@@ -1 +1 @@\n")
+    assert after.files.len() == 1
+    assert after.files[0].has_hunks
+    assert after.files[0].digits == 1
+    assert_line(after, 4, .Text, 0, "@@ -1 +1")
+    assert after.lines[4].file == NONE
+    assert after.lines[4].hunk == NONE
+    assert_line(after, 5, .Text, 0, "@@ -1 +1 @@")
+    assert after.lines[5].file == NONE
+    let sat = parse("diff --git a/x b/x\n@@ -4294967295,2 +4294967294,2 @@\n-a\n+b\n c\n")
+    assert sat.files.len() == 1
+    assert sat.files[0].digits == 10
+    assert_line(sat, 2, .Removed, 4294967295, "-a")
+    assert_line(sat, 3, .Added, 4294967294, "+b")
+    assert_line(sat, 4, .Context, 4294967295, " c")
+    let omit = parse("diff --git a/x b/x\n@@ -2 +5 @@\n-a\n+b\n")
+    assert_line(omit, 1, .Hunk, 0, "@@ -2 +5 @@")
+    assert_line(omit, 2, .Removed, 2, "-a")
+    assert_line(omit, 3, .Added, 5, "+b")
+    assert omit.files[0].digits == 1
+}
+
+test "long lines cut at UTF-8 boundaries" {
+    let rep = std.text.repeat("a", LINE_BYTES - 2)
+    let d = parse("diff --git a/x b/x\n@@ -0,0 +1,1 @@\n+${rep}€x\n")
+    assert d.files.len() == 1
+    assert d.lines.len() == 4
+    assert d.lines[2].kind == .Added
+    assert !d.lines[2].continued
+    assert d.lines[2].number == 1
+    assert d.lines[2].hunk == 1
+    assert d.lines[2].file == 0
+    assert d.lines[2].end - d.lines[2].start == LINE_BYTES - 1
+    assert d.lines[3].kind == .Added
+    assert d.lines[3].continued
+    assert d.lines[3].number == 1
+    assert d.lines[3].hunk == 1
+    assert d.lines[3].file == 0
+    assert d.lines[3].start == d.lines[2].end
+    assert d.line_text(3) == "€x"
+    assert d.lines[2].end - d.lines[2].start <= LINE_BYTES
+    assert d.lines[3].end - d.lines[3].start <= LINE_BYTES
+}
+
+test "of_revision lays out metadata and diff" {
+    let r = revision()
+    let d = of_revision(r, MODIFIED)
+    assert d.change_prefix == 4
+    assert d.files.len() == 1
+    assert d.files[0].path == "f.txt"
+    assert d.files[0].first == 9
+    assert d.lines.len() == 18
+    assert_line(d, 0, .Text, 0, "first")
+    assert_line(d, 1, .Text, 0, "second")
+    assert_line(d, 2, .Text, 0, "")
+    assert_line(d, 3, .Meta, 0, "Change    abcdefghijklmnop")
+    assert_line(d, 4, .Meta, 0, "Commit    0123456789ab")
+    assert_line(d, 5, .Meta, 0, "Author    Ada")
+    assert_line(d, 6, .Meta, 0, "Bookmarks main")
+    assert_line(d, 7, .Meta, 0, "Parents   111111111111, 222222222222")
+    assert_line(d, 8, .Text, 0, "")
+    assert_line(d, 9, .Header, 0, "diff --git a/f.txt b/f.txt")
+    assert_line(d, 13, .Hunk, 0, "@@ -1,3 +1,3 @@ a")
+    assert d.lines[13].hunk == 13
+    assert d.lines[13].file == 0
+    for i in 3..8 {
+        assert d.lines[i].file == NONE
+        assert d.lines[i].hunk == NONE
+    }
+}
+
+test "of_revision treats hostile fields as data" {
+    let r = revision()
+    r.description = "diff --git a/fake b/fake\n@@ -1 +1 @@\nhello   "
+    r.author = "eve\ndiff --git a/y b/y"
+    r.bookmarks = "main\n@@ -1 +1 @@"
+    r.change_id = "ab\ncd"
+    r.parents = ["12345\n789012345"]
+    let d = of_revision(r, MODIFIED)
+    assert d.files.len() == 1
+    assert d.files[0].path == "f.txt"
+    assert_line(d, 0, .Text, 0, "diff --git a/fake b/fake")
+    assert_line(d, 1, .Text, 0, "@@ -1 +1 @@")
+    assert_line(d, 2, .Text, 0, "hello")
+    assert_line(d, 4, .Meta, 0, "Change    ab cd")
+    assert_line(d, 5, .Meta, 0, "Commit    0123456789ab")
+    assert_line(d, 6, .Meta, 0, "Author    eve diff --git a/y b/y")
+    assert_line(d, 7, .Meta, 0, "Bookmarks main @@ -1 +1 @@")
+    assert_line(d, 8, .Meta, 0, "Parents   12345 789012")
+    assert_line(d, 9, .Text, 0, "")
+    assert d.lines[10].kind == .Header
+    let no_diff = of_revision(r, " \t\n")
+    assert no_diff.files.len() == 0
+    assert no_diff.lines.len() == 11
+    assert_line(no_diff, 0, .Text, 0, "diff --git a/fake b/fake")
+    assert_line(no_diff, 10, .Text, 0, "Empty change. No file differences.")
+    assert no_diff.lines[10].file == NONE
+}
+
+test "of_revision description trimming and missing fields" {
+    let r = revision()
+    r.description = "  only  \n\t "
+    r.commit_id = "abc"
+    r.change_id = "x"
+    r.change_prefix = ""
+    r.author = "A"
+    r.bookmarks = ""
+    r.parents = []
+    let d = of_revision(r, "")
+    assert d.change_prefix == 0
+    assert_line(d, 0, .Text, 0, "  only")
+    assert_line(d, 1, .Text, 0, "")
+    assert_line(d, 2, .Meta, 0, "Change    x")
+    assert_line(d, 3, .Meta, 0, "Commit    abc")
+    assert_line(d, 4, .Meta, 0, "Author    A")
+    assert_line(d, 5, .Meta, 0, "Bookmarks none")
+    assert_line(d, 6, .Meta, 0, "Parents   none")
+    assert_line(d, 7, .Text, 0, "")
+    assert_line(d, 8, .Text, 0, "Empty change. No file differences.")
+    assert d.lines.len() == 9
+    r.description = " \n\t"
+    let none = of_revision(r, "")
+    assert_line(none, 0, .Text, 0, "(no description)")
+    r.description = "ok"
+    r.commit_id = "aééééééé"
+    let non_ascii = of_revision(r, "")
+    assert_line(non_ascii, 3, .Meta, 0, "Commit    aééééé")
+}
+
+test "of_revision working copy and conflict lines" {
+    let r = revision()
+    r.description = "d"
+    r.is_working_copy = true
+    let wc = of_revision(r, "")
+    assert_line(wc, 7, .Meta, 0, "Working copy")
+    assert_line(wc, 8, .Text, 0, "")
+    r.is_working_copy = false
+    r.has_conflict = true
+    let co = of_revision(r, "")
+    assert_line(co, 7, .Meta, 0, "! conflict")
+    r.is_working_copy = true
+    let both = of_revision(r, "")
+    assert_line(both, 7, .Meta, 0, "Working copy  ! conflict")
+    assert_line(both, 8, .Text, 0, "")
+    r.has_conflict = false
+    r.is_working_copy = false
+    let plain = of_revision(r, "")
+    assert_line(plain, 7, .Text, 0, "")
+    assert_line(plain, 8, .Text, 0, "Empty change. No file differences.")
+}
+
+test "seeded well-formed diffs parse to the generated lines" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let contents = ["", "x", "--- a/x", "+++ b/y", "diff --git a/x b/x", "@@ -1 +1 @@", "é"]
+    for trial in 0..30 {
+        let tb = std.text.Builder.new()
+        let want_kind: Vec<LineKind> = []
+        let want_num: Vec<u32> = []
+        if rng.below(3) == 0 {
+            tb.push_str("some text\n")
+            want_kind.push(.Text)
+            want_num.push(0)
+        }
+        let nfiles = rng.below(4)
+        for fi in 0..nfiles {
+            let path = "f${fi}"
+            tb.push_str("diff --git a/$path b/$path\n")
+            want_kind.push(.Header)
+            want_num.push(0)
+            if rng.below(2) == 0 {
+                tb.push_str("index 0000000000..1111111111 100644\n")
+                want_kind.push(.Header)
+                want_num.push(0)
+                tb.push_str("--- a/$path\n")
+                want_kind.push(.Header)
+                want_num.push(0)
+                tb.push_str("+++ b/$path\n")
+                want_kind.push(.Header)
+                want_num.push(0)
+            }
+            let nhunks = rng.below(3)
+            for _ in 0..nhunks {
+                let old_start = 1 + rng.below(500)
+                let new_start = 1 + rng.below(500)
+                let nops = rng.below(7)
+                let ops: Vec<LineKind> = []
+                let old_count: u64 = 0
+                let new_count: u64 = 0
+                for _ in 0..nops {
+                    let k = rng.below(3)
+                    if k == 0 {
+                        ops.push(.Context)
+                        old_count += 1
+                        new_count += 1
+                    } else if k == 1 {
+                        ops.push(.Added)
+                        new_count += 1
+                    } else {
+                        ops.push(.Removed)
+                        old_count += 1
+                    }
+                }
+                tb.push_str("@@ -$old_start,$old_count +$new_start,$new_count @@\n")
+                want_kind.push(.Hunk)
+                want_num.push(0)
+                let old_num = old_start
+                let new_num = new_start
+                for j in 0..ops.len() {
+                    let op = ops[j]
+                    let content = contents[rng.below(contents.len())].clone()
+                    if op == .Context {
+                        if rng.below(4) == 0 {
+                            tb.push_byte('\n')
+                        } else {
+                            tb.push_str(" ")
+                            tb.push_str(content)
+                            tb.push_byte('\n')
+                        }
+                        want_kind.push(.Context)
+                        want_num.push(new_num.to_u32())
+                        old_num += 1
+                        new_num += 1
+                    } else if op == .Added {
+                        tb.push_byte('+')
+                        tb.push_str(content)
+                        tb.push_byte('\n')
+                        want_kind.push(.Added)
+                        want_num.push(new_num.to_u32())
+                        new_num += 1
+                    } else {
+                        tb.push_byte('-')
+                        tb.push_str(content)
+                        tb.push_byte('\n')
+                        want_kind.push(.Removed)
+                        want_num.push(old_num.to_u32())
+                        old_num += 1
+                    }
+                }
+                if ops.len() > 0 && rng.below(3) == 0 {
+                    tb.push_str("\\ No newline at end of file\n")
+                    want_kind.push(.NoNewline)
+                    want_num.push(0)
+                }
+            }
+        }
+        let text = tb.finish()
+        let d = parse(move text)
+        assert d.lines.len() == want_kind.len()
+        for i in 0..d.lines.len() {
+            assert d.lines[i].kind == want_kind[i]
+            assert d.lines[i].number == want_num[i]
+        }
+    }
+}
+
+test "seeded garbage lines account for every byte" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let long_line = "+${std.text.repeat("x", 5000)}\n"
+    let frags: Vec<str> = []
+    frags.push("diff --git a/x b/x\n")
+    frags.push("diff --git a/x b/x")
+    frags.push("diff --git ")
+    frags.push("diff --git\n")
+    frags.push("@@ -1 +1 @@\n")
+    frags.push("@@ -1,2 +3,4 @@ hi\n")
+    frags.push("@@ -0,0 +1,2 @@\n")
+    frags.push("@@ -1,1 +1,1 @@\n")
+    frags.push("@@ bad\n")
+    frags.push("@@ -99999999999999999999 +1 @@\n")
+    frags.push("@@ -1 +1\n")
+    frags.push("@@ -4294967295,2 +1,2 @@\n")
+    frags.push("--- a/x\n")
+    frags.push("+++ b/y\n")
+    frags.push("+++ /dev/null\n")
+    frags.push("rename to z\n")
+    frags.push("copy to w\n")
+    frags.push(" a\n")
+    frags.push("-\n")
+    frags.push("+\n")
+    frags.push("\n")
+    frags.push(" line\n")
+    frags.push("-- a/x\n")
+    frags.push("++ b/y\n")
+    frags.push("\\ No newline at end of file\n")
+    frags.push("\\ \n")
+    frags.push("\\\n")
+    frags.push("Binary files a/x and b/x differ\n")
+    frags.push("index 0000000000..1111111111 100644\n")
+    frags.push("é\n")
+    frags.push("x\r\n")
+    frags.push("no newline at end")
+    frags.push(long_line)
+    for trial in 0..40 {
+        let tb = std.text.Builder.new()
+        let count = rng.below(60)
+        for _ in 0..count {
+            let idx = rng.below(frags.len())
+            tb.push_str(frags[idx])
+        }
+        let text = tb.finish()
+        let d = parse(move text)
+        let n = d.text.len()
+        if n == 0 {
+            assert d.lines.len() == 0
+        } else {
+            assert d.lines.len() > 0
+            for i in 0..d.lines.len() {
+                let l = d.lines[i]
+                assert l.start <= l.end
+                assert l.end.to_u64() - l.start.to_u64() <= LINE_BYTES
+                if i == 0 {
+                    assert l.start == 0
+                } else {
+                    let prev = d.lines[i - 1]
+                    if l.continued {
+                        assert l.start == prev.end
+                    } else {
+                        assert l.start == prev.end + 1
+                        assert d.text.byte(prev.end.to_u64()) == '\n'
+                    }
+                }
+            }
+            let last = d.lines[d.lines.len() - 1]
+            let expect = if d.text.ends_with("\n") { n - 1 } else { n }
+            assert last.end.to_u64() == expect
+        }
+        for i in 0..d.lines.len() {
+            let l = d.lines[i]
+            if l.file != NONE { assert l.file < d.files.len().to_u32() }
+            if l.hunk != NONE { assert l.hunk < d.lines.len().to_u32() }
+        }
+    }
+}

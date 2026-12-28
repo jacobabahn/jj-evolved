@@ -1,0 +1,369 @@
+namespace jjevolved.history
+
+const REVIEW_BEFORE: str = "@  ● kkkkkkkk [main] ! conflict\n│  A change with a fairly long description that will not fit in a column\n○    qqqqqqqq\n├─╮  merge\n│ ○  ↳ ssssssss [a] [b]\n│ │  side\n◆ │  zzzzzzzz\n~ ~  (no description)\n"
+const REVIEW_SUMMARY: str = "Rebase kkkkkkkk / 0123456789ab A change\nOnto zzzzzzzz / 0123456789ab dest\nScope: x\n\n● Will rebase 2 changes, including the source:\n● kkkkkkkk / 0123456789ab A change\n● qqqqqqqq / 0123456789ab merge\n\nDescendants may be rewritten and conflicts may result."
+
+/// What the original draws for this review in 61 columns.
+const REVIEW_ORIGINAL: str = "! Creates conflicts in 2 changes\n┌─ Current tree ──────────────┬── After rebase ─────────────┐\n│@  ● kkkkkkkk [main] ! confl…│@  ● kkkkkkkk [main] ! confl…│\n││  A change with a fairly lo…││  A change with a fairly lo…│\n│○    qqqqqqqq                │○    qqqqqqqq                │\n│├─╮  merge                   │├─╮  merge                   │\n││ ○  ↳ ssssssss [a] [b]      ││ ○  ↳ ssssssss [a] [b]      │\n││ │  side                    ││ │  side                    │\n│◆ │  zzzzzzzz                │◆ │  zzzzzzzz                │\n│~ ~  (no description)        │~ ~  (no description)        │\n│                             │○  tttttttt                  │\n│                             ││  extra                     │\n└─────────────────────────────┴─────────────────────────────┘\nRebase kkkkkkkk / 0123456789ab A change\nOnto zzzzzzzz / 0123456789ab dest\nScope: x\n\n● Will rebase 2 changes, including the source:\n● kkkkkkkk / 0123456789ab A change\n● qqqqqqqq / 0123456789ab merge\n\nDescendants may be rewritten and conflicts may result."
+
+priv fn review_theme() -> jjevolved.ui.Theme {
+    jjevolved.ui.Theme {
+        bg: tui.Color.hex(0x101010), panel: tui.Color.hex(0x202020), text: tui.Color.hex(0xf0f0f0), muted: tui.Color.hex(0x808080)
+        commit: tui.Color.hex(0x0000f1), change_id: tui.Color.hex(0x0000f2), bookmark: tui.Color.hex(0x0000f3)
+        conflict: tui.Color.hex(0x0000f4), accent: tui.Color.hex(0x0000f6)
+        ..jjevolved.ui.Theme.terminal()
+    }
+}
+
+priv fn review_prepared(summary: str, trees: Option<jjevolved.model.TreeComparison>) -> jjevolved.model.PreparedMutation {
+    jjevolved.model.PreparedMutation {
+        action: .Undo { operation: jjevolved.model.Operation { id: "", description: "", time: "", is_current: true } }
+        operation_id: "", summary: summary.clone(), trees: trees.clone()
+    }
+}
+
+priv fn review_trees(before: str, after: str, new_conflicts: u64) -> Option<jjevolved.model.TreeComparison> {
+    .Some(jjevolved.model.TreeComparison {
+        before: before.clone(), after: after.clone(), new_conflicts
+        before_prefixes: [jjevolved.model.ChangePrefix { change_id: "kkkkkkkkkkkkkkkk", prefix: "kk" }]
+        after_prefixes: [jjevolved.model.ChangePrefix { change_id: "kkkkkkkkkkkkkkkk", prefix: "kkk" }]
+    })
+}
+
+priv fn review_open(prepared: jjevolved.model.PreparedMutation, width: u16, height: u16) -> ReviewView {
+    let r = ReviewView.new()
+    r.width_method = tui.TestApp.new<i32>(1, 1).rt.caps.width_method
+    r.resize(width, height)
+    r.set_content(prepared)
+    r
+}
+
+priv fn review_rebase(width: u16, height: u16) -> ReviewView {
+    let after = "${REVIEW_BEFORE}○  tttttttt\n│  extra\n"
+    review_open(review_prepared(REVIEW_SUMMARY, review_trees(REVIEW_BEFORE, after, 2)), width, height)
+}
+
+priv fn review_paint(r: ReviewView) -> tui.TestApp<i32> {
+    let app = tui.TestApp.new<i32>(r.width, r.height)
+    let theme = review_theme()
+    app.draw { mut v => r.draw(mut v, theme) }
+    app
+}
+
+/// The screen's rows without the scroll bar's column.
+priv fn review_rows(r: ReviewView) -> Vec<str> {
+    let app = review_paint(r)
+    let out: Vec<str> = []
+    for i in 0..r.height.to_u64() {
+        let row = app.row(i)
+        out.push(if r.has_bar { row.replace("█", "").replace("▀", "").replace("▄", "").trim_end() } else { row })
+    }
+    out
+}
+
+priv fn review_fg(app: tui.TestApp<i32>, col: u64, row: u64) -> tui.Color {
+    tui.Color.from_raw(terminal.unpack_fg_raw(app.rt.grid.next_b[row * app.rt.grid.cols + col]))
+}
+
+priv fn review_bold(app: tui.TestApp<i32>, col: u64, row: u64) -> bool {
+    (terminal.cell_style(app.rt.grid, col, row).attr.bits & ui.tokens.ATTR_BOLD) != 0
+}
+
+test "ReviewView.draw shows a rebase as the original does" {
+    let app = review_paint(review_rebase(61, 40))
+    let rows = REVIEW_ORIGINAL.split("\n")
+    let same: u64 = 0
+    for i in 0..rows.len() {
+        if app.row(i) == rows[i] { same += 1 }
+    }
+    assert same == rows.len()
+    assert app.row(rows.len()) == ""
+}
+
+test "ReviewView.draw colours markers, change IDs, bookmarks and conflicts" {
+    let app = review_paint(review_rebase(80, 40))
+    let t = review_theme()
+    assert review_fg(app, 0, 0) == t.conflict && review_bold(app, 0, 0)
+    assert review_fg(app, 0, 1) == t.accent
+    // "│@  ● kkkkkkkk [main] ! conflict"
+    assert review_fg(app, 1, 2) == t.accent
+    assert review_fg(app, 4, 2) == t.accent && review_bold(app, 4, 2)
+    assert review_fg(app, 6, 2) == t.change_id && review_bold(app, 7, 2)
+    assert review_fg(app, 8, 2) == t.muted && !review_bold(app, 8, 2)
+    assert review_fg(app, 16, 2) == t.bookmark
+    assert review_fg(app, 24, 2) == t.conflict && review_bold(app, 24, 2)
+    // The moving change's description, then another change's.
+    assert review_fg(app, 1, 3) == t.text
+    assert review_fg(app, 4, 3) == t.accent
+    assert review_fg(app, 6, 5) == t.text
+    // "│ ○  ↳ ssssssss"
+    assert review_fg(app, 6, 6) == t.accent && !review_bold(app, 6, 6)
+    assert review_fg(app, 8, 6) == t.change_id
+    assert review_fg(app, 1, 8) == t.commit
+    // In the proposed tree the unique prefix is one longer.
+    assert review_bold(app, 47, 2) && !review_bold(app, 48, 2)
+}
+
+test "ReviewView.draw stacks the graphs where columns would be too narrow" {
+    let app = review_paint(review_rebase(59, 60))
+    assert app.row(1).starts_with("┌─ Current tree ─") && app.row(1).ends_with("─┐")
+    assert app.row(10).starts_with("└──") && app.row(10).ends_with("─┘")
+    assert app.row(11).starts_with("┌─ After rebase ─")
+    assert app.row(21).starts_with("││  extra")
+    assert app.row(23) == "Rebase kkkkkkkk / 0123456789ab A change"
+}
+
+test "ReviewView.draw shows no conflict line without new conflicts, and one change in the singular" {
+    let none = review_open(review_prepared("s", review_trees("a", "b", 0)), 80, 20)
+    assert review_paint(none).row(0).starts_with("┌─ Current tree")
+    let one = review_open(review_prepared("s", review_trees("a", "b", 1)), 80, 20)
+    assert review_paint(one).row(0) == "! Creates conflicts in 1 change"
+}
+
+test "ReviewView.draw shows an undo's summary and diff alone" {
+    let text = "Undo this exact operation by applying its inverse:\n\nabc snapshot\ndiff --git a/n.ts b/n.ts\nnew file mode 100644\n--- /dev/null\n+++ b/n.ts\n@@ -0,0 +1,1 @@\n+one\n\n\nChanged working copy default@:\n\nlast\n"
+    let app = review_paint(review_open(review_prepared(text, .None), 80, 20))
+    assert app.row(0) == "Undo this exact operation by applying its inverse:"
+    assert app.row(7) == "@@ -0,0 +1,1 @@"
+    assert app.row(8) == " 1 + one"
+    assert app.row(9) == "Changed working copy default@:"
+    assert app.row(10) == "" && app.row(11) == "last"
+}
+
+test "ReviewView.set_prefixes emphasises the graph's change IDs in the summary" {
+    let r = review_open(review_prepared("● kkkkkkkk / 0123456789ab A", .None), 80, 5)
+    assert !review_bold(review_paint(r), 2, 0)
+    r.set_prefixes([jjevolved.model.Revision {
+        commit_id: "", change_id: "kkkkkkkkkkkkkkkk", change_prefix: "kkk", description: "", author: "", bookmarks: "", tags: ""
+        parents: [], is_working_copy: false, has_conflict: false
+    }])
+    let app = review_paint(r)
+    assert review_bold(app, 4, 0) && !review_bold(app, 5, 0)
+}
+
+priv fn review_disk(disk: jjevolved.model.DiskChanges, width: u16, height: u16) -> ReviewView {
+    let prepared = review_prepared("Undo this\n\nmore\nlast", .None)
+    prepared.disk = disk.clone()
+    review_open(prepared, width, height)
+}
+
+priv fn review_paths(count: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..count { out.push("dir/file $i.txt") }
+    out
+}
+
+test "ReviewView.draw opens with what a snapshot's undo does to files" {
+    let r = review_disk(jjevolved.model.DiskChanges {
+        is_snapshot: true, deleted: ["new.txt", "notes.md"], reverted: ["a.txt"], restored: ["gone.txt"]
+    }, 100, 20)
+    let app = review_paint(r)
+    let t = review_theme()
+    assert review_rows(r)[0..13].to_vec() == [
+        "This takes back a snapshot of your working copy. The edits it recorded are removed from disk."
+        "2 files deleted, 1 changed back, 1 brought back"
+        "Deleted from disk (2):", "  new.txt", "  notes.md", "Changed back (1):", "  a.txt", "Brought back (1):", "  gone.txt"
+        "", "Undo this", "", "more"
+    ]
+    assert review_fg(app, 0, 0) == t.conflict && review_bold(app, 0, 0)
+    assert review_fg(app, 0, 1) == t.conflict && review_bold(app, 0, 1)
+    assert review_fg(app, 0, 2) == t.conflict && review_fg(app, 0, 5) == t.conflict && review_fg(app, 0, 7) == t.conflict
+    assert review_fg(app, 2, 3) == t.text && review_fg(app, 2, 8) == t.text
+}
+
+test "ReviewView.draw words other undos by what they do, and leaves out empty groups" {
+    let other = review_rows(review_disk(jjevolved.model.DiskChanges { reverted: ["a.txt"] }, 80, 20))
+    assert other[0] == "This changes files on disk." && other[1] == "1 file changed" && other[2] == "Changed (1):"
+    assert other[3] == "  a.txt" && other[4] == "" && other[5] == "Undo this"
+    let two = review_rows(review_disk(jjevolved.model.DiskChanges { reverted: ["a", "b"], restored: ["c"] }, 80, 20))
+    assert two[1] == "2 files changed, 1 brought back"
+    let elsewhere = review_rows(review_disk(jjevolved.model.DiskChanges { is_snapshot: true }, 100, 20))
+    assert elsewhere[0] == "This takes back a snapshot of your working copy. No file on disk changes."
+    assert elsewhere[1] == "" && elsewhere[2] == "Undo this"
+    assert review_rows(review_disk(jjevolved.model.DiskChanges {}, 80, 20))[0] == "Undo this"
+}
+
+test "ReviewView.draw wraps the warning about files, so its end is never cut" {
+    let rows = review_rows(review_disk(jjevolved.model.DiskChanges { is_snapshot: true, deleted: ["a"] }, 78, 20))
+    assert rows[0] == "This takes back a snapshot of your working copy. The edits it recorded are"
+    assert rows[1] == "removed from disk." && rows[2] == "1 file deleted"
+    let narrow = review_rows(review_disk(jjevolved.model.DiskChanges { deleted: ["a", "b"], reverted: ["c"], restored: ["d"] }, 30, 20))
+    assert narrow[1] == "2 files deleted, 1 changed, 1" && narrow[2] == "brought back" && narrow[3] == "Deleted from disk (2):"
+}
+
+test "ReviewView.draw lists 20 files of a group and counts the rest" {
+    let twenty = review_rows(review_disk(jjevolved.model.DiskChanges { deleted: review_paths(20) }, 80, 40))
+    assert twenty[2] == "Deleted from disk (20):" && twenty[22] == "  dir/file 19.txt" && twenty[23] == ""
+    let many = review_rows(review_disk(jjevolved.model.DiskChanges { deleted: review_paths(1234), restored: ["b"] }, 80, 40))
+    assert many[1] == "1234 files deleted, 1 brought back" && many[2] == "Deleted from disk (1234):"
+    assert many[22] == "  dir/file 19.txt" && many[23] == "  … and 1214 more"
+    assert many[24] == "Brought back (1):" && many[25] == "  b"
+}
+
+test "ReviewView.draw cuts a long path with a sign, and lets nothing a terminal acts on through" {
+    let long = "a/${std.text.repeat("漢", 30)}/x.txt"
+    let rows = review_rows(review_disk(jjevolved.model.DiskChanges { deleted: [long, "x\u{1b}[31m\ny"] }, 30, 20))
+    assert rows[3].starts_with("  a/漢漢") && rows[3].ends_with("…") && std.text.str_width(rows[3]) <= 30
+    assert rows[4] == "  x[31my"
+}
+
+test "ReviewView.draw puts files on disk before conflicts and trees" {
+    let prepared = review_prepared("s", review_trees("a", "b", 1))
+    prepared.disk = jjevolved.model.DiskChanges { deleted: ["x"] }
+    let rows = review_rows(review_open(prepared, 80, 20))
+    assert rows[0] == "This changes files on disk." && rows[4] == ""
+    assert rows[5] == "! Creates conflicts in 1 change" && rows[6].starts_with("┌─ Current tree")
+}
+
+test "ReviewView.scroll_by goes through the files into the summary at every size" {
+    let disk = jjevolved.model.DiskChanges { is_snapshot: true, deleted: review_paths(25), reverted: ["a.txt"], restored: ["b.txt"] }
+    let wrong: u64 = 0
+    for width in [1u16, 2, 5, 17, 60, 78, 100] {
+        for height in [1u16, 2, 3, 9, 25, 80] {
+            wrong += review_scroll_faults(review_disk(disk, width, height))
+        }
+    }
+    assert wrong == 0
+    let r = review_disk(disk, 80, 5)
+    r.scroll_by(std.i64.MAX)
+    assert review_rows(r) == ["", "Undo this", "", "more", "last"]
+}
+
+/// Goes through `r` a row at a time and back, and counts what isn't where it should be.
+priv fn review_scroll_faults(start: ReviewView) -> u64 {
+    let r = start.clone()
+    let wrong: u64 = 0
+    let seen: Vec<Vec<str>> = [review_rows(r)]
+    while !r.is_at_end() && seen.len() < 500 {
+        r.scroll_by(1)
+        let rows = review_rows(r)
+        let last = seen[seen.len() - 1].clone()
+        for i in 1..rows.len() {
+            if last[i] != rows[i - 1] { wrong += 1 }
+        }
+        seen.push(rows)
+    }
+    if !r.is_at_end() { wrong += 1 }
+    let end = review_rows(r)
+    r.scroll_by(std.i64.MAX)
+    if review_rows(r) != end { wrong += 1 }
+    for i in 0..seen.len() {
+        if review_rows(r) != seen[seen.len() - 1 - i] { wrong += 1 }
+        r.scroll_by(-1)
+    }
+    r.scroll_by(std.i64.MAX)
+    r.scroll_by(std.i64.MIN)
+    if review_rows(r) != seen[0] || r.head_top != 0 { wrong += 1 }
+    wrong
+}
+
+test "ReviewView.scroll_by reaches every row at every size, and goes back the way it came" {
+    let wrong: u64 = 0
+    for width in [1u16, 2, 5, 17, 30, 59, 60, 61, 90] {
+        for height in [1u16, 2, 3, 7, 16, 25, 80] {
+            wrong += review_scroll_faults(review_rebase(width, height))
+        }
+    }
+    assert wrong == 0
+}
+
+test "ReviewView.draw ends on the summary's last line" {
+    let r = review_rebase(80, 12)
+    assert !r.is_at_end()
+    r.scroll_by(std.i64.MAX)
+    assert r.is_at_end()
+    assert review_rows(r)[11] == "Descendants may be rewritten and conflicts may result."
+}
+
+test "ReviewView.draw puts the scroll bar's thumb where the original does among wrapped lines" {
+    let long = std.text.repeat("word ", 40).trim_end()
+    let text = "first\n$long\nshort\n$long\nx\nx\nx\nx\nx\nx\nlast"
+    let r = review_open(review_prepared(text, .None), 40, 8)
+    let bars: Vec<str> = []
+    for rows in [0i64, 1i64, 3i64, 6i64, 9i64, 12i64, 99i64] {
+        r.scroll_by(std.i64.MIN)
+        r.scroll_by(rows)
+        let app = review_paint(r)
+        let bar = ""
+        for i in 0..8 {
+            let row = app.row(i)
+            bar.push(if row.ends_with("█") { "█" } else if row.ends_with("▀") { "▀" } else if row.ends_with("▄") { "▄" } else { " " })
+        }
+        bars.push(bar)
+    }
+    assert bars == ["███     ", "▄██▀    ", " ▄██▀   ", "  ▄██▀  ", "    ███ ", "     ███", "     ███"]
+}
+
+test "ReviewView.draw_bar goes by lines in a summary too long to count, and still ends at the bottom" {
+    let r = review_open(review_prepared(std.text.repeat("a line of text\n", 20000), .None), 80, 10)
+    assert r.summary_starts.is_empty()
+    assert review_paint(r).row(0).ends_with("▀") && !review_paint(r).row(9).ends_with("▄")
+    r.scroll_by(std.i64.MAX)
+    assert review_paint(r).row(9).ends_with("▄") && !review_paint(r).row(0).ends_with("▀")
+}
+
+test "ReviewView.page moves by a page less three rows" {
+    let r = review_rebase(80, 10)
+    let first = review_rows(r)
+    r.page(1)
+    assert review_rows(r)[0] == first[7]
+    r.page(-1)
+    assert review_rows(r) == first
+}
+
+test "ReviewView.resize keeps to what there is" {
+    let r = review_rebase(80, 8)
+    r.scroll_by(std.i64.MAX)
+    r.resize(80, 60)
+    assert r.is_at_end() && !r.has_bar
+    assert review_rows(r)[0] == "! Creates conflicts in 2 changes"
+    r.resize(80, 0)
+    r.resize(0, 5)
+    r.resize(80, 5)
+    assert review_rows(r)[0] == "! Creates conflicts in 2 changes"
+}
+
+test "ReviewView.set_content goes to the top and forgets the last review" {
+    let r = review_rebase(80, 8)
+    r.scroll_by(20)
+    r.set_content(review_prepared("Undo\nx", .None))
+    assert review_rows(r)[0] == "Undo" && review_rows(r)[1] == "x" && review_rows(r)[2] == ""
+    assert r.is_at_end()
+}
+
+test "ReviewView.draw lets nothing a terminal acts on through" {
+    let hostile = "@  kkkkkkkk\n│  a\u{1b}[31mb\u{202e}c\r\td\n"
+    let app = review_paint(review_open(review_prepared("x\u{1b}]0;t\u{7}y", review_trees(hostile, hostile, 0)), 80, 20))
+    assert app.row(2).starts_with("││  a[31mbc  d")
+    assert app.row(4) == "x]0;ty"
+}
+
+test "a review names the other workspace whose snapshot an undo takes back" {
+    for (name, whose) in [("beta@", "the workspace beta@"), ("", "another workspace")] {
+        let r = ReviewView.new()
+        r.set_disk(jjevolved.model.DiskChanges { is_snapshot: true, other_workspace: .Some(name.clone()) })
+        assert r.warning == ["This takes back a snapshot of $whose. The edits it recorded are removed there when it is next updated."]
+        r.set_disk(jjevolved.model.DiskChanges { is_snapshot: true, other_workspace: .Some(name.clone()), deleted: ["a.txt"] })
+        assert r.warning[0].ends_with("when it is next updated. Files change here too.") && r.warning[1] == "1 file deleted"
+    }
+}
+
+test "ReviewView.draw names the squash over the second graph, and shows no graphs for an abandon" {
+    let revision = jjevolved.model.Revision {
+        commit_id: "", change_id: "kkkkkkkk", change_prefix: "k", description: "", author: "", is_working_copy: true
+        has_conflict: false, bookmarks: "", tags: "", parents: []
+    }
+    let disk = jjevolved.model.DiskChanges { reverted: ["a.ts"] }
+    let squash = review_prepared("Squash k", review_trees("○  k", "○  z", 0))
+    squash.action = .Squash { squash: jjevolved.model.Squash { revision: revision.clone(), destination: revision.clone() } }
+    squash.disk = disk.clone()
+    let rows = review_rows(review_open(squash, 61, 20))
+    assert rows[0] == "This changes files on disk."
+    assert std.text.join(rows, "\n").contains("After squash") && !std.text.join(rows, "\n").contains("rebase")
+    let abandon = review_prepared("Abandon k", .None)
+    abandon.action = .Abandon { revision: revision.clone() }
+    abandon.disk = disk.clone()
+    let shown = std.text.join(review_rows(review_open(abandon, 61, 20)), "\n")
+    assert shown.starts_with("This changes files on disk.") && shown.contains("a.ts") && shown.contains("Abandon k")
+    assert !shown.contains("Current tree") && !shown.contains("undo") && !shown.contains("Undo")
+}

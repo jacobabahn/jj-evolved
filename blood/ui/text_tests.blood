@@ -1,0 +1,187 @@
+namespace jjevolved.ui
+
+priv fn text_test_theme() -> Theme {
+    let t = Theme.terminal()
+    t.accent = tui.Color.hex(0x6ed6bdu32)
+    t.muted = tui.Color.hex(0x91a6b7u32)
+    t.commit = tui.Color.hex(0x7dcfffu32)
+    t.change_id = tui.Color.hex(0xc4a7e7u32)
+    t.bookmark = tui.Color.hex(0xe6c384u32)
+    t
+}
+
+priv fn text_test_style(app: tui.TestApp<u64>, col: u64, row: u64) -> terminal.Style {
+    let g = app.rt.grid
+    let n = terminal.cell(g, col, row)
+    if terminal.unpack_width(n.a) != 0u8 && terminal.unpack_glyph(n.a) != 0u32 {
+        return terminal.cell_style(g, col, row)
+    }
+    let f = terminal.front_cell(g, col, row)
+    if terminal.unpack_width(f.a) != 0u8 && terminal.unpack_glyph(f.a) != 0u32 {
+        return terminal.unpack_style(f.a, f.b)
+    }
+    terminal.unpack_style(n.a, n.b)
+}
+
+test "graph_spans colours graph marks and merges runs" {
+    let theme = text_test_theme()
+    let app: tui.TestApp<u64> = tui.TestApp.new<u64>(30u16, 2u16)
+    app.rt.set_theme(theme.to_tui(.Truecolor))
+    let _ = app.draw { mut v =>
+        v.rich(width: .fixed(30u16), height: .fixed(1u16)) { v =>
+            graph_spans(mut v, "\u{2502}@\u{25c6}\u{25c6}\u{2500}@\u{25c6}", theme)
+        }
+    }
+    assert app.row(0u64) == "\u{2502}@\u{25c6}\u{25c6}\u{2500}@\u{25c6}"
+    assert text_test_style(app, 0u64, 0u64).fg.eq(theme.muted.to_term())
+    assert text_test_style(app, 1u64, 0u64).fg.eq(theme.accent.to_term())
+    assert text_test_style(app, 2u64, 0u64).fg.eq(theme.commit.to_term())
+    assert text_test_style(app, 3u64, 0u64).fg.eq(theme.commit.to_term())
+    assert text_test_style(app, 4u64, 0u64).fg.eq(theme.muted.to_term())
+    assert text_test_style(app, 5u64, 0u64).fg.eq(theme.accent.to_term())
+    assert text_test_style(app, 6u64, 0u64).fg.eq(theme.commit.to_term())
+}
+
+test "graph_spans cleans terminal hazards before colouring" {
+    let theme = text_test_theme()
+    let app: tui.TestApp<u64> = tui.TestApp.new<u64>(30u16, 2u16)
+    app.rt.set_theme(theme.to_tui(.Truecolor))
+    let input = "\u{2502}@\u{1b}[31m\u{25c6}\u{1b}]0;x\u{07}\n\u{202e}\u{2500}"
+    let _ = app.draw { mut v =>
+        v.rich(width: .fixed(30u16), height: .fixed(1u16)) { v =>
+            graph_spans(mut v, input, theme)
+        }
+    }
+    let row = app.row(0u64)
+    let ansi = app.ansi_str()
+    assert row == "\u{2502}@\u{25c6} \u{2500}"
+    assert !row.contains("\u{1b}[31m") && !ansi.contains("\u{1b}[31m")
+    assert !row.contains("\u{1b}]0;x\u{07}") && !ansi.contains("\u{1b}]0;x\u{07}")
+    assert !row.contains("\n")
+    assert !row.contains("\u{202e}") && !ansi.contains("\u{202e}")
+    assert text_test_style(app, 0u64, 0u64).fg.eq(theme.muted.to_term())
+    assert text_test_style(app, 1u64, 0u64).fg.eq(theme.accent.to_term())
+    assert text_test_style(app, 2u64, 0u64).fg.eq(theme.commit.to_term())
+    assert text_test_style(app, 4u64, 0u64).fg.eq(theme.muted.to_term())
+}
+
+test "change_id_spans bolds the unique prefix in the change id colour" {
+    let theme = text_test_theme()
+    let app: tui.TestApp<u64> = tui.TestApp.new<u64>(30u16, 2u16)
+    app.rt.set_theme(theme.to_tui(.Truecolor))
+    let _ = app.draw { mut v =>
+        v.rich(width: .fixed(30u16), height: .fixed(1u16)) { v =>
+            change_id_spans(mut v, "klmnopqrstuv", "klmnopqrst", theme)
+        }
+    }
+    assert app.row(0u64) == "klmnopqrstuv"
+    let first = text_test_style(app, 0u64, 0u64)
+    assert first.fg.eq(theme.change_id.to_term())
+    assert (first.attr.bits & ui.tokens.ATTR_BOLD) != 0u16
+    let last_prefix = text_test_style(app, 9u64, 0u64)
+    assert last_prefix.fg.eq(theme.change_id.to_term())
+    assert (last_prefix.attr.bits & ui.tokens.ATTR_BOLD) != 0u16
+    let rest = text_test_style(app, 10u64, 0u64)
+    assert rest.fg.eq(theme.muted.to_term())
+    assert (rest.attr.bits & ui.tokens.ATTR_BOLD) == 0u16
+    let rest_end = text_test_style(app, 11u64, 0u64)
+    assert rest_end.fg.eq(theme.muted.to_term())
+    assert (rest_end.attr.bits & ui.tokens.ATTR_BOLD) == 0u16
+}
+
+test "change_id_spans leaves the whole id in the change id colour without a matching prefix" {
+    let theme = text_test_theme()
+    let app: tui.TestApp<u64> = tui.TestApp.new<u64>(30u16, 2u16)
+    app.rt.set_theme(theme.to_tui(.Truecolor))
+    let _ = app.draw { mut v =>
+        v.rich(width: .fixed(30u16), height: .fixed(1u16)) { v =>
+            change_id_spans(mut v, "klmnopqrstuv", "", theme)
+        }
+    }
+    assert app.row(0u64) == "klmnopqrstuv"
+    let first = text_test_style(app, 0u64, 0u64)
+    assert first.fg.eq(theme.change_id.to_term())
+    assert (first.attr.bits & ui.tokens.ATTR_BOLD) == 0u16
+
+    let app2: tui.TestApp<u64> = tui.TestApp.new<u64>(30u16, 2u16)
+    app2.rt.set_theme(theme.to_tui(.Truecolor))
+    let _ = app2.draw { mut v =>
+        v.rich(width: .fixed(30u16), height: .fixed(1u16)) { v =>
+            change_id_spans(mut v, "klmnopqrstuv", "zz", theme)
+        }
+    }
+    assert app2.row(0u64) == "klmnopqrstuv"
+    let other = text_test_style(app2, 0u64, 0u64)
+    assert other.fg.eq(theme.change_id.to_term())
+    assert (other.attr.bits & ui.tokens.ATTR_BOLD) == 0u16
+}
+
+test "change_id_spans cleans hostile ids and prefixes" {
+    let theme = text_test_theme()
+    let app: tui.TestApp<u64> = tui.TestApp.new<u64>(40u16, 2u16)
+    app.rt.set_theme(theme.to_tui(.Truecolor))
+    let id = "kl mnopqrst\u{1b}[31m\u{1b}]0;x\u{07}\n\u{202e}uv"
+    let prefix = "kl\u{1b}[31m\u{1b}]0;x\u{07}\n\u{202e}mnopqrst"
+    let _ = app.draw { mut v =>
+        v.rich(width: .fixed(40u16), height: .fixed(1u16)) { v =>
+            change_id_spans(mut v, id, prefix, theme)
+        }
+    }
+    let row = app.row(0u64)
+    let ansi = app.ansi_str()
+    assert row == "kl mnopqrst uv"
+    assert !row.contains("\u{1b}[31m") && !ansi.contains("\u{1b}[31m")
+    assert !row.contains("\u{1b}]0;x\u{07}") && !ansi.contains("\u{1b}]0;x\u{07}")
+    assert !row.contains("\n")
+    assert !row.contains("\u{202e}") && !ansi.contains("\u{202e}")
+    let prefix_bold = text_test_style(app, 0u64, 0u64)
+    assert prefix_bold.fg.eq(theme.change_id.to_term())
+    assert (prefix_bold.attr.bits & ui.tokens.ATTR_BOLD) != 0u16
+    let tail = text_test_style(app, 12u64, 0u64)
+    assert tail.fg.eq(theme.muted.to_term())
+    assert (tail.attr.bits & ui.tokens.ATTR_BOLD) == 0u16
+}
+
+test "bookmark_spans shows each name and marks conflicted bookmarks" {
+    let theme = text_test_theme()
+    let app: tui.TestApp<u64> = tui.TestApp.new<u64>(60u16, 2u16)
+    app.rt.set_theme(theme.to_tui(.Truecolor))
+    let _ = app.draw { mut v =>
+        v.rich(width: .fixed(60u16), height: .fixed(1u16)) { v =>
+            bookmark_spans(mut v, "main feature* gone?? main@origin", theme)
+        }
+    }
+    assert app.row(0u64) == " [main] [feature*] [gone!] [main@origin]"
+    let bracket = text_test_style(app, 1u64, 0u64)
+    assert bracket.fg.eq(theme.bookmark.to_term())
+    let letter = text_test_style(app, 2u64, 0u64)
+    assert letter.fg.eq(theme.bookmark.to_term())
+
+    let empty: tui.TestApp<u64> = tui.TestApp.new<u64>(20u16, 2u16)
+    empty.rt.set_theme(theme.to_tui(.Truecolor))
+    let _ = empty.draw { mut v =>
+        v.rich(width: .fixed(20u16), height: .fixed(1u16)) { v =>
+            bookmark_spans(mut v, "   ", theme)
+        }
+    }
+    assert empty.row(0u64) == ""
+}
+
+test "bookmark_spans cleans hostile names before showing them" {
+    let theme = text_test_theme()
+    let app: tui.TestApp<u64> = tui.TestApp.new<u64>(60u16, 2u16)
+    app.rt.set_theme(theme.to_tui(.Truecolor))
+    let input = "main\u{1b}[31m feature\u{1b}]0;x\u{07}\n\u{202e}gone?? main@origin"
+    let _ = app.draw { mut v =>
+        v.rich(width: .fixed(60u16), height: .fixed(1u16)) { v =>
+            bookmark_spans(mut v, input, theme)
+        }
+    }
+    let row = app.row(0u64)
+    let ansi = app.ansi_str()
+    assert row == " [main] [feature] [gone!] [main@origin]"
+    assert !row.contains("\u{1b}[31m") && !ansi.contains("\u{1b}[31m")
+    assert !row.contains("\u{1b}]0;x\u{07}") && !ansi.contains("\u{1b}]0;x\u{07}")
+    assert !row.contains("\n")
+    assert !row.contains("\u{202e}") && !ansi.contains("\u{202e}")
+}

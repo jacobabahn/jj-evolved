@@ -1,0 +1,676 @@
+/// The squash form: where to, which files, and the description, with a review of the result below.
+namespace jjevolved.history
+
+/// What the app is to do after a key. An answer brings back `request`: one the form no longer waits for is dropped.
+pub enum FormAction {
+    None
+    Close
+    /// Answer with `set_destinations`: every revision, and the bookmarks.
+    LoadDestinations { request: u64 }
+    /// Answer with `set_files`: the changed files of the commit `source`.
+    LoadFiles { request: u64, source: str }
+    /// Answer with `set_resolution`. Only the latest matters.
+    Resolve { request: u64, query: str }
+    /// Answer with `set_prepared`.
+    Prepare { request: u64, squash: jjevolved.model.Squash }
+    /// Apply exactly this. Close the form when it is done, or tell it why not with `report`.
+    Apply { prepared: jjevolved.model.PreparedMutation }
+}
+
+priv enum FormStep { Fields, Destination, Files, Description }
+
+/// How far the review under the fields is.
+priv enum FormReview {
+    Missing
+    Preparing
+    Ready { prepared: jjevolved.model.PreparedMutation }
+    Applying
+}
+
+/// Everything inside the form's box below its source and message lines. The app draws those: see `message`.
+pub struct SquashForm {
+    pub width: u16 = 80
+    pub height: u16 = 24
+    /// How the terminal measures text. Set it before `resize`.
+    pub width_method: ui.tokens.WidthMethod = .Unicode
+    pub source: jjevolved.model.Revision
+    /// Wrap it, don't cut it.
+    pub message: str = ""
+    pub is_error: bool = false
+    priv step: FormStep = .Fields
+    /// The selected field.
+    priv field: u64 = 0
+    /// The selected row of the destinations or files.
+    priv row: u64 = 0
+    priv destination: Option<jjevolved.model.Revision> = .None
+    /// Exact paths. Empty means every file.
+    priv files: Vec<str>
+    /// The files were chosen from a commit that the change isn't anymore, so they have to be chosen again.
+    priv is_rewritten: bool = false
+    /// None keeps the destination's.
+    priv description: Option<str> = .None
+    /// The destination whose description the user had seen when they wrote `description`.
+    priv seen: Option<jjevolved.model.Revision> = .None
+    /// The latest request, and whether a list is being loaded for the selected field.
+    priv request: u64 = 0
+    priv is_loading: bool = false
+    priv candidates: Vec<jjevolved.model.Revision> = []
+    priv bookmarks: Vec<jjevolved.model.Bookmark> = []
+    priv matches: Vec<jjevolved.model.Revision> = []
+    priv search: Option<jjevolved.ui.Field> = .None
+    /// jj hasn't said yet what the search names, and Enter was pressed meanwhile.
+    priv is_resolving: bool = false
+    priv accepts: bool = false
+    priv changed: Vec<jjevolved.model.ChangedFile> = []
+    priv marked: Vec<bool> = []
+    priv editor: Editor
+    /// Esc was pressed on an edited description.
+    priv discards: bool = false
+    /// What there is to know about the description being edited.
+    priv note: str = ""
+    priv review: ReviewView
+    priv state: FormReview = .Missing
+}
+
+const FORM_FIELDS: u64 = 4
+const CHANGED_ELSEWHERE: str = "The destination's description was changed elsewhere. Open Description to see it; your text is kept."
+priv const CHOOSE_FILES: str = "The change was rewritten, so its files may be others now. Open Files to choose them again."
+const NO_DESTINATIONS: str = "No matching destinations. Edit the search or press Escape to clear it."
+
+/// Opens the form on `files` of `source`, exact paths. None of them means every file.
+pub fn SquashForm.new(source: jjevolved.model.Revision, files: Vec<str>) -> SquashForm {
+    SquashForm { source: source.clone(), files: files.clone(), editor: Editor.new(""), review: ReviewView.new() }
+}
+
+/// Tells the form its size. Call it before `draw` whenever it may have changed, as when the message takes more rows.
+pub fn SquashForm.resize(mut f: SquashForm, width: u16, height: u16) {
+    f.width = width
+    f.height = height
+    f.review.width_method = f.width_method
+    f.review.resize(width, f.below())
+    f.editor.width_method = f.width_method
+    f.editor.resize(width, f.below())
+}
+
+/// The rows under the fields and an empty one.
+priv fn SquashForm.below(f: SquashForm) -> u16 { std.num.max(f.height, 5) - 5 }
+
+/// Whether the description is being edited.
+pub fn SquashForm.is_editing(f: SquashForm) -> bool { f.step is .Description }
+
+/// A delayed paste opener can take back the Esc that left the description. Keep the original caret and undo history.
+pub fn SquashForm.editing_commit(f: SquashForm) -> Option<str> {
+    if f.is_editing() && f.destination is .Some(d) { return .Some(d.commit_id.clone()) }
+    .None
+}
+
+pub fn SquashForm.is_searching(f: SquashForm) -> bool { f.search.is_some() }
+
+pub fn SquashForm.resume_description(mut f: SquashForm, commit: str) -> bool {
+    if f.field != 2 || !(f.destination is .Some(d) && d.commit_id == commit) { return false }
+    f.step = .Description
+    f.discards = false
+    f.say(f.note.clone(), false)
+    true
+}
+
+pub fn SquashForm.is_applying(f: SquashForm) -> bool { f.state is .Applying }
+
+/// Says how applying ended when the form stays open, or why a request failed. What was reviewed has to be reviewed again.
+pub fn SquashForm.report(mut f: SquashForm, message: str, is_error: bool) {
+    f.request += 1
+    f.is_loading = false
+    f.is_resolving = false
+    f.accepts = false
+    f.discards = false
+    f.state = .Missing
+    f.say(message, is_error)
+}
+
+/// The repository may have changed, so a preview that is shown or on its way is no longer good. All that was chosen and typed stays.
+pub fn SquashForm.doubt(mut f: SquashForm) {
+    if f.is_applying() { return }
+    let was_reviewed = f.state is .Ready { .. } | .Preparing
+    if f.state is .Preparing { f.request += 1 }
+    f.discards = false
+    f.state = .Missing
+    f.say(if was_reviewed { "Preview may be stale. Press p to review again." } else { "Focus returned; refresh pending. Input preserved." }, true)
+}
+
+/// Goes on with the commits the changes have after a reload. What there is to say about it, or nothing if all is as it was.
+pub fn SquashForm.follow(mut f: SquashForm, revisions: Vec<jjevolved.model.Revision>) -> str {
+    let was = f.destination.clone()
+    if was is .Some(d) && !revisions.any({ r => r.commit_id == d.commit_id }) {
+        let now: Vec<jjevolved.model.Revision> = []
+        for r in revisions { if r.change_id == d.change_id { now.push(r.clone()) } }
+        if now.len() == 1 { f.destination = .Some(now[0].clone()) }
+        if now.len() > 1 { f.destination = .None }
+    }
+    let found: Vec<jjevolved.model.Revision> = []
+    for r in revisions { if r.change_id == f.source.change_id { found.push(r.clone()) } }
+    if found.len() != 1 { return "The change to squash is gone or has several versions now. Esc closes the form." }
+    let is_same = found[0].commit_id == f.source.commit_id
+    f.source = found[0].clone()
+    if !is_same && !f.files.is_empty() { f.is_rewritten = true }
+    if f.is_rewritten { return CHOOSE_FILES.clone() }
+    let .Some(before) = was else { return "" }
+    let .Some(d) = f.destination else { return "The destination has several versions now: choose one." }
+    if f.is_outdated() { return CHANGED_ELSEWHERE.clone() }
+    if jjevolved.model.stored_description(before) != jjevolved.model.stored_description(d) {
+        return "The destination's description was changed elsewhere. Press p to preview again with the new one."
+    }
+    if is_same && before.commit_id == d.commit_id { "" } else { "Updated meanwhile: check the files, then press p to preview again." }
+}
+
+/// The review on screen, or none while there is none, it is hidden or it was given to be applied.
+pub fn SquashForm.reviewed(f: SquashForm) -> Option<jjevolved.model.PreparedMutation> {
+    if !(f.step is .Fields) || f.below() == 0 || f.width == 0 { return .None }
+    if f.state is .Ready { prepared } { .Some(prepared.clone()) } else { .None }
+}
+
+/// Whether Enter would apply the review now.
+pub fn SquashForm.is_at_apply(f: SquashForm) -> bool { f.step is .Fields && f.field == FORM_FIELDS - 1 && f.state is .Ready { .. } }
+
+pub fn SquashForm.say(mut f: SquashForm, message: str, is_error: bool) {
+    f.message = message.clone()
+    f.is_error = is_error
+}
+
+/// The reason a request couldn't be answered. Whether that leaves the form without the review it asked for: then the
+/// revisions may be other ones now.
+pub fn SquashForm.fail(mut f: SquashForm, request: u64, message: str) -> bool {
+    if request != f.request { return false }
+    let was_preparing = f.state is .Preparing
+    f.report(message, true)
+    was_preparing
+}
+
+/// Whether someone else changed the destination's description, byte for byte, since the user wrote another one for it.
+priv fn SquashForm.is_outdated(f: SquashForm) -> bool {
+    let .Some(d) = f.destination else { return false }
+    let .Some(seen) = f.seen else { return false }
+    d.change_id == seen.change_id && jjevolved.model.stored_description(d) != jjevolved.model.stored_description(seen) && f.new_description(d).is_some()
+}
+
+pub fn SquashForm.set_destinations(
+    mut f: SquashForm, request: u64, revisions: Vec<jjevolved.model.Revision>, bookmarks: Vec<jjevolved.model.Bookmark>,
+) {
+    if request != f.request || !f.is_loading { return }
+    f.is_loading = false
+    f.candidates.clear()
+    for r in revisions { if r.commit_id != f.source.commit_id { f.candidates.push(r.clone()) } }
+    f.bookmarks = bookmarks.clone()
+    f.search = .None
+    f.matches = f.candidates.clone()
+    f.step = .Destination
+    f.row = 0
+    f.say(counted(f.matches.len()), f.matches.is_empty())
+}
+
+pub fn SquashForm.set_files(mut f: SquashForm, request: u64, files: Vec<jjevolved.model.ChangedFile>) {
+    if request != f.request || !f.is_loading { return }
+    f.is_loading = false
+    f.changed = files.clone()
+    f.marked.clear()
+    for file in files { f.marked.push(f.files.contains(file.path)) }
+    f.step = .Files
+    f.row = 0
+    f.say("", false)
+}
+
+/// What the search names in jj. The result is the action of an Enter that was waiting for it.
+pub fn SquashForm.set_resolution(mut f: SquashForm, request: u64, resolution: jjevolved.model.Resolution) -> FormAction {
+    if request != f.request || !f.is_resolving { return .None }
+    f.is_resolving = false
+    let accepts = f.accepts
+    f.accepts = false
+    let n = f.matches.len()
+    match resolution {
+        .One { revision } => {
+            if revision.commit_id == f.source.commit_id {
+                f.say("That is the change being moved. ${if n > 0 { counted(n) } else { "Choose another destination." }}", n == 0)
+            } else {
+                let found: Vec<jjevolved.model.Revision> = [revision.clone()]
+                for r in f.matches { if r.commit_id != revision.commit_id { found.push(r.clone()) } }
+                f.matches = found
+                f.row = 0
+                f.say("Resolves to ${revision_line(revision)}, listed first", false)
+            }
+        }
+        .Several { count, has_more } => {
+            let several = "$count${if has_more { "+" } else { "" }} revisions"
+            if n > 0 {
+                f.say("${counted(n)} by text; as a revset it names $several, not one", false)
+            } else {
+                let query = f.query()
+                let shown = if query.len() > 24 { "…" } else { query }
+                f.say("Resolves to $several, but a destination must be one. Narrow it, for example with latest($shown).", true)
+            }
+        }
+        .Nothing { message } => if n > 0 { f.say(counted(n), false) } else { f.say("No matching destinations. $message", true) }
+    }
+    if accepts && !f.matches.is_empty() { f.choose() } else { .None }
+}
+
+/// Names the revisions whose unique prefixes are emphasised in the review, besides the source and the destination. Call it before `set_prepared`.
+pub fn SquashForm.set_prefixes(mut f: SquashForm, revisions: Vec<jjevolved.model.Revision>) {
+    let named: Vec<jjevolved.model.Revision> = [f.source.clone()]
+    if f.destination is .Some(d) { named.push(d.clone()) }
+    for r in revisions { named.push(r.clone()) }
+    f.review.set_prefixes(named)
+}
+
+/// The review of what `Prepare` asked for.
+pub fn SquashForm.set_prepared(mut f: SquashForm, request: u64, prepared: jjevolved.model.PreparedMutation) {
+    if request != f.request || !(f.state is .Preparing) { return }
+    f.review.set_content(prepared)
+    f.state = .Ready { prepared: prepared.clone() }
+    f.say("Preview ready. Review it, then select Apply.", false)
+}
+
+/// Pastes into the search or the description.
+pub fn SquashForm.paste(mut f: SquashForm, text: str) -> FormAction {
+    if f.step is .Description {
+        f.keep_editing()
+        if f.editor.paste(text) { f.say(PASTE_DROPS_NOTE, false) }
+        return .None
+    }
+    if f.search is .Some(field) {
+        let next = field.clone()
+        next.paste(text)
+        f.search = .Some(next)
+        return f.find()
+    }
+    .None
+}
+
+pub fn SquashForm.on_key(mut f: SquashForm, code: u32, mods: u8) -> FormAction {
+    if f.is_applying() { return .None }
+    let ctrl = (mods & terminal.MOD_CTRL) != 0
+    let shift = (mods & terminal.MOD_SHIFT) != 0
+    let is_plain = (mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)) == 0
+    if f.step is .Description { return f.on_description_key(code, mods) }
+    if code == terminal.KEY_ESCAPE { return f.leave() }
+    if f.is_loading { return .None }
+    if code == terminal.KEY_PAGE_UP || code == terminal.KEY_PAGE_DOWN {
+        if f.step is .Fields { f.scroll_by(if code == terminal.KEY_PAGE_UP { -5 } else { 5 }) }
+        return .None
+    }
+    if code == terminal.KEY_ENTER {
+        if !is_plain { return .None }
+        return if f.step is .Fields { f.open_field() } else { f.choose() }
+    }
+    if code == terminal.KEY_DOWN || (code == terminal.KEY_TAB && !shift) || (ctrl && code == 'n') {
+        f.go_by(1)
+        return .None
+    }
+    if code == terminal.KEY_UP || code == terminal.KEY_TAB || (ctrl && code == 'p') {
+        f.go_by(-1)
+        return .None
+    }
+    if f.search is .Some(field) {
+        let next = field.clone()
+        let before = next.text()
+        let _ = next.key(code, mods)
+        let is_same = next.text() == before
+        f.search = .Some(next)
+        return if is_same { .None } else { f.find() }
+    }
+    if !is_plain { return .None }
+    if code == 'j' { f.go_by(1) }
+    if code == 'k' { f.go_by(-1) }
+    if code == '/' && f.step is .Destination { f.search = .Some(jjevolved.ui.Field.line("")) }
+    if code == 'p' && f.step is .Fields { return f.prepare() }
+    .None
+}
+
+/// Scrolls the review.
+pub fn SquashForm.scroll_by(mut f: SquashForm, rows: i64) { if f.state is .Ready { .. } { f.review.scroll_by(rows) } }
+
+priv fn SquashForm.on_description_key(mut f: SquashForm, code: u32, mods: u8) -> FormAction {
+    let is_ctrl = mods == terminal.MOD_CTRL
+    if code == terminal.KEY_ESCAPE {
+        let has_new_text = f.is_outdated() && !f.editor.is_changed()
+        if f.editor.is_changed_since(f.description) && !has_new_text && !f.discards {
+            f.discards = true
+            f.say("Unsaved changes. Esc again discards, ^S keeps them.", true)
+            return .None
+        }
+        return f.leave()
+    }
+    if is_ctrl && code == 's' {
+        f.description = if f.editor.is_changed() { .Some(f.editor.value()) } else { .None }
+        f.seen = f.destination.clone()
+        return f.settle_field()
+    }
+    if is_ctrl && code == 'd' {
+        f.description = .None
+        return f.settle_field()
+    }
+    f.keep_editing()
+    let _ = f.editor.on_key(code, mods)
+    .None
+}
+
+/// Takes back the question that Esc asked.
+priv fn SquashForm.keep_editing(mut f: SquashForm) {
+    if !f.discards { return }
+    f.discards = false
+    f.say(f.note.clone(), false)
+}
+
+/// Whether the text differs from what the form has: `kept`, or the destination's when that is None.
+priv fn Editor.is_changed_since(e: Editor, kept: Option<str>) -> bool {
+    if kept is .Some(text) { e.value() != text } else { e.is_changed() }
+}
+
+/// Esc: out of the search, then out of the list, then out of the form.
+priv fn SquashForm.leave(mut f: SquashForm) -> FormAction {
+    if f.search.is_some() {
+        f.search = .None
+        f.request += 1
+        f.is_resolving = false
+        f.accepts = false
+        f.matches = f.candidates.clone()
+        f.row = 0
+        f.say(counted(f.matches.len()), f.matches.is_empty())
+        return .None
+    }
+    if f.step is .Fields { return .Close }
+    f.to_fields()
+    let is_ready = f.state is .Ready { .. }
+    f.say(if is_ready { "Preview ready. Review it, then select Apply." } else { "" }, false)
+    .None
+}
+
+priv fn SquashForm.to_fields(mut f: SquashForm) {
+    f.step = .Fields
+    f.search = .None
+    f.is_resolving = false
+    f.accepts = false
+    f.discards = false
+}
+
+/// Back to the fields with something new chosen.
+priv fn SquashForm.settle_field(mut f: SquashForm) -> FormAction {
+    f.to_fields()
+    f.prepare()
+}
+
+/// The rows of the list that has the keys.
+priv fn SquashForm.count(f: SquashForm) -> u64 {
+    match f.step {
+        .Destination => f.matches.len()
+        .Files => f.changed.len() + 2
+        _ => FORM_FIELDS
+    }
+}
+
+/// The fields go round; the lists stop at their ends.
+priv fn SquashForm.go_by(mut f: SquashForm, by: i64) {
+    let n = f.count()
+    if n == 0 { return }
+    if f.step is .Fields {
+        f.field = if by > 0 { (f.field + 1) % n } else { (f.field + n - 1) % n }
+    } else if by > 0 {
+        f.row = std.num.min(f.row + 1, n - 1)
+    } else {
+        f.row = f.row.saturating_sub(1)
+    }
+}
+
+priv fn SquashForm.load(mut f: SquashForm, message: str) -> u64 {
+    // A review being prepared would answer to an older request: it has to be asked for again.
+    if f.state is .Preparing { f.state = .Missing }
+    f.request += 1
+    f.is_loading = true
+    f.say(message, false)
+    f.request
+}
+
+priv fn SquashForm.open_field(mut f: SquashForm) -> FormAction {
+    match f.field {
+        0 => .LoadDestinations { request: f.load("Loading destinations…") }
+        1 => .LoadFiles { request: f.load("Loading files…"), source: f.source.commit_id.clone() }
+        2 => {
+            let .Some(d) = f.destination else {
+                f.say("Choose a destination first: the description to edit is its own.", true)
+                return .None
+            }
+            let e = Editor.new(jjevolved.model.stored_description(d))
+            f.note = ""
+            if f.is_outdated() { f.note = "Changed elsewhere, so the new text came up. ^- brings yours back, ^S keeps what is shown." }
+            if e.drops() { f.note = "${f.note}${if f.note.is_empty() { "" } else { " " }}$DROPS_NOTE" }
+            if f.description is .Some(text) { if f.is_outdated() { e.keep_behind(text) } else { e.replace(text) } }
+            e.width_method = f.width_method
+            e.resize(f.width, f.below())
+            f.editor = move e
+            f.step = .Description
+            f.say(f.note.clone(), false)
+            .None
+        }
+        _ => f.submit()
+    }
+}
+
+/// Applies only what is on screen as a finished review.
+priv fn SquashForm.submit(mut f: SquashForm) -> FormAction {
+    let ready: Option<jjevolved.model.PreparedMutation> = if f.state is .Ready { prepared } { .Some(prepared.clone()) } else { .None }
+    let .Some(prepared) = ready else { return if f.state is .Preparing { .None } else { f.prepare() } }
+    if f.below() == 0 || f.width == 0 {
+        f.say("There is no room to show the preview. Make the terminal taller, then apply.", true)
+        return .None
+    }
+    f.state = .Applying
+    f.say("Applying squash…", false)
+    .Apply { prepared }
+}
+
+priv fn SquashForm.prepare(mut f: SquashForm) -> FormAction {
+    f.request += 1
+    f.state = .Missing
+    if f.is_rewritten {
+        f.say(CHOOSE_FILES, true)
+        return .None
+    }
+    let .Some(squash) = f.squash() else {
+        f.say("Choose a destination first.", false)
+        return .None
+    }
+    if f.is_outdated() {
+        f.say(CHANGED_ELSEWHERE, true)
+        return .None
+    }
+    f.state = .Preparing
+    f.say("Preparing preview…", false)
+    .Prepare { request: f.request, squash }
+}
+
+/// The squash as the fields have it, once there is a destination.
+fn SquashForm.squash(f: SquashForm) -> Option<jjevolved.model.Squash> {
+    let .Some(d) = f.destination else { return .None }
+    .Some(jjevolved.model.Squash { revision: f.source.clone(), destination: d.clone(), files: f.files.clone(), description: f.new_description(d) })
+}
+
+/// The description to write, or None to keep what jj has stored. The text shown is cleaned, so text that is the same as
+/// the destination's must never be written back over it, whether it was left alone, put back or typed anew.
+priv fn SquashForm.new_description(f: SquashForm, destination: jjevolved.model.Revision) -> Option<str> {
+    let .Some(text) = f.description else { return .None }
+    if text == shown_description(jjevolved.model.stored_description(destination)) { .None } else { .Some(text.clone()) }
+}
+
+/// Enter in a list.
+priv fn SquashForm.choose(mut f: SquashForm) -> FormAction {
+    if f.step is .Destination {
+        // Before jj has answered, Enter would take the first text match and not what the search names.
+        if f.is_resolving {
+            f.accepts = true
+            return .None
+        }
+        if f.row >= f.matches.len() { return .None }
+        f.destination = .Some(f.matches[f.row].clone())
+        return f.settle_field()
+    }
+    if f.row >= 2 {
+        let i = f.row - 2
+        if i < f.marked.len() { f.marked[i] = !f.marked[i] }
+        f.say("", false)
+        return .None
+    }
+    let chosen: Vec<str> = []
+    if f.row == 1 {
+        for i in 0..f.changed.len() { if f.marked[i] { chosen.push(f.changed[i].path.clone()) } }
+        if chosen.is_empty() {
+            f.say("Select a file or choose Use all files.", true)
+            return .None
+        }
+    }
+    f.files = chosen
+    f.is_rewritten = false
+    f.settle_field()
+}
+
+priv fn SquashForm.query(f: SquashForm) -> str { if f.search is .Some(field) { field.text().trim().clone() } else { "" } }
+
+/// Searches again after the text changed.
+priv fn SquashForm.find(mut f: SquashForm) -> FormAction {
+    let .Some(field) = f.search else { return .None }
+    let typed = field.text()
+    f.matches = if typed.is_empty() { f.candidates.clone() } else { jjevolved.revisions.matching(f.candidates, f.bookmarks, typed, []) }
+    f.row = 0
+    f.accepts = false
+    f.request += 1
+    let query = f.query()
+    f.is_resolving = !query.is_empty()
+    if f.is_resolving && f.matches.is_empty() {
+        f.say("No text matches. Checking it as a revset…", false)
+    } else {
+        f.say(counted(f.matches.len()), f.matches.is_empty())
+    }
+    if f.is_resolving { .Resolve { request: f.request, query } } else { .None }
+}
+
+priv fn counted(count: u64) -> str {
+    if count == 0 { NO_DESTINATIONS.clone() } else if count == 1 { "1 destination" } else { "$count destinations" }
+}
+
+/// A revision on one line.
+priv fn revision_line(r: jjevolved.model.Revision) -> str {
+    let end = r.description.find("\n") ?? r.description.len()
+    let title = jjevolved.preview.clean(r.description[0..end].clone())
+    "${jjevolved.model.short_change_id(r)} ${if title.is_empty() { "(no description)" } else { title }}"
+}
+
+priv fn SquashForm.labels(f: SquashForm) -> Vec<str> {
+    let destination = if f.destination is .Some(d) { revision_line(d) } else { "Choose a revision" }
+    let files = if f.files.is_empty() { "All changed files" } else { "${f.files.len()} selected${if f.is_rewritten { ", choose again" } else { "" }}" }
+    // As it will be written: the same rule as for the squash itself.
+    let written: Option<str> = if f.destination is .Some(d) { f.new_description(d) } else { f.description.clone() }
+    let description: str = "Keep destination description"
+    if written is .Some(text) {
+        let lines: Vec<str> = []
+        for line in text.split("\n") { lines.push(line.clone()) }
+        description = if text.is_empty() { "(empty)" } else { jjevolved.preview.clean(lines[0]) }
+        let hidden = jjevolved.preview.undrawn(text, f.width_method).len()
+        if hidden > 0 { description.push(" ($hidden invisible)") }
+        if lines.len() == 2 { description.push(" (1 more line)") }
+        if lines.len() > 2 { description.push(" (${lines.len() - 1} more lines)") }
+    }
+    ["Destination: $destination", "Files: $files", "Description: $description", "Apply squash"]
+}
+
+priv fn form_key(keys: str, label: str) -> jjevolved.ui.Shortcut { jjevolved.ui.Shortcut { keys: keys.clone(), label: label.clone() } }
+
+/// The footer.
+pub fn SquashForm.shortcuts(f: SquashForm) -> jjevolved.ui.ShortcutLine {
+    if f.search.is_some() {
+        return jjevolved.ui.ShortcutLine { left: [form_key("^N/^P", "choose"), form_key("Enter", "select")], right: [form_key("Esc", "clear")] }
+    }
+    match f.step {
+        .Fields => jjevolved.ui.ShortcutLine {
+            left: [form_key("j/k", "move"), form_key("Enter", "edit/apply"), form_key("p", "preview"), form_key("PgDn/PgUp", "scroll preview")], right: [form_key("Esc", "close")]
+        }
+        .Destination => jjevolved.ui.ShortcutLine {
+            left: [form_key("j/k", "choose"), form_key("Enter", "select"), form_key("/", "search all destinations")], right: [form_key("Esc", "back")]
+        }
+        .Files => jjevolved.ui.ShortcutLine { left: [form_key("j/k", "choose"), form_key("Enter", "select")], right: [form_key("Esc", "back to form")] }
+        .Description => jjevolved.ui.ShortcutLine { left: [form_key("^S", "keep text"), form_key("^D", "keep destination text")], right: [form_key("Esc", "back")] }
+    }
+}
+
+/// Draws the form. It fills `width` x `height`.
+pub fn SquashForm.draw<Msg>(f: SquashForm, mut v: tui.View<Msg>, theme: jjevolved.ui.Theme) {
+    if f.width == 0 || f.height == 0 { return }
+    v.col(tui.Box.fixed(f.width, f.height)) { mut v =>
+        let has_fields = f.step is .Fields || f.step is .Description
+        if has_fields {
+            // Too low for all of them, the selected one stays in view.
+            draw_choices(mut v, f.labels(), f.field, f.step is .Fields, theme, f.width, std.num.min(f.height, 4))
+            if f.height > 4 { form_line(mut v, "", theme.muted, theme.panel, f.width) }
+            if f.below() == 0 { return }
+            if f.step is .Description {
+                f.editor.draw(mut v, theme)
+            } else if f.state is .Ready { .. } {
+                f.review.draw(mut v, theme)
+            } else {
+                let text = if f.state is .Preparing { "Preparing tree comparison…" } else if f.destination.is_some() { "" } else { "Choose a destination to preview the result." }
+                form_line(mut v, ui.tokens.fit(text, f.width.to_u64(), ui.tokens.Cut.Right), theme.muted, theme.panel, f.width)
+            }
+            return
+        }
+        let height = f.height
+        if f.search is .Some(field) {
+            v.row(tui.Box.fixed(f.width, 1)) { mut v =>
+                v.text("/ ", width: .fixed(std.num.min(f.width, 2)), height: .fixed(1), foreground: theme.accent)
+                if f.width > 2 {
+                    field.draw(mut v, "destination-search", theme, f.width - 2, 1, "Search text, bookmarks, tags, IDs, or type a revset")
+                }
+            }
+            height -= 1
+        }
+        draw_choices(mut v, f.rows(height.to_u64()), f.row - f.first_row(height.to_u64()), true, theme, f.width, height)
+    }
+}
+
+/// The first row shown of a list, which keeps the selected one in the middle.
+priv fn SquashForm.first_row(f: SquashForm, height: u64) -> u64 {
+    std.num.min(f.row.saturating_sub(height / 2), f.count().saturating_sub(height))
+}
+
+/// The rows shown of the destinations or files.
+priv fn SquashForm.rows(f: SquashForm, height: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let first = f.first_row(height)
+    for i in first..std.num.min(f.count(), first + height) {
+        if f.step is .Destination {
+            out.push(revision_line(f.matches[i]))
+        } else if i == 0 {
+            out.push("Use all files")
+        } else if i == 1 {
+            let n: u64 = 0
+            for m in f.marked { if m { n += 1 } }
+            out.push(if n == 1 { "Use 1 selected file" } else { "Use $n selected files" })
+        } else {
+            out.push("${if f.marked[i - 2] { "[x]" } else { "[ ]" }} ${jjevolved.repository.shown_path(f.changed[i - 2].path)}")
+        }
+    }
+    out
+}
+
+/// One-line rows, with the selected one marked as in a menu.
+priv fn draw_choices<Msg>(
+    mut v: tui.View<Msg>, rows: Vec<str>, at: u64, is_active: bool, theme: jjevolved.ui.Theme, width: u16, height: u16,
+) {
+    let h = height.to_u64()
+    let first = if at >= h { at + 1 - h } else { 0 }
+    for i in first..std.num.min(rows.len(), first + h) {
+        let is_selected = i == at
+        let has_band = is_selected && is_active
+        let line = " ${if is_selected { "▶" } else { " " }} ${ui.tokens.fit(rows[i], width.to_u64().saturating_sub(3), ui.tokens.Cut.Right)}"
+        form_line(mut v, line, if has_band { theme.menu_text } else { theme.text }, if has_band { theme.menu } else { theme.panel }, width)
+    }
+}
+
+priv fn form_line<Msg>(mut v: tui.View<Msg>, text: str, color: tui.Color, back: tui.Color, width: u16) {
+    v.text(text, width: .fixed(width), height: .fixed(1), foreground: color, background: back)
+}

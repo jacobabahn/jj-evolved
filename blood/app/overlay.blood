@@ -1,0 +1,154 @@
+/// The box over the dimmed panes, and the review inside it.
+namespace jjevolved.app
+
+/// The most rows a message has above what the review scrolls.
+const MESSAGE_ROWS: u64 = 2
+
+/// How tall a box is, its border included. It is never taller than the screen.
+@derive(Copy)
+enum OverlayHeight { Percent { of: u64 }, Rows { rows: u16 } }
+
+/// Of the boxes that show long text.
+const TALL: OverlayHeight = OverlayHeight.Percent { of: 84 }
+
+/// The size of a box: the full width below 120 columns, else with side margins.
+fn overlay_size(s: State, height: OverlayHeight = TALL) -> (u16, u16) {
+    let cols = s.cols.to_u64()
+    let margin = if cols < 120 { 0 } else { (cols * 8 + 50) / 100 }
+    let rows = match height {
+        .Percent { of } => (s.rows.to_u64() * of + 50) / 100
+        .Rows { rows } => std.num.min(rows, s.rows).to_u64()
+    }
+    ((cols - 2 * margin).to_u16(), std.num.max(1, rows).to_u16())
+}
+
+/// How much darker the screen behind a box gets, of 255. The original draws it at 35%.
+priv const BEHIND: u8 = 166
+
+/// Draws a titled box over the dimmed screen, and `body` inside its border.
+@inline
+fn draw_overlay(
+    s: State, mut v: tui.View<Msg>, key: str, title: str, tall: OverlayHeight = TALL, body: (mut tui.View<Msg>) -> (),
+) {
+    let (width, height) = overlay_size(s, tall)
+    let accent = s.theme.accent
+    v.overlay(key, width: .fixed(width), height: .fixed(height), background: s.theme.panel, border: .Single, border_color: accent, backdrop_alpha: BEHIND) { mut v =>
+        body(mut v)
+    }
+    // The shortcuts are the box's own, so they stay bright.
+    if s.rows > 5 {
+        v.overlay(
+            "$key-shortcuts", width: .fixed(s.cols), height: .fixed(s.footer_rows()), anchor: .Absolute
+            offset_x: 0, offset_y: (s.rows - s.footer_rows()).to_i16(), background: s.theme.bg, backdrop: false, trap_focus: false,
+        ) { mut v => jjevolved.ui.draw_shortcuts(mut v, draw_shortcut_lines(s), s.theme, s.cols) }
+    }
+    // tui's boxes have no titles, so this one lies over the border.
+    if width < 7 { return }
+    let shown = "─ ${ui.tokens.fit(title, width.to_u64() - 6, ui.tokens.Cut.Right)} ─"
+    let cols = ui.tokens.str_width_with(shown, v.width_method)
+    v.overlay(
+        "$key-title", width: .fixed(cols.to_u16()), height: .fixed(1), anchor: .Absolute
+        offset_x: ((s.cols - width) / 2 + 1).to_i16(), offset_y: ((s.rows - height) / 2).to_i16()
+        background: s.theme.panel, backdrop: false, trap_focus: false,
+    ) { mut v => v.text(shown, height: .fixed(1), foreground: accent) }
+}
+
+/// `text` in lines of at most `cols` columns, broken between words.
+fn overlay_wrap(text: str, cols: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let line = ui.tokens.wrap_break(text, at, text.len(), std.num.max(1, cols))
+        out.push(text[at..line.end].clone())
+        at = line.next
+    }
+    out
+}
+
+/// A message in at most two lines. A longer one ends with "…".
+fn message_lines(message: str, cols: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in message.trim_end().split("\n") {
+        for part in overlay_wrap(jjevolved.ui.clean(line), cols) { out.push(part.clone()) }
+        if out.len() > MESSAGE_ROWS { break }
+    }
+    if out.len() > MESSAGE_ROWS {
+        out.truncate(MESSAGE_ROWS)
+        let last = MESSAGE_ROWS - 1
+        out[last] = ui.tokens.fit("${out[last]}…", cols, ui.tokens.Cut.Right)
+    }
+    out
+}
+
+/// The rows of a message in a box: none, or as many as the longest takes, so that what is below doesn't move with it.
+fn draw_message(mut v: tui.View<Msg>, lines: Vec<str>, color: tui.Color, width: u16) {
+    if lines.is_empty() { return }
+    for i in 0..MESSAGE_ROWS {
+        let line: str = if i < lines.len() { lines[i].clone() } else { "" }
+        v.text(line, width: .fixed(width), height: .fixed(1), foreground: color)
+    }
+}
+
+priv fn review_title(action: jjevolved.model.Mutation) -> str {
+    let what = match action {
+        .Undo { .. } => "Undo preview"
+        .Describe { .. } => "Describe preview"
+        .New { .. } => "New preview"
+        .Edit { .. } => "Edit preview"
+        .Abandon { .. } => "Abandon preview"
+        .Squash { .. } => "Squash preview"
+        .Rebase { rebase } => match rebase.target {
+            .Onto => "Rebase preview"
+            .Before => "Rebase preview · insert before"
+            .After => "Rebase preview · insert after"
+            .Between => "Rebase preview · between two revisions"
+        }
+        .BookmarkCreate { .. } => "Bookmark create preview"
+        .BookmarkMove { .. } => "Bookmark move preview"
+        .BookmarkRename { .. } => "Bookmark rename preview"
+        .BookmarkDelete { .. } => "Bookmark delete preview"
+        .Track { .. } => "Bookmark track preview"
+        .Untrack { .. } => "Bookmark untrack preview"
+        .Fetch { .. } => "Git fetch preview"
+        .FetchAll { .. } => "Git fetch all preview"
+        .Push { .. } => "Git push preview"
+        .Publish { .. } => "Git publish preview"
+    }
+    "Review before applying · $what"
+}
+
+fn draw_source_lines(mut v: tui.View<Msg>, r: jjevolved.model.Revision, descendants: bool, theme: jjevolved.ui.Theme, width: u16) {
+    let commit = r.commit_id[0..std.num.min(12, r.commit_id.len())].clone()
+    let first = "Source ${jjevolved.model.short_change_id(r)} / $commit"
+    let second = if descendants { "● source and descendants will rebase; scroll for full list" } else {
+        let line = draw_first_line(r.description)
+        if line.is_empty() { "(no description)" } else { move line }
+    }
+    let prefixes: Vec<jjevolved.model.ChangePrefix> = [jjevolved.model.ChangePrefix { change_id: r.change_id.clone(), prefix: r.change_prefix.clone() }]
+    jjevolved.preview.draw_jj_line(mut v, first, false, prefixes, theme, width)
+    jjevolved.preview.draw_jj_line(mut v, second, false, prefixes, theme, width)
+}
+
+/// Draws the review over the rest of the screen. Its rows above `review_view` are those `State.review_heading_rows`
+/// counts, and a blank one.
+fn draw_review(s: State, mut v: tui.View<Msg>, review: Review) {
+    let (outer, _) = overlay_size(s)
+    let width = if outer > 2 { outer - 2 } else { 1 }
+    let theme = s.theme
+    draw_overlay(s, mut v, "review", review_title(review.action)) { mut v =>
+        if review.action is .Rebase { rebase } { draw_source_lines(mut v, rebase.revision, rebase.descendants, theme, width) }
+        if review.action is .Squash { squash } { draw_source_lines(mut v, squash.revision, false, theme, width) }
+        if review.action is .Edit { revision } { draw_source_lines(mut v, revision, false, theme, width) }
+        if review.action is .Abandon { revision } { draw_source_lines(mut v, revision, false, theme, width) }
+        if !review.message.is_empty() {
+            let lines = message_lines(review.message, width.to_u64())
+            let color = if review.is_error { theme.conflict } else { theme.muted }
+            for i in 0..MESSAGE_ROWS {
+                let line: str = if i < lines.len() { lines[i].clone() } else { "" }
+                v.text(line, width: .fixed(width), height: .fixed(1), foreground: color)
+            }
+        }
+        v.spacer(.Fill, .fixed(1))
+        s.review_view.draw(mut v, theme)
+    }
+}

@@ -1,0 +1,42 @@
+namespace jjevolved.repository
+
+/// `value` without the control characters a terminal would act on. Tabs and newlines stay.
+pub fn terminal_text(value: str) -> str {
+    let bytes: [u8] = value
+    let n = bytes.len()
+    let i: u64 = 0
+    while i < n && !removed_at(bytes, i) {
+        i += 1
+    }
+    if i == n {
+        return value.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    out.push_bytes(bytes[0..i])
+    let start: u64 = i
+    while i < n {
+        if removed_at(bytes, i) {
+            out.push_bytes(bytes[start..i])
+            if bytes[i] == 0xC2 && i + 1 < n && bytes[i + 1] >= 0x80 && bytes[i + 1] <= 0x9F {
+                i += 2
+            } else {
+                i += 1
+            }
+            start = i
+        } else {
+            i += 1
+        }
+    }
+    out.push_bytes(bytes[start..n])
+    out.into_str_lossy()
+}
+
+/// Whether a whole code point starts at `i` that [[terminal_text]] removes.
+@inline
+priv fn removed_at(bytes: [u8], i: u64) -> bool {
+    let b = bytes[i]
+    if b <= 0x08 || (b >= 0x0B && b <= 0x1F) || b == 0x7F {
+        return true
+    }
+    b == 0xC2 && i + 1 < bytes.len() && bytes[i + 1] >= 0x80 && bytes[i + 1] <= 0x9F
+}

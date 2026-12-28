@@ -1,0 +1,94 @@
+namespace jjevolved.app
+
+priv fn nt_remote(name: str) -> jjevolved.model.Remote { jjevolved.model.Remote { name: name.clone(), url: "/remotes/$name" } }
+
+/// A write of `action` that has started, with nothing else asked for.
+priv fn nt_running(action: jjevolved.model.Mutation) -> State {
+    let s = mt_ready("a b w")
+    s.effects.clear()
+    s.apply_now(action, "Preparing…")
+    let request = s.request
+    s.on_reply(.Prepared { request, prepared: mt_plan(action) }, 0)
+    assert s.is_busy && s.work == Work.Write
+    s.effects.clear()
+    s
+}
+
+priv fn nt_count(s: State) -> str {
+    let writes: u64 = 0
+    let cancels: u64 = 0
+    let others: u64 = 0
+    for e in s.effects { match e { .Write { .. } => writes += 1, .Cancel => cancels += 1, _ => others += 1 } }
+    "$writes $cancels $others"
+}
+
+test "network: Escape asks a fetch to stop once, whatever is on screen, and never a local write" {
+    let s = nt_running(.FetchAll { remotes: [nt_remote("origin"), nt_remote("other")] })
+    assert s.message == "Fetching from origin, other…" && s.is_network_busy()
+    mt_key(mut s, '?')
+    s.effects.clear()
+    for _ in 0..3 { mt_key(mut s, terminal.KEY_ESCAPE) }
+    assert nt_count(s) == "0 1 0" && s.message == "Cancelling…" && s.is_busy
+    // Its end is still waited for, and the history is read again.
+    s.effects.clear()
+    s.on_reply(.Written { failure: .Some(.Unknown { message: "Cancelled." }) }, SECOND)
+    assert mt_asked(mut s) == "load 200" && s.message == "The result is unknown: Cancelled." && s.is_error && !s.is_cancelling
+    let local = nt_running(.BookmarkDelete { name: "x", remotes: [], push: false })
+    mt_key(mut local, terminal.KEY_ESCAPE)
+    assert !local.is_network_busy() && nt_count(local) == "0 0 0"
+}
+
+test "network: nothing looks at the working copy while a fetch or push runs" {
+    let s = nt_running(.Push { remote: "origin", name: "x" })
+    assert s.message == "Pushing x to origin…"
+    for i in 1..20u64 {
+        s.on_tick(i * 30 * SECOND)
+        mt_focus(mut s, i * 30 * SECOND)
+        for code: u32 in "wDuneaSrl @[]".chars() { mt_key(mut s, code, i * 30 * SECOND) }
+        mt_ctrl(mut s, 'r', i * 30 * SECOND)
+        mt_ctrl(mut s, 'l', i * 30 * SECOND)
+    }
+    for e in s.effects { assert e is .Run(.Diff { .. }) }
+    assert s.is_busy && s.work == Work.Write
+}
+
+test "network: an action with a caution stops for a review and is applied only from there" {
+    let s = mt_ready("a b w")
+    s.effects.clear()
+    let push: jjevolved.model.Mutation = .Push { remote: "origin", name: "x" }
+    s.apply_now(push, "Preparing…")
+    s.effects.clear()
+    let prepared = mt_plan(push)
+    prepared.caution = .Some("It deletes the bookmark.")
+    let request = s.request
+    s.on_reply(.Prepared { request, prepared }, 0)
+    assert mt_mode(s) == "review" && !s.is_busy && nt_count(s) == "0 0 0"
+    mt_enter(mut s, 2 * SECOND)
+    assert nt_count(s) == "1 0 0" && s.is_network_busy()
+}
+
+test "network: the report is said after the refresh" {
+    let s = nt_running(.Fetch { remote: "origin" })
+    s.on_reply(.Written { failure: .None, applied: jjevolved.model.Applied { report: "Fetched origin\n2 bookmarks changed" } }, SECOND)
+    assert s.message == "Refreshing…"
+    mt_loaded(mut s, "a b w", "op-2", SECOND)
+    assert s.message == "Fetched origin, 2 bookmarks changed." && !s.is_error && !s.is_message_held
+}
+
+test "network: an edit kept in another commit is selected, shown in full and stays until a key" {
+    let s = nt_running(.Fetch { remote: "origin" })
+    let report = "Fetched origin\nAn edit made during the fetch was kept, but is not in the folder now. Run jj edit ca."
+    s.on_reply(.Written { failure: .None, applied: jjevolved.model.Applied { report, kept_edit: .Some("ca") } }, SECOND)
+    mt_loaded(mut s, "a b w", "op-2", SECOND)
+    assert mt_selected(s) == "ca" && s.is_message_held && s.message.starts_with("Fetched origin, An edit made")
+    assert s.aside == Aside.Report && s.preview.diff.text.contains("Run jj edit ca.")
+    // A refresh by itself doesn't take it away.
+    s.on_tick(60 * SECOND)
+    mt_loaded(mut s, "a b w", "op-3", 60 * SECOND)
+    assert s.is_message_held && s.preview.diff.text.contains("Run jj edit ca.")
+    mt_key(mut s, terminal.KEY_ESCAPE, 61 * SECOND)
+    assert !s.is_message_held && s.preview_title == "Change preview"
+    // It can still be read.
+    mt_ctrl(mut s, 'e', 62 * SECOND)
+    assert s.preview.diff.text.contains("Run jj edit ca.")
+}

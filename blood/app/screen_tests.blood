@@ -1,0 +1,215 @@
+namespace jjevolved.app
+
+priv fn screen_revision(change: str, commit: str, description: str) -> jjevolved.model.Revision {
+    jjevolved.model.Revision {
+        commit_id: commit.clone(), change_id: change.clone(), change_prefix: change[0..2].clone(), description: description.clone()
+        author: "T", bookmarks: "", tags: "", parents: [], is_working_copy: false, has_conflict: false
+    }
+}
+
+/// Four revisions with the third selected; `main` is a wide one.
+priv fn screen_state(cols: u16, rows: u16) -> State {
+    let s = State.new("/tmp/repo", cols, rows, 0)
+    s.operation = "op-1"
+    s.revset = "all()"
+    s.message = "Ready."
+    let revisions: Vec<jjevolved.model.Revision> = [
+        screen_revision("kypoukttaaaa", "6166c60f32cd0000", "change number 5")
+        screen_revision("yqpuppmrtvss", "2074d42820231111", "change number 4\nmore")
+        screen_revision("tmuztwstytru", "cdba843583832222", "change number 3")
+        screen_revision("nnposnrsnxmu", "6d32e02a9f833333", "second 日本語 wide description that is quite long")
+    ]
+    let graph: Vec<jjevolved.model.GraphRow> = []
+    for rev in 0..revisions.len() {
+        graph.push(.Revision { rev, prefix: "○  " })
+        graph.push(.Description { rev, prefix: "│  " })
+    }
+    s.graph.set_content(jjevolved.model.Snapshot { root: "/tmp/repo", revisions, graph, has_more: true }, 8)
+    s.graph.select(2, 8)
+    s
+}
+
+priv fn screen_choice(s: State) -> Choice {
+    let all = s.graph.snapshot.revisions.clone()
+    Choice { source: all[1].clone(), scope: [all[1].clone(), all[0].clone()] }
+}
+
+priv fn screen_choose(cols: u16, rows: u16, descendants: bool, target: jjevolved.model.RebaseTarget, is_second: bool) -> State {
+    let s = screen_state(cols, rows)
+    let c = screen_choice(s)
+    c.descendants = descendants
+    c.target = target
+    c.is_second = is_second
+    if is_second { c.after = .Some(s.graph.snapshot.revisions[3].clone()) }
+    s.choose(c)
+    s
+}
+
+priv fn screen_review(cols: u16, rows: u16, descendants: bool, target: jjevolved.model.RebaseTarget) -> State {
+    let s = screen_choose(cols, rows, descendants, target, false)
+    let all = s.graph.snapshot.revisions.clone()
+    let rebase = jjevolved.model.Rebase { revision: all[1].clone(), destination: all[3].clone(), descendants, target }
+    s.begin(.Prepare)
+    s.on_prepared(jjevolved.model.PreparedMutation {
+        action: .Rebase { rebase }, operation_id: "op-1", summary: "SUMMARY"
+        trees: .Some(jjevolved.model.TreeComparison {
+            before: "○  ● yqpuppmr\n│  change number 4", after: "○  tmuztwst\n│  change number 3"
+            before_prefixes: [], after_prefixes: [], new_conflicts: 0
+        })
+    }, 0)
+    s
+}
+
+priv fn screen_undo(cols: u16, rows: u16) -> State {
+    let s = screen_state(cols, rows)
+    s.begin(.Prepare)
+    s.on_prepared(jjevolved.model.PreparedMutation {
+        action: .Undo { operation: jjevolved.model.Operation { id: "57ca79600043", description: "new empty commit", time: "now", is_current: true } }
+        operation_id: "op-1", summary: "Undo this exact operation by applying its inverse:", trees: .None
+    }, 0)
+    s
+}
+
+priv fn screen_app(s: State) -> tui.TestApp<Msg> {
+    let app = tui.TestApp.new<Msg>(s.cols, s.rows)
+    app.rt.set_theme(s.theme.to_tui(.Truecolor))
+    let _ = app.draw { mut v => draw(s, mut v) }
+    move app
+}
+
+test "screen names what moves and where to while choosing" {
+    let app = screen_app(screen_choose(100, 24, false, .Onto, false))
+    assert app.row(2) == "Rebase from ● yqpuppmr → tmuztwst"
+    assert app.row(3) == "[ ] include descendants (2 changes) · target: onto"
+    assert app.row(4).starts_with("┌─ Rebase: choose destination ─")
+    assert app.row(5).starts_with("│   ○  kypouktt")
+    assert app.row(7).starts_with("│●  ○  yqpuppmr")
+    assert app.row(23).starts_with("j/k destination  Tab descendants  m target: onto  Enter preview  / search  ^L load more")
+    assert app.row(23).ends_with("  Esc cancel")
+
+    let before = screen_app(screen_choose(100, 24, true, .Before, false))
+    assert before.row(2) == "Rebase from ● yqpuppmr → insert before tmuztwst"
+    assert before.row(3) == "[x] include descendants (2 changes) · target: insert before"
+    assert before.row(5).starts_with("│●  ○  kypouktt")
+
+    let first = screen_app(screen_choose(100, 24, false, .Between, false))
+    assert first.row(2) == "Rebase from ● yqpuppmr → after tmuztwst, then choose one to go before"
+    assert first.row(4).starts_with("┌─ Rebase between: after ─")
+    assert first.row(23).contains("m target: between  Enter next")
+
+    let second = screen_app(screen_choose(100, 24, false, .Between, true))
+    assert second.row(2) == "Rebase from ● yqpuppmr → after nnposnrs, before tmuztwst"
+    assert second.row(3) == "[ ] include descendants (2 changes) · target: between two revisions"
+    assert second.row(23).contains("Enter preview") && second.row(23).ends_with("Esc back")
+}
+
+test "screen asks for a destination while the cursor is on what moves" {
+    let s = screen_choose(100, 24, false, .Onto, false)
+    s.graph.select(1, 8)
+    assert screen_app(s).row(2) == "Rebase from ● yqpuppmr → choose a destination"
+    // The descendant is a destination only while it stays behind.
+    s.graph.select(0, 8)
+    assert screen_app(s).row(2).ends_with("→ kypouktt")
+    let along = screen_choose(100, 24, true, .After, false)
+    along.graph.select(0, 8)
+    assert screen_app(along).row(2).ends_with("→ insert after (choose a revision)")
+    let none = screen_choose(100, 24, false, .Between, true)
+    none.graph.select(1, 8)
+    assert screen_app(none).row(2).ends_with("→ after nnposnrs, before (choose a revision)")
+}
+
+test "screen counts what moves outside the graph and cuts what doesn't fit" {
+    let s = screen_state(100, 24)
+    let c = screen_choice(s)
+    c.descendants = true
+    c.scope.push(screen_revision("zzzzyyyyxxxx", "ffff", "elsewhere"))
+    s.choose(c)
+    assert screen_app(s).row(3) == "[x] include descendants (3 changes) · 1 outside view · target: onto"
+    let narrow = screen_app(screen_choose(40, 12, false, .Between, false))
+    assert narrow.row(2) == "Rebase from ● yqpuppmr → after tmuztwst…"
+    assert narrow.row(3) == "[ ] include descendants (2 changes) · t…"
+    assert narrow.row(4).starts_with("┌─ Rebase between: aft… ─┬")
+    let title = screen_app(screen_choose(40, 12, false, .Onto, false))
+    assert title.row(4).starts_with("┌─ Rebase: choose dest… ─┬")
+}
+
+test "screen lays a rebase's review out as the original does" {
+    let app = screen_app(screen_review(100, 24, false, .Onto))
+    assert app.row(2).starts_with("┌─ Review before applying · Rebase preview ───")
+    assert app.row(3).starts_with("│Source yqpuppmr / 2074d4282023 ")
+    assert app.row(4).starts_with("│change number 4 ")
+    assert app.row(5).replace(" ", "") == "││"
+    assert app.row(6).starts_with("│┌─ Current tree ─")
+    assert app.row(20).replace(" ", "") == "││"
+    assert app.row(21).starts_with("└───")
+    // The screen behind is dimmed, and the shortcuts aren't.
+    for row in [0u64, 1, 22] { assert terminal.attr_has(terminal.cell_style(app.rt.grid, 0, row).attr, terminal.ATTR_DIM) }
+    for row in [2u64, 4, 23] { assert !terminal.attr_has(terminal.cell_style(app.rt.grid, 0, row).attr, terminal.ATTR_DIM) }
+    assert app.row(23).starts_with("Enter apply  p refresh preview  PgDn/PgUp scroll preview")
+    assert app.row(23).ends_with("Esc choose destination")
+
+    let along = screen_app(screen_review(100, 24, true, .Between))
+    assert along.row(2).starts_with("┌─ Review before applying · Rebase preview · between two revisions ─")
+    assert along.row(4).starts_with("│● source and descendants will rebase; scroll for full list ")
+    // From 120 columns on there are margins, and the panes show beside the box.
+    let wide = screen_app(screen_review(130, 24, false, .Before))
+    assert wide.row(2).starts_with("┌─ Rebase:┌─ Review before applying · Rebase preview · insert before ─")
+    assert terminal.cell_style(wide.rt.grid, 0, 5).fg.eq(jjevolved.ui.Theme.terminal().mode.to_term())
+}
+
+test "screen lays an undo's review out as the original does" {
+    let app = screen_app(screen_undo(100, 24))
+    assert app.row(2).starts_with("┌─ Review before applying · Undo preview ───")
+    assert app.row(3).replace(" ", "") == "││"
+    assert app.row(4).starts_with("│Undo this exact operation by applying its inverse: ")
+    assert app.row(23).ends_with("  Esc cancel")
+    let narrow = screen_app(screen_undo(40, 12))
+    assert narrow.row(1) == "┌─ Review before applying · Undo pre… ─┐"
+}
+
+test "screen shows a review's message in two rows above it" {
+    let s = screen_review(60, 24, false, .Onto)
+    s.report("Preview may be stale.", true)
+    let app = screen_app(s)
+    assert app.row(5).starts_with("│Preview may be stale. ")
+    assert terminal.cell_style(app.rt.grid, 1, 5).fg.eq(s.theme.conflict.to_term())
+    assert app.row(6).replace(" ", "") == "││" && app.row(7).replace(" ", "") == "││"
+    assert app.row(8).starts_with("│┌─ Current tree ─")
+    s.report("one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty twenty-one twenty-two", false)
+    let long = screen_app(s)
+    assert terminal.cell_style(long.rt.grid, 1, 5).fg.eq(s.theme.muted.to_term())
+    assert long.row(6).contains("…") && !long.row(7).contains("t")
+    assert long.row(8).starts_with("│┌─ Current tree ─")
+    s.report("one\ntwo\nthree", true)
+    let lines = screen_app(s)
+    assert lines.row(5).starts_with("│one ") && lines.row(6).starts_with("│two… ")
+    s.report("one\u{1b}[2Jtwo", true)
+    assert !screen_app(s).row(5).contains("\u{1b}")
+}
+
+test "screen keeps the shortcuts bright under a box" {
+    let s = screen_undo(100, 24)
+    let app = screen_app(s)
+    assert terminal.cell_style(app.rt.grid, 0, 23).fg.eq(s.theme.accent.to_term())
+    s.browse()
+    s.help = .Some(0)
+    let help = screen_app(s)
+    assert help.row(23).starts_with("j/k scroll") && help.row(23).ends_with("Esc/? close")
+    assert terminal.cell_style(help.rt.grid, 0, 23).fg.eq(s.theme.accent.to_term())
+}
+
+test "screen draws every mode at every small size" {
+    for rows in 1u16..14 {
+        for cols in [1u16, 2, 3, 5, 6, 7, 8, 13, 26, 27, 40, 61] {
+            assert screen_app(screen_choose(cols, rows, true, .Between, true)).rt.node_count() > 0
+            let review = screen_review(cols, rows, false, .Onto)
+            assert screen_app(review).rt.node_count() > 0
+            review.report("A message that needs more rows than there are 日本語", true)
+            assert screen_app(review).rt.node_count() > 0
+            assert screen_app(screen_undo(cols, rows)).rt.node_count() > 0
+            let help = screen_state(cols, rows)
+            help.help = .Some(3)
+            assert screen_app(help).rt.node_count() > 0
+        }
+    }
+}

@@ -1,0 +1,55 @@
+/// The types every part of the port shares.
+namespace jjevolved.model
+
+/// Why a jj command or its output could not be used. `message` is ready to show.
+pub struct JjError { pub message: str }
+
+pub struct Revision {
+    pub commit_id: str
+    pub change_id: str
+    /// The shortest unique prefix of `change_id`.
+    pub change_prefix: str
+    /// Cleaned for showing. Use `stored_description` to edit or compare it.
+    pub description: str
+    /// The description exactly as jj has it, when cleaning changed it.
+    pub raw_description: Option<str> = .None
+    pub author: str
+    pub bookmarks: str
+    pub tags: str
+    pub parents: Vec<str>
+    pub is_working_copy: bool
+    pub has_conflict: bool
+}
+
+/// One line of jj's graph. `rev` is an index into `Snapshot.revisions`; `prefix` is jj's graph drawing.
+pub enum GraphRow {
+    Revision { rev: u64, prefix: str },
+    Description { rev: u64, prefix: str },
+    Edge { text: str },
+}
+
+pub struct Snapshot {
+    pub root: str
+    pub revisions: Vec<Revision>
+    pub graph: Vec<GraphRow>
+    pub has_more: bool
+}
+
+/// The description exactly as jj has it.
+pub fn stored_description(r: Revision) -> str { r.raw_description.clone() ?? r.description.clone() }
+
+/// At least 8 characters of the change ID, and never less than its unique prefix.
+pub fn short_change_id(r: Revision) -> str {
+    let n = std.num.min(r.change_id.len(), std.num.max(8, r.change_prefix.len()))
+    r.change_id[0..n].clone()
+}
+
+test "a short change ID covers the unique prefix" {
+    let r = Revision {
+        commit_id: "", change_id: "klmnopqrstuv", change_prefix: "klmnopqrst", description: "", author: ""
+        bookmarks: "", tags: "", parents: [], is_working_copy: false, has_conflict: false
+    }
+    assert short_change_id(r) == "klmnopqrst"
+    r.change_prefix = "k"
+    assert short_change_id(r) == "klmnopqr"
+}

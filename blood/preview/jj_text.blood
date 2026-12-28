@@ -1,0 +1,227 @@
+/// Colours for the text jj and the reviews write: change IDs, commit IDs, bookmarks, conflicts and graph drawing.
+namespace jjevolved.preview
+
+/// The style of `start..end` of a line's cleaned text.
+@derive(Copy)
+pub struct Mark {
+    pub start: u64
+    pub end: u64
+    pub style: tui.Style
+}
+
+/// jj's conflict note at the end of a tree's row.
+const CONFLICT_TAIL: str = " ! conflict"
+
+/// Whether `line` is the first of a moving revision's two rows in a tree, so the next one is its description. A review's
+/// list also starts its lines with "●", but has a commit ID after the change ID.
+pub fn is_moving_row(line: str) -> bool {
+    let .Some(row) = graph_row(line) else { return false }
+    let head: view str = line[0..row.id]
+    let tail: view str = line[row.id_end..]
+    head.contains("●") && !tail.starts_with(" / ")
+}
+
+/// Adds the marks of one cleaned line, in order. `follows_moving` is what `is_moving_row` says of the line before it.
+pub fn mark_jj_line(
+    line: str, follows_moving: bool, prefixes: Vec<jjevolved.model.ChangePrefix>, theme: jjevolved.ui.Theme, mut marks: Vec<Mark>,
+) {
+    let len = line.len()
+    if graph_row(line) is .Some(row) {
+        mark_tree_row(line, row, prefixes, theme, mut marks)
+        return
+    }
+    if follows_moving {
+        let b: [u8] = line
+        marks.push(Mark { start: skip_graph(line, b, false), end: len, style: tui.Style { foreground: theme.accent } })
+        return
+    }
+    let quiet = tui.Style { foreground: theme.muted }
+    for label in ["Source ", "Squash from ", "Rebase from ", "Into ", "Change "] {
+        if !line.starts_with(label) { continue }
+        let id = if label == "Change " { skip_spaces(line, label.len()) } else { label.len() }
+        let end = id_end(line, id)
+        if end == id { break }
+        marks.push(Mark { start: 0, end: id, style: quiet })
+        mark_id(line, id, end, prefixes, theme, mut marks)
+        let hash = end + " / ".len()
+        let tail: view str = line[end..]
+        if !tail.starts_with(" / ") { return }
+        let hash_end = std.num.min(hex_end(line, hash, false), hash + 40)
+        if hash_end - hash < 12 { return }
+        marks.push(Mark { start: end, end: hash, style: quiet })
+        marks.push(Mark { start: hash, end: hash_end, style: tui.Style { foreground: theme.commit } })
+        return
+    }
+    for label in ["Commit ", "Parents "] {
+        if !line.starts_with(label) { continue }
+        let value = skip_spaces(line, label.len())
+        if value == len || hex_end(line, value, true) < len { return }
+        marks.push(Mark { start: 0, end: value, style: quiet })
+        marks.push(Mark { start: value, end: len, style: tui.Style { foreground: theme.commit } })
+        return
+    }
+    if line.starts_with("Bookmarks ") {
+        let value = skip_spaces(line, "Bookmarks ".len())
+        marks.push(Mark { start: 0, end: value, style: quiet })
+        marks.push(Mark { start: value, end: len, style: tui.Style { foreground: theme.bookmark } })
+        return
+    }
+    if line == "! conflict" || line == "Working copy  ! conflict" {
+        marks.push(Mark { start: len - "! conflict".len(), end: len, style: tui.Style { foreground: theme.conflict, bold: true } })
+    }
+}
+
+/// Adds `start..end` of `text` to the open rich text. `first` is the first of `marks` that may reach there, and moves on.
+pub fn marked_spans<Msg>(mut v: tui.View<Msg>, text: str, start: u64, end: u64, marks: Vec<Mark>, mut first: u64) {
+    let at = start
+    while first < marks.len() && marks[first].end <= start { first += 1 }
+    for k in first..marks.len() {
+        let m = marks[k]
+        if m.start >= end { break }
+        let from = std.num.max(m.start, at)
+        let to = std.num.min(m.end, end)
+        let plain: view str = text[at..from]
+        let marked: view str = text[from..to]
+        v.span(plain)
+        v.span(marked, m.style)
+        at = to
+    }
+    let rest: view str = text[at..end]
+    v.span(rest)
+}
+
+/// Draws one line of such text in one row. What doesn't fit gives way to a "…".
+pub fn draw_jj_line<Msg>(
+    mut v: tui.View<Msg>, line: str, follows_moving: bool, prefixes: Vec<jjevolved.model.ChangePrefix>, theme: jjevolved.ui.Theme, width: u16,
+) {
+    let text = clean(line)
+    let marks: Vec<Mark> = []
+    mark_jj_line(text, follows_moving, prefixes, theme, mut marks)
+    let rich = v.open_rich(width: .fixed(width), height: .fixed(1), foreground: theme.text)
+    let first = v.decl.spans.len()
+    let mark: u64 = 0
+    marked_spans(mut v, text, 0, text.len(), marks, mut mark)
+    jjevolved.ui.cut_spans(mut v, first, width)
+    v.end_rich(move rich)
+}
+
+/// Where a graph row's change ID is.
+@derive(Copy)
+priv struct GraphLine {
+    id: u64
+    id_end: u64
+}
+
+/// A line of graph drawing, perhaps none, and then at least 8 letters that can only be a change ID.
+priv fn graph_row(line: str) -> Option<GraphLine> {
+    let b: [u8] = line
+    let id = skip_graph(line, b, true)
+    let end = id_end(line, id)
+    if end - id < 8 || (end < b.len() && is_word(b[end].to_u32())) { return .None }
+    .Some(GraphLine { id, id_end: end })
+}
+
+/// The end of the graph drawing `line` starts with. `with_nodes` when it may hold a revision's own symbol.
+priv fn skip_graph(line: str, b: [u8], with_nodes: bool) -> u64 {
+    let at: u64 = 0
+    while at < b.len() {
+        let next = std.text.decode_char(line, at)
+        let c: u32 = next.c
+        let is_line = match c {
+            '\\' | '/' | '|' | ' ' | '~' => true
+            0x2502 | 0x2500 | 0x252c | 0x2534 | 0x251c | 0x2524 | 0x253c | 0x250c | 0x2510 | 0x2514 | 0x2518 => true
+            0x256d | 0x256e | 0x2570 | 0x256f | 0x2577 | 0x2575 | 0x2572 | 0x2571 => true
+            '@' | 0x25cb | 0x25c6 | 0x25cf | 0xd7 | 0x21b3 => with_nodes
+            _ => false
+        }
+        if !is_line { break }
+        at += next.len
+    }
+    at
+}
+
+priv fn skip_spaces(line: str, from: u64) -> u64 {
+    let b: [u8] = line
+    let at = from
+    while at < b.len() && b[at] == ' ' { at += 1 }
+    at
+}
+
+/// The end of the letters jj writes change IDs with.
+priv fn id_end(line: str, from: u64) -> u64 {
+    let b: [u8] = line
+    let at = from
+    while at < b.len() && b[at] >= 'k' && b[at] <= 'z' { at += 1 }
+    at
+}
+
+/// The end of a commit ID, or of a list of them.
+priv fn hex_end(line: str, from: u64, is_list: bool) -> u64 {
+    let b: [u8] = line
+    let at = from
+    while at < b.len() {
+        let c = b[at]
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (is_list && (c == ' ' || c == ','))) { break }
+        at += 1
+    }
+    at
+}
+
+priv fn mark_tree_row(line: str, row: GraphLine, prefixes: Vec<jjevolved.model.ChangePrefix>, theme: jjevolved.ui.Theme, mut marks: Vec<Mark>) {
+    let at: u64 = 0
+    while at < row.id {
+        let next = std.text.decode_char(line, at)
+        let c: u32 = next.c
+        let end = at + next.len
+        let style = match c {
+            '@' | 0x21b3 => tui.Style { foreground: theme.accent }
+            0x25cf => tui.Style { foreground: theme.accent, bold: true }
+            0x25c6 => tui.Style { foreground: theme.commit }
+            _ => tui.Style { foreground: theme.muted }
+        }
+        marks.push(Mark { start: at, end, style })
+        at = end
+    }
+    mark_id(line, row.id, row.id_end, prefixes, theme, mut marks)
+    let end = line.len()
+    let tail: view str = line[row.id_end..]
+    let body_end = if tail.ends_with(CONFLICT_TAIL) { end - CONFLICT_TAIL.len() } else { end }
+    let bookmarks = bookmarks_end(line, row.id_end, body_end)
+    if bookmarks > row.id_end {
+        marks.push(Mark { start: row.id_end, end: bookmarks, style: tui.Style { foreground: theme.bookmark } })
+    }
+    if body_end > bookmarks && is_moving_row(line) {
+        marks.push(Mark { start: bookmarks, end: body_end, style: tui.Style { foreground: theme.accent } })
+    }
+    if body_end < end { marks.push(Mark { start: body_end, end, style: tui.Style { foreground: theme.conflict, bold: true } }) }
+}
+
+/// The end of the " [name]"s from `from` on.
+priv fn bookmarks_end(line: str, from: u64, end: u64) -> u64 {
+    let b: [u8] = line
+    let at = from
+    while at + 3 < end && b[at] == ' ' && b[at + 1] == '[' && b[at + 2] != ']' {
+        let close = std.bytes.find_byte(b, at + 2, end, ']')
+        if close == end { break }
+        at = close + 1
+    }
+    at
+}
+
+/// Emphasises the change ID's unique prefix, when exactly one of the known IDs starts with `line[start..end]`.
+priv fn mark_id(line: str, start: u64, end: u64, prefixes: Vec<jjevolved.model.ChangePrefix>, theme: jjevolved.ui.Theme, mut marks: Vec<Mark>) {
+    let id: view str = line[start..end]
+    let found: u64 = 0
+    let size: u64 = 0
+    for p in prefixes {
+        if !p.change_id.starts_with(id) { continue }
+        found += 1
+        size = if id.starts_with(p.prefix) { p.prefix.len() } else { 0 }
+    }
+    if found != 1 || size == 0 {
+        marks.push(Mark { start, end, style: tui.Style { foreground: theme.change_id } })
+        return
+    }
+    marks.push(Mark { start, end: start + size, style: tui.Style { foreground: theme.change_id, bold: true } })
+    if start + size < end { marks.push(Mark { start: start + size, end, style: tui.Style { foreground: theme.muted } }) }
+}

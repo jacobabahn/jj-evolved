@@ -1,0 +1,246 @@
+namespace jjevolved.ui
+
+/// The two panes side by side in one frame with a shared divider.
+pub struct Panes {
+    pub width: u16
+    pub height: u16
+    pub left_title: str
+    pub right_title: str
+    pub is_right_shown: bool = true
+    pub is_right_focused: bool = false
+    /// Whether the left pane is where something is being chosen, such as a rebase's destination: its border then has the
+    /// mode colour.
+    pub is_choosing: bool = false
+}
+
+/// The columns inside the left pane's borders.
+pub fn Panes.left_width(p: Panes) -> u16 {
+    if p.width < 2 { 0 }
+    else if !panes_has_right(p) { p.width - 2 }
+    else { panes_left_span(p.width) - 2 }
+}
+
+/// The columns inside the right pane's borders. None when it is hidden.
+pub fn Panes.right_width(p: Panes) -> u16 {
+    if !panes_has_right(p) { return 0 }
+    let l = panes_left_span(p.width)
+    let rest = p.width - l
+    if rest > 1 { rest - 1 } else { 0 }
+}
+
+/// The rows inside the borders of both.
+pub fn Panes.inner_height(p: Panes) -> u16 { less(p.height, 2) }
+
+/// Draws the frame and, inside it, each pane's body. `right` isn't called while its pane is hidden.
+@inline
+pub fn draw_panes<Msg>(
+    mut v: tui.View<Msg>, p: Panes, theme: Theme, left: (mut tui.View<Msg>) -> (), right: (mut tui.View<Msg>) -> (),
+) {
+    if p.height < 3 || p.width < 4 { return }
+    let has_right = panes_has_right(p)
+    let inner_h = panes_inner_height(p)
+    let method = v.width_method
+    let gc = v.open_col(tui.Box { width: .fixed(p.width), height: .fixed(p.height) })
+    defer v.end(move gc)
+    panes_top_line(mut v, p, theme, has_right, method)
+    let gr = v.open_row(tui.Box { width: .fixed(p.width), height: .fixed(inner_h) })
+    let left_color = panes_left_color(p, theme, has_right)
+    let shared_color = panes_shared_color(p, theme, has_right)
+    v.divider(axis: .Vertical, foreground: left_color, border: .Single)
+    let gl = v.open_box(tui.Box {
+        width: .fixed(p.left_width()),
+        height: .fixed(inner_h),
+        background: theme.panel,
+        clip: true,
+    })
+    left(mut v)
+    v.end(move gl)
+    if has_right {
+        let right_color = if p.is_right_focused { theme.accent } else { theme.border }
+        v.divider(axis: .Vertical, foreground: shared_color, border: .Single)
+        let grb = v.open_box(tui.Box {
+            width: .fixed(p.right_width()),
+            height: .fixed(inner_h),
+            background: theme.bg,
+            clip: true,
+        })
+        right(mut v)
+        v.end(move grb)
+        v.divider(axis: .Vertical, foreground: right_color, border: .Single)
+    } else {
+        v.divider(axis: .Vertical, foreground: left_color, border: .Single)
+    }
+    v.end(move gr)
+    panes_bottom_line(mut v, p, theme, has_right)
+}
+
+priv fn panes_left_color(p: Panes, theme: Theme, has_right: bool) -> tui.Color {
+    if p.is_choosing { theme.mode } else if has_right && p.is_right_focused { theme.border } else { theme.accent }
+}
+
+/// The divider belongs to the focused pane.
+priv fn panes_shared_color(p: Panes, theme: Theme, has_right: bool) -> tui.Color {
+    if has_right && p.is_right_focused { theme.accent } else { panes_left_color(p, theme, has_right) }
+}
+
+priv fn less(a: u16, b: u16) -> u16 { if a > b { a - b } else { 0 } }
+
+priv fn panes_inner_height(p: Panes) -> u16 { less(p.height, 2) }
+
+priv fn panes_left_span(width: u16) -> u16 {
+    let w = width.to_u64()
+    let raw = (w * 42u64 + 50u64) / 100u64
+    let at_least = if raw < 26u64 { 26u64 } else { raw }
+    let capped = if at_least > w { w } else { at_least }
+    capped.to_u16()
+}
+
+priv fn panes_has_right(p: Panes) -> bool {
+    p.is_right_shown && panes_left_span(p.width) < p.width
+}
+
+priv fn panes_repeat(s: str, n: u64) -> str {
+    if n == 0 { return "" }
+    let out = std.text.with_capacity(n * s.len())
+    for _ in 0..n { out.push(s) }
+    out
+}
+
+/// The title and the line after it. As in the original, a title that doesn't fit is left out.
+priv fn panes_title_part(title: str, cols: u16, method: ui.tokens.WidthMethod) -> str {
+    if cols < 4 { return panes_repeat("─", cols.to_u64()) }
+    let clean_title = clean(title)
+    let candidate = std.text.with_capacity(clean_title.len() + 4)
+    candidate.push(" ")
+    candidate.push(clean_title)
+    candidate.push(" ")
+    let used = ui.tokens.str_width_with(candidate, method)
+    if used >= cols.to_u64() { return panes_repeat("─", cols.to_u64()) }
+    let out = std.text.with_capacity(candidate.len() + cols.to_u64() * 3u64)
+    out.push(candidate)
+    let remain = cols.to_u64() - used
+    out.push(panes_repeat("─", remain))
+    out
+}
+
+priv fn panes_top_left(p: Panes, method: ui.tokens.WidthMethod) -> str {
+    let l = panes_left_span(p.width)
+    let out = std.text.with_capacity(l.to_u64() * 3u64)
+    out.push("┌─")
+    out.push(panes_title_part(p.left_title, l - 3, method))
+    out
+}
+
+priv fn panes_top_right(p: Panes, method: ui.tokens.WidthMethod) -> str {
+    let l = panes_left_span(p.width)
+    let right_len = p.width - l
+    let out = std.text.with_capacity(right_len.to_u64() * 3u64)
+    if right_len <= 1 {
+        out.push("┐")
+        return out
+    }
+    let cap = right_len - 1
+    let use_double = !p.is_right_focused && cap >= 2
+    let pref_cols = if use_double { 2 } else { 1 }
+    if use_double { out.push("──") } else { out.push("─") }
+    out.push(panes_title_part(p.right_title, cap - pref_cols, method))
+    out.push("┐")
+    out
+}
+
+/// The left pane alone. Its corners still join a right pane that is shown but has no room.
+priv fn panes_top_hidden(p: Panes, method: ui.tokens.WidthMethod) -> str {
+    let out = std.text.with_capacity(p.width.to_u64() * 3u64)
+    out.push("┌─")
+    out.push(panes_title_part(p.left_title, p.width - 3, method))
+    out.push(if p.is_right_shown { "┬" } else { "┐" })
+    out
+}
+
+priv fn panes_bottom_left(p: Panes) -> str {
+    let l = panes_left_span(p.width)
+    let out = std.text.with_capacity(l.to_u64() * 3u64)
+    out.push("└")
+    out.push(panes_repeat("─", (l - 2).to_u64()))
+    out
+}
+
+priv fn panes_bottom_right(p: Panes) -> str {
+    let l = panes_left_span(p.width)
+    let right_len = p.width - l
+    let out = std.text.with_capacity(right_len.to_u64() * 3u64)
+    out.push(panes_repeat("─", (right_len - 1).to_u64()))
+    out.push("┘")
+    out
+}
+
+priv fn panes_bottom_hidden(p: Panes) -> str {
+    let out = std.text.with_capacity(p.width.to_u64() * 3u64)
+    out.push("└")
+    out.push(panes_repeat("─", (p.width - 2).to_u64()))
+    out.push(if p.is_right_shown { "┴" } else { "┘" })
+    out
+}
+
+priv fn panes_top_line<Msg>(
+    mut v: tui.View<Msg>, p: Panes, theme: Theme, has_right: bool, method: ui.tokens.WidthMethod,
+) {
+    let left_color = panes_left_color(p, theme, has_right)
+    let shared_color = panes_shared_color(p, theme, has_right)
+    v.rich(tui.TextOptions { width: .fixed(p.width), height: .fixed(1) }) { mut rv =>
+        if has_right {
+            let right_color = if p.is_right_focused { theme.accent } else { theme.border }
+            rv.span(panes_top_left(p, method), tui.Style { foreground: left_color })
+            rv.span("┬", tui.Style { foreground: shared_color })
+            rv.span(panes_top_right(p, method), tui.Style { foreground: right_color })
+        } else {
+            rv.span(panes_top_hidden(p, method), tui.Style { foreground: left_color })
+        }
+    }
+}
+
+priv fn panes_bottom_line<Msg>(mut v: tui.View<Msg>, p: Panes, theme: Theme, has_right: bool) {
+    let left_color = panes_left_color(p, theme, has_right)
+    let shared_color = panes_shared_color(p, theme, has_right)
+    v.rich(tui.TextOptions { width: .fixed(p.width), height: .fixed(1) }) { mut rv =>
+        if has_right {
+            let right_color = if p.is_right_focused { theme.accent } else { theme.border }
+            rv.span(panes_bottom_left(p), tui.Style { foreground: left_color })
+            rv.span("┴", tui.Style { foreground: shared_color })
+            rv.span(panes_bottom_right(p), tui.Style { foreground: right_color })
+        } else {
+            rv.span(panes_bottom_hidden(p), tui.Style { foreground: left_color })
+        }
+    }
+}
+
+priv fn panes_round_div(num: u64, den: u64) -> u64 {
+    if den == 0 { return 0 }
+    let n = std.u64.saturating_add(num, den / 2u64)
+    n / den
+}
+
+/// Draws a one-column scroll bar `height` rows tall for `total` rows of content scrolled down by `offset`. A pane whose
+/// content fits has no bar, and uses the column itself.
+pub fn draw_scrollbar<Msg>(mut v: tui.View<Msg>, theme: Theme, height: u16, total: u64, offset: u64) {
+    if height == 0 || total <= height.to_u64() { return }
+    let cells = scrollbar_cells(height.to_u64(), total, offset)
+    v.text(std.text.join(cells, "\n"), foreground: theme.border, width: .fixed(1), height: .fixed(height))
+}
+
+/// The bar's cells from top to bottom, for a list whose rows are drawn one at a time. `total` is more than `height`.
+pub fn scrollbar_cells(height: u64, total: u64, offset: u64) -> Vec<str> {
+    let track = height * 2
+    let raw_thumb = (track * height) / total
+    let thumb = if raw_thumb < 1 { 1 } else if raw_thumb > track { track } else { raw_thumb }
+    let max_off = total - height
+    let start = panes_round_div(std.u64.saturating_mul(std.num.min(offset, max_off), track - thumb), max_off)
+    let end = start + thumb
+    let out: Vec<str> = []
+    for r in 0..height {
+        let has_upper = r * 2 >= start && r * 2 < end
+        let has_lower = r * 2 + 1 >= start && r * 2 + 1 < end
+        out.push(if has_upper && has_lower { "█" } else if has_upper { "▀" } else if has_lower { "▄" } else { " " })
+    }
+    out
+}

@@ -1,0 +1,109 @@
+namespace jjevolved.repository
+
+test "a path becomes a literal that names only itself" {
+    assert literal_path("a b/ü*?[x].txt") == "root-file:\"a b/ü*?[x].txt\""
+    assert literal_path("q\"b\\s") == "root-file:\"q\\\"b\\\\s\""
+    assert literal_path("n\nt\t\u{1b}\u{7f}") == "root-file:\"n\\x0at\\x09\\x1b\\x7f\""
+}
+
+test "changed files keep a rename's old path only" {
+    let files = parse_files("[\"n\",\"renamed\",\"o\"]\n[\"m\",\"modified\",\"m\"]\n[\"c\",\"copied\",\"o\"]\n")?
+    assert files.len() == 3
+    assert files[0].source == .Some("o") && files[0].status == .Renamed
+    assert files[1].source is .None && files[1].status == .Modified
+    assert files[2].source is .None && files[2].status == .Copied
+    for bad in ["x\n", "[\"a\",\"added\"]\n", "[\"a\",\"moved\",\"a\"]\n"] {
+        assert (try { let _ = parse_files(bad)?; "" } catch { jjevolved.model.JjError { message } => message }).starts_with("Unexpected jj file ")
+    }
+}
+
+priv fn line(name: str, remote: str, rest: str) -> str {
+    "{\"name\":\"$name\",\"remote\":\"$remote\",\"targets\":[\"0123456789abcdef0123456789abcdef01234567\"],\"conflict\":false,$rest}\n"
+}
+
+test "bookmarks count from the local side, and only those on no remote are marked" {
+    let untracked = "\"tracked\":false,\"ahead\":null,\"behind\":null"
+    let output = "${line("a", "", untracked)}${line("a", "origin", "\"tracked\":true,\"ahead\":2,\"behind\":1")}${line("b", "", untracked)}${line("b", "git", untracked)}"
+    let all = parse_bookmarks(output, true)?
+    assert all[1].ahead == 2 && all[1].behind == 1 && all[1].is_tracked
+    assert !all[0].is_local_only && !all[1].is_local_only && all[2].is_local_only && !all[3].is_local_only
+    assert !parse_bookmarks(output, false)?[2].is_local_only
+    assert (try { let _ = parse_bookmarks("[]\n", true)?; "" } catch { jjevolved.model.JjError { message } => message }) == "Unexpected jj bookmark record."
+}
+
+test "remote names can be quoted" {
+    let remotes = parse_remotes("origin https://example.com/a b.git\n\"my|\\\"r\" /x\n")?
+    assert remotes[0].name == "origin" && remotes[0].url == "https://example.com/a b.git"
+    assert remotes[1].name == "my|\"r" && remotes[1].url == "/x"
+    assert parse_remotes("")?.is_empty()
+    for bad in ["origin", "\"open", "\"a\" "] { assert (try { let _ = parse_remotes(bad)?; "" } catch { jjevolved.model.JjError { message } => message }) == "Unexpected jj remote list output." }
+}
+
+test "aliases are named by any TOML key, without jj's own" {
+    let aliases = parse_aliases("[\"revset-aliases.mine\",\"mine()\"]\n[\"revset-aliases.'f(x)'\",\"x::\"]\n[\"revset-aliases.\\\"g(x)\\\"\",3]\n[\"revset-aliases.builtin_log\",\"x\"]\n")?
+    let shown: Vec<str> = []
+    for a in aliases { shown.push("${a.name}=${a.definition}") }
+    assert shown == ["mine=mine()", "f(x)=x::", "g(x)=3"]
+}
+
+test "only the first line of a revset error is the reason" {
+    assert first_line_of_error("\nError: Failed to parse revset\n  | drawing") == "Failed to parse revset"
+    assert first_line_of_error("") == "jj could not resolve this revset."
+}
+
+test "files, limited diffs, bookmarks, symbols and names of a real repository" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        jj(dir.path(), ["git", "init", "repo"])?
+        let root = "${dir.path()}/repo"
+        std.sys.write_text("$root/old", "a longer text\nthat jj can\nrecognise elsewhere\n")?
+        std.sys.write_text("$root/a", "a\n")?
+        jj(root, ["describe", "-m", "base"])?
+        jj(root, ["bookmark", "create", "main"])?
+        jj(root, ["new", "-m", "work"])?
+        std.sys.Fs.rename("$root/old", "$root/new")?
+        let odd = "o \"*\"\n\u{1b}"
+        std.sys.write_text("$root/$odd", "odd\n")?
+        std.sys.write_text("$root/a", "b\n")?
+        jj(root, ["status"])?
+        // With the helper, if there is one, and without.
+        for binary in [real_helper(), ""] {
+            let h = helper_with(root, binary, IDLE_NS)
+            defer Helper.release(move h)
+            let work = h.revisions("@", .None)?[0].commit_id.clone()
+            let shown: Vec<str> = []
+            for f in h.files(work)? { shown.push("${jjevolved.model.status_letter(f.status)} ${f.path} ${f.source ?? ""}") }
+            shown.sort()
+            assert shown == ["A $odd ", "M a ", "R new old"]
+            let one = h.diff_files(work, [odd.clone()], { => false })?
+            assert one.contains("+odd") && !one.contains("+b")
+            assert h.diff_files(work, ["a"], { => false })?.contains("+b")
+            assert h.diff_files(work, [], { => false })? == h.diff(work, { => false })?
+            let marks = h.bookmarks()?
+            assert marks.len() >= 1 && marks[0].name == "main" && marks[0].targets.len() == 1
+            assert h.revset_symbols()?.tags.is_empty()
+            assert h.resolve("main", 5) is .One { revision } && revision.description.trim() == "base"
+            assert h.resolve("all()", 2) is .Several { count, has_more } && count == 2 && has_more
+            assert h.resolve("nope", 5) is .Nothing { message } && message.contains("nope")
+            assert h.resolve("none()", 5) is .Nothing { message } && message == "`none()` resolves to no revisions."
+        }
+    }
+}
+
+test "recent revsets come from the original's file, and a missing or broken one means none" {
+    provide { std.sys.MemFs } {
+        provide { std.sys.Env = std.sys.Env.Snapshot } {
+            let state = std.sys.Env.var("XDG_STATE_HOME") ?? ""
+            if state.is_empty() { state = "${std.sys.Env.var("HOME") ?? ""}/.local/state" }
+            assert recent_revsets("/r").is_empty()
+            std.sys.Fs.make_dir_all("$state/jj-evolved")?
+            for (text, expected) in [
+                ("{\"repositories\":{\"/r\":[\"mine()\",3,\"all()\"],\"/other\":[\"x\"]}}", "mine() all()"), ("{\"repositories\":{\"/r\":3}}", ""), ("{\"repositories\":[]}", ""), ("nope", "")
+            ] {
+                std.sys.write_text("$state/jj-evolved/revset-history.json", text)?
+                assert std.text.join(recent_revsets("/r"), " ") == expected
+            }
+        }
+    }
+}

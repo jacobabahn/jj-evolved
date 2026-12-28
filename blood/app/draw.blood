@@ -1,0 +1,512 @@
+namespace jjevolved.app
+
+fn draw_first_line(s: str) -> str {
+    let end: u64 = 0
+    let n = s.len()
+    while end < n && s.byte(end) != '\n' && s.byte(end) != '\r' { end += 1 }
+    let line = s[0..end].clone()
+    jjevolved.ui.clean(line)
+}
+
+priv fn draw_shortcut(keys: str, label: str) -> jjevolved.ui.Shortcut {
+    jjevolved.ui.Shortcut { keys: keys.clone(), label: label.clone() }
+}
+
+/// Short labels, so Enter and the target still fit in 80 columns.
+priv fn draw_choose_shortcuts(s: State, choice: Choice) -> jjevolved.ui.ShortcutLine {
+    if choice.is_squash {
+        return jjevolved.ui.ShortcutLine {
+            left: [
+                draw_shortcut("j/k", "destination")
+                draw_shortcut("Enter", "preview")
+                draw_shortcut("/", "search")
+                draw_shortcut("^L", "load more")
+                draw_shortcut("PgDn/PgUp", "scroll preview")
+                draw_shortcut("p", if s.is_preview_shown { "hide preview" } else { "show preview" })
+            ]
+            right: [draw_shortcut("Esc", "cancel")]
+        }
+    }
+    let target = match choice.target {
+        .Onto => "onto"
+        .Before => "before"
+        .After => "after"
+        .Between => "between"
+    }
+    let is_first = choice.target is .Between && !choice.is_second
+    jjevolved.ui.ShortcutLine {
+        left: [
+            draw_shortcut("j/k", "destination"),
+            draw_shortcut("Tab", "descendants"),
+            draw_shortcut("m", "target: $target"),
+            draw_shortcut("Enter", if is_first { "next" } else { "preview" }),
+            draw_shortcut("/", "search"),
+            draw_shortcut("^L", "load more"),
+            draw_shortcut("PgDn/PgUp", "scroll preview"),
+            draw_shortcut("p", if s.is_preview_shown { "hide preview" } else { "show preview" }),
+        ]
+        right: [draw_shortcut("Esc", if choice.is_second { "back" } else { "cancel" })]
+    }
+}
+
+/// What moves and where to, and then what moves along and the kind of target.
+priv fn hint_lines(s: State, choice: Choice) -> [str; 2] {
+    let cursor: Option<str> = match s.graph.selection() {
+        .Some(r) => if choice.moves(r) { .None } else { .Some(change_start(r)) }
+        .None => .None
+    }
+    if choice.is_squash {
+        return ["Squash from ● ${change_start(choice.source)} → ${cursor ?? "choose a destination"}", "All files · Keep destination description"]
+    }
+    let one = cursor.clone() ?? "(choose a revision)"
+    let target = match choice.target {
+        .Onto => cursor ?? "choose a destination"
+        .Before => "insert before $one"
+        .After => "insert after $one"
+        .Between => if choice.is_second {
+            "after ${match choice.after { .Some(r) => change_start(r), .None => "?" }}, before $one"
+        } else { "after $one, then choose one to go before" }
+    }
+    let box = if choice.descendants { "[x]" } else { "[ ]" }
+    let count = s.graph.marked_outside()
+    let outside: str = if count > 0 { " · $count outside view" } else { "" }
+    let mode = match choice.target {
+        .Onto => "onto"
+        .Before => "insert before"
+        .After => "insert after"
+        .Between => "between two revisions"
+    }
+    [
+        "Rebase from ● ${change_start(choice.source)} → $target"
+        "$box include descendants (${choice.scope.len()} changes)$outside · target: $mode"
+    ]
+}
+
+/// The first 8 characters of the change ID, as the original's hint has.
+fn change_start(r: jjevolved.model.Revision) -> str { r.change_id[0..std.num.min(8, r.change_id.len())].clone() }
+
+priv fn files_shortcuts(s: State, files: Files) -> Vec<jjevolved.ui.ShortcutLine> {
+    if files.typing.is_some() {
+        return [
+            jjevolved.ui.ShortcutLine { left: [draw_shortcut("Enter", "keep filter")], right: [draw_shortcut("Esc", "cancel")] }
+            jjevolved.ui.ShortcutLine { left: [] }
+        ]
+    }
+    let toggle = draw_shortcut("p", if s.is_preview_shown { "hide preview" } else { "show preview" })
+    let top: Vec<jjevolved.ui.Shortcut> = if s.focus == Pane.Preview {
+        [draw_shortcut("j/k", "scroll"), draw_shortcut("PgDn/PgUp", "page"), draw_shortcut("^D/^U", "half page"), draw_shortcut("Tab", "focus files"), toggle]
+    } else {
+        [
+            draw_shortcut("j/k", "file"), draw_shortcut("/", "filter")
+            draw_shortcut(if s.is_preview_shown { "Enter/Tab" } else { "Enter" }, "focus diff"), draw_shortcut("PgDn/PgUp", "scroll diff"), toggle
+        ]
+    }
+    let bottom: Vec<jjevolved.ui.Shortcut> = [
+        draw_shortcut("Esc/h/l", if s.graph.files.filter().is_empty() { "collapse" } else { "clear filter" }), draw_shortcut("Space", "select"), draw_shortcut("S", "squash")
+    ]
+    if !s.graph.files.marked().is_empty() { bottom.push(draw_shortcut("c", "clear")) }
+    [
+        jjevolved.ui.ShortcutLine { left: top }
+        jjevolved.ui.ShortcutLine { left: bottom, right: [draw_shortcut("?", "help"), draw_shortcut("q", "quit")] }
+    ]
+}
+
+fn draw_shortcut_lines(s: State) -> Vec<jjevolved.ui.ShortcutLine> {
+    let lines = mode_shortcut_lines(s)
+    if !s.is_network_busy() { return lines }
+    // As many as before, so that nothing moves.
+    let out: Vec<jjevolved.ui.ShortcutLine> = []
+    for i in 0..lines.len() {
+        out.push(jjevolved.ui.ShortcutLine { left: [], right: if i + 1 == lines.len() { [draw_shortcut("Esc", "cancel")] } else { [] } })
+    }
+    out
+}
+
+priv fn mode_shortcut_lines(s: State) -> Vec<jjevolved.ui.ShortcutLine> {
+    let out: Vec<jjevolved.ui.ShortcutLine> = []
+    if s.help is .Some(_) {
+        let left: Vec<jjevolved.ui.Shortcut> = [
+            draw_shortcut("j/k", "scroll"),
+            draw_shortcut("PgDn/PgUp", "page"),
+        ]
+        let right: Vec<jjevolved.ui.Shortcut> = [draw_shortcut("Esc/?", "close")]
+        out.push(jjevolved.ui.ShortcutLine { left, right })
+        return out
+    }
+    match s.mode {
+        .Browse => {}
+        .Files { files } => return files_shortcuts(s, files)
+        .Pick { pick } => {
+            let left: Vec<jjevolved.ui.Shortcut> = [draw_shortcut(if pick.is_filtering { "^N/^P" } else { "j/k" }, "choose"), draw_shortcut("Enter", "select")]
+            if pick.kind is .Actions && !pick.is_filtering { left.push(draw_shortcut("/", "filter")) }
+            if pick.kind is .Revisions { .. } { left.push(draw_shortcut("PgDn/PgUp", "scroll preview")) }
+            out.push(jjevolved.ui.ShortcutLine { left, right: [draw_shortcut("Esc", if pick.is_filtering { "clear" } else { "close" })] })
+            return out
+        }
+        .Search => {
+            out.push(jjevolved.ui.ShortcutLine { left: [draw_shortcut("Enter", "keep")], right: [draw_shortcut("Esc", "cancel")] })
+            return out
+        }
+        .Revset => {
+            out.push(jjevolved.ui.ShortcutLine {
+                left: [draw_shortcut("Enter", "apply"), draw_shortcut("Tab/Shift-Tab", "complete")], right: [draw_shortcut("Esc", "cancel")]
+            })
+            return out
+        }
+        .Destinations { list } => {
+            let left: Vec<jjevolved.ui.Shortcut> = [draw_shortcut(if list.is_typing { "^N/^P" } else { "j/k" }, "choose"), draw_shortcut("Enter", "select")]
+            if !list.is_typing { left.push(draw_shortcut("/", "search all destinations")) }
+            out.push(jjevolved.ui.ShortcutLine { left, right: [draw_shortcut("Esc", if list.is_typing { "clear" } else { "close" })] })
+            return out
+        }
+        .Describe { describe } => {
+            out.push(jjevolved.ui.ShortcutLine {
+                left: [draw_shortcut("^S", "save"), draw_shortcut("Enter", "newline")], right: [draw_shortcut("Esc", if describe.menu.is_some() { "back" } else { "cancel" })]
+            })
+            return out
+        }
+        .Form { .. } => {
+            out.push(s.form.shortcuts())
+            return out
+        }
+        .Choose { choice } => {
+            out.push(draw_choose_shortcuts(s, choice))
+            return out
+        }
+        .Review { review } => {
+            out.push(jjevolved.ui.ShortcutLine {
+                left: [draw_shortcut("Enter", "apply"), draw_shortcut("p", "refresh preview"), draw_shortcut("PgDn/PgUp", "scroll preview")]
+                right: [draw_shortcut("Esc", if review.back.is_some() { "choose destination" } else if review.menu.is_some() { "back" } else { "cancel" })]
+            })
+            return out
+        }
+    }
+    let right: Vec<jjevolved.ui.Shortcut> = [
+        draw_shortcut("Space", "actions"),
+        draw_shortcut("?", "help"),
+        draw_shortcut("q", "quit"),
+    ]
+    if s.focus == Pane.Preview {
+        let top: Vec<jjevolved.ui.Shortcut> = [
+            draw_shortcut("j/k", "scroll"),
+            draw_shortcut("PgDn/PgUp", "page"),
+            draw_shortcut("^D/^U", "half page"),
+        ]
+        let bottom: Vec<jjevolved.ui.Shortcut> = [
+            draw_shortcut("Tab", "back to revisions"),
+            draw_shortcut("p", "hide preview"),
+        ]
+        out.push(jjevolved.ui.ShortcutLine { left: top })
+        out.push(jjevolved.ui.ShortcutLine { left: bottom, right })
+        return out
+    }
+    let top: Vec<jjevolved.ui.Shortcut> = [
+        draw_shortcut("j/k", "move"),
+    ]
+    if s.revset_view.is_some() { top.push(draw_shortcut("^O", "return")) }
+    top.push(draw_shortcut("L", "revset"))
+    top.push(draw_shortcut("/", "search"))
+    if s.is_preview_shown {
+        top.push(draw_shortcut("Tab", "focus preview"))
+    } else {
+        top.push(draw_shortcut("p", "show preview"))
+    }
+    if !s.search.query.is_empty() {
+        top.push(draw_shortcut("' \"", "match"))
+        top.push(draw_shortcut("Esc", "clear search"))
+    }
+    top.push(draw_shortcut("[ ]", "parent/child"))
+    top.push(draw_shortcut("@", "working copy"))
+    let bottom: Vec<jjevolved.ui.Shortcut> = [
+        draw_shortcut("Enter", "describe"),
+        draw_shortcut("d", "diff"),
+        draw_shortcut("n", "new"),
+        draw_shortcut("e", "edit"),
+        draw_shortcut("r", "rebase"),
+        draw_shortcut("S", "squash"),
+        draw_shortcut("l", "files"),
+        draw_shortcut("u", "undo"),
+        draw_shortcut("^R", "refresh"),
+    ]
+    if s.graph.snapshot.has_more && s.revset_view.is_none() { bottom.push(draw_shortcut("^L", "load more")) }
+    if s.is_preview_shown { bottom.push(draw_shortcut("p", "hide preview")) }
+    out.push(jjevolved.ui.ShortcutLine { left: top })
+    out.push(jjevolved.ui.ShortcutLine { left: bottom, right })
+    out
+}
+
+/// The revset, and beside it the message, the field being typed in or the filter that applies.
+priv fn draw_status(s: State, mut v: tui.View<Msg>) {
+    let accent = s.theme.accent
+    let is_searching = s.mode is .Search
+    let is_typing = is_searching || s.is_typing()
+    let file_filter = if s.mode is .Files { .. } { s.graph.files.filter() } else { "" }
+    let filter = if file_filter.is_empty() { s.search.query.clone() } else { file_filter.clone() }
+    if !is_typing && filter.is_empty() {
+        draw_revset(s, mut v, s.cols)
+        return
+    }
+    let position = if is_searching || !is_typing && file_filter.is_empty() { s.search_status() } else { s.graph.files.position_text() }
+    let cols = s.cols.to_u64()
+    if is_typing {
+        let placeholder: str = if is_searching { "Search active revset" } else { "Filter changed files" }
+        // The placeholder is shown whole where that leaves some of the revset.
+        let wanted = if s.field.text().is_empty() { 3 + placeholder.len() + position.len() + 2 } else { 0 }
+        let left = ui.tokens.fit(revset_text(s), if cols > wanted + 8 { std.num.min(cols / 2, cols - wanted) } else { cols / 2 }, ui.tokens.Cut.Right)
+        let used = ui.tokens.str_width_with(left, v.width_method) + 3 + position.len() + 2
+        let room = if cols > used + 8 { cols - used } else { std.num.max(1, cols.saturating_sub(3 + left.len())) }
+        v.row(width: .fixed(s.cols), height: .fixed(1), gap: 0) { mut v =>
+            v.text(left, height: .fixed(1), foreground: s.theme.muted)
+            v.spacer(.fixed(2), .fixed(1))
+            v.text("/", width: .fixed(1), height: .fixed(1), foreground: accent)
+            s.field.draw(mut v, "status-field", s.theme, room.to_u16(), 1, placeholder)
+            if cols > used + 8 { v.text("  $position", height: .fixed(1), foreground: accent) }
+        }
+        return
+    }
+    let shown = ui.tokens.fit("/${jjevolved.ui.clean(filter)}  $position", cols / 2, ui.tokens.Cut.Right)
+    let taken = (ui.tokens.str_width_with(shown, v.width_method) + 2).to_u16()
+    v.row(width: .fixed(s.cols), height: .fixed(1), gap: 0) { mut v =>
+        draw_revset(s, mut v, if s.cols > taken { s.cols - taken } else { 1 })
+        v.spacer(.fixed(2), .fixed(1))
+        v.text(shown, height: .fixed(1), foreground: accent)
+    }
+}
+
+priv fn revset_text(s: State) -> str {
+    if s.operation.is_empty() { return "revset:" }
+    let more: str = if s.revset_view.is_some() { " · context view" } else if s.graph.snapshot.has_more { " · ^L load 200 more" } else { "" }
+    "revset: ${jjevolved.ui.clean(s.revset)}  ·  ${s.graph.snapshot.revisions.len()} revisions$more"
+}
+
+/// The revset and the message in `width` columns.
+priv fn draw_revset(s: State, mut v: tui.View<Msg>, width: u16) {
+    let room = width.to_u64()
+    let left_full = revset_text(s)
+    // Those boxes show it themselves.
+    let msg_full = if s.mode is .Describe { .. } | .Pick { .. } | .Revset | .Destinations { .. } { "" } else { draw_first_line(s.message) }
+    let lw_full = ui.tokens.str_width_with(left_full, ui.tokens.WidthMethod.Unicode)
+    let mw_full = ui.tokens.str_width_with(msg_full, ui.tokens.WidthMethod.Unicode)
+    let msg_cap: u64 = 0
+    if mw_full > 0 {
+        if s.is_error || !s.remote_report.is_empty() && s.message == s.remote_report {
+            let cap = if room > 16 { room - 16 } else { 0 }
+            msg_cap = std.num.min(mw_full, cap)
+        } else if room >= 3 {
+            let max_msg = room - 2
+            let min_msg = std.num.min(8, max_msg)
+            let after_left = if room > lw_full + 2 { room - lw_full - 2 } else { 0 }
+            msg_cap = std.num.min(mw_full, std.num.min(max_msg, std.num.max(min_msg, after_left)))
+        }
+    }
+    let hint = "  ^E full error"
+    let error_room = room.saturating_sub(16 + hint.len())
+    // While choosing or in the files too, where ^E works after leaving them, as in the original.
+    let msg_text = if mw_full > 0 && s.is_error && s.help.is_none() && error_room >= 8 {
+        "${ui.tokens.fit(msg_full, error_room, ui.tokens.Cut.Right)}$hint"
+    } else { ui.tokens.fit(msg_full, msg_cap, ui.tokens.Cut.Right) }
+    let msg_w = ui.tokens.str_width_with(msg_text, ui.tokens.WidthMethod.Unicode)
+    let left_cap = if msg_w == 0 {
+        room
+    } else if room > msg_w + 2 {
+        room - msg_w - 2
+    } else {
+        0
+    }
+    let left_text = ui.tokens.fit(left_full, left_cap, ui.tokens.Cut.Right)
+    if msg_text.is_empty() {
+        v.text(left_text, width: .fixed(width), height: .fixed(1), foreground: s.theme.muted)
+    } else {
+        let msg_color = if s.is_error { s.theme.conflict } else { s.theme.muted }
+        v.row(width: .fixed(width), height: .fixed(1), gap: 0) { mut v =>
+            if left_cap > 0 {
+                v.text(left_text.clone(), width: .fixed(left_cap.to_u16()), height: .fixed(1), foreground: s.theme.muted)
+            }
+            v.spacer(.fixed(2), .fixed(1))
+            v.text(msg_text.clone(), width: .fixed(msg_w.to_u16()), height: .fixed(1), foreground: msg_color)
+        }
+    }
+}
+
+/// The whole screen.
+pub fn draw(s: State, mut v: tui.View<Msg>) {
+    let cols_u = s.cols.to_u64()
+    v.col(width: .fixed(s.cols), height: .fixed(s.rows), gap: 0) { mut v =>
+        if s.rows > 5 {
+            let root_clean = jjevolved.ui.clean(s.root)
+            let header = ui.tokens.fit("jj-evolved  ·  ${root_clean}", cols_u, ui.tokens.Cut.Right)
+            v.text(header, width: .fixed(s.cols), height: .fixed(1), foreground: s.theme.accent)
+
+            draw_status(s, mut v)
+        }
+
+        if s.view_rows() > 0 {
+            v.text(ui.tokens.fit("temporary view (up to 40) · + outside filter", cols_u, ui.tokens.Cut.Right), width: .fixed(s.cols), height: .fixed(1), foreground: s.theme.accent)
+        }
+
+        if s.hint_rows() > 0 && s.choice() is .Some(choice) {
+            for line in hint_lines(s, choice) {
+                v.rich(width: .fixed(s.cols), height: .fixed(1)) { mut v =>
+                    let first = v.decl.spans.len()
+                    v.span(jjevolved.ui.clean(line), foreground: s.theme.accent)
+                    jjevolved.ui.cut_spans(mut v, first, s.cols)
+                }
+            }
+        }
+
+        let p = s.panes()
+        jjevolved.ui.draw_panes(mut v, p, s.theme, { mut v =>
+            s.graph.draw(
+                mut v, s.theme, p.left_width(), p.inner_height(), { at => Msg.SelectRevision { at } }, { at => Msg.SelectFile { at } },
+            )
+        }, { mut v =>
+            s.preview.draw(mut v, s.theme)
+        })
+
+        if s.rows > 5 {
+            let lines = draw_shortcut_lines(s)
+            jjevolved.ui.draw_shortcuts(mut v, lines, s.theme, s.cols)
+        }
+        if s.mode is .Review { review } { draw_review(s, mut v, review) }
+        if s.mode is .Pick { pick } { draw_pick(s, mut v, pick) }
+        if s.mode is .Describe { describe } { draw_describe(s, mut v, describe) }
+        if s.mode is .Form { .. } { draw_form(s, mut v) }
+        if s.mode is .Revset { draw_revset_prompt(s, mut v) }
+        if s.mode is .Destinations { list } { draw_destinations(s, mut v, list) }
+        if s.help is .Some(first) {
+            draw_help(s, mut v, first)
+        }
+    }
+}
+
+priv fn draw_test_state(cols: u16, rows: u16) -> State {
+    let s = State.new("/tmp/repo", cols, rows, 0)
+    s.operation = "op-1"
+    s.revset = "all()"
+    s.message = "Ready."
+    s
+}
+
+priv fn check_draw_size(cols: u16, rows: u16) {
+    let s = draw_test_state(cols, rows)
+    let app = tui.TestApp.new<Msg>(cols, rows)
+    let _ = app.draw { mut v => draw(s, mut v) }
+    if rows > 5 {
+        assert app.row(0u64).contains("jj-evolved  ·  /tmp/repo")
+    }
+    s.help = .Some(0)
+    let _ = app.draw { mut v => draw(s, mut v) }
+}
+
+test "draw header and status rows" {
+    let s = draw_test_state(80u16, 24u16)
+    let app = tui.TestApp.new<Msg>(80u16, 24u16)
+    let _ = app.draw { mut v => draw(s, mut v) }
+    assert app.row(0u64) == "jj-evolved  ·  /tmp/repo"
+    let row = app.row(1u64)
+    assert row.contains("revset: all()  ·  0 revisions")
+    assert row.ends_with("Ready.")
+    s.graph.snapshot.has_more = true
+    let _ = app.draw { mut v => draw(s, mut v) }
+    assert app.row(1u64).contains("revset: all()  ·  0 revisions · ^L load 200 more")
+    s.operation = ""
+    let _ = app.draw { mut v => draw(s, mut v) }
+    let row0 = app.row(1u64)
+    assert row0.starts_with("revset:") && !row0.contains("revisions")
+}
+
+test "draw cuts messages and keeps room for the revset" {
+    let s = draw_test_state(40u16, 24u16)
+    s.message = "This is a very long message that should be cut"
+    let app = tui.TestApp.new<Msg>(40u16, 24u16)
+    let _ = app.draw { mut v => draw(s, mut v) }
+    let row = app.row(1u64)
+    assert row.contains("revset: all()  ·  0 revisions")
+    assert row.ends_with("…")
+    assert ui.tokens.str_width_with(row, ui.tokens.WidthMethod.Unicode) == 40u64
+
+    let tight = draw_test_state(36u16, 24u16)
+    tight.message = "This is a very long message that should be cut"
+    let app2 = tui.TestApp.new<Msg>(36u16, 24u16)
+    let _ = app2.draw { mut v => draw(tight, mut v) }
+    let row2 = app2.row(1u64)
+    assert row2.ends_with("This is…")
+    assert row2.contains("…")
+    assert row2.starts_with("revset: all()  ·  0 revis…")
+}
+
+test "draw gives errors priority over the revset" {
+    let s = draw_test_state(40u16, 24u16)
+    s.is_error = true
+    s.message = "Something went wrong while loading this repository's history"
+    let app = tui.TestApp.new<Msg>(40u16, 24u16)
+    let _ = app.draw { mut v => draw(s, mut v) }
+    let row = app.row(1u64)
+    assert row.starts_with("revset: all()…")
+    assert row.ends_with("Somethin…  ^E full error")
+    assert ui.tokens.str_width_with(row, ui.tokens.WidthMethod.Unicode) <= 40u64
+
+    s.message = "Boom"
+    let _ = app.draw { mut v => draw(s, mut v) }
+    let short = app.row(1u64)
+    assert short.starts_with("revset: all()") && short.ends_with("Boom  ^E full error")
+}
+
+test "draw names d in the footer, after describe" {
+    let s = draw_test_state(150u16, 24u16)
+    let app = tui.TestApp.new<Msg>(150u16, 24u16)
+    let _ = app.draw { mut v => draw(s, mut v) }
+    assert app.row(23u64).starts_with("Enter describe  d diff  n new  e edit")
+}
+
+test "draw shortcuts change with preview visibility and focus" {
+    let s = draw_test_state(80u16, 24u16)
+    s.is_preview_shown = false
+    let hidden = draw_shortcut_lines(s)
+    let has_show = false
+    let has_hide = false
+    let has_tab = false
+    for line in hidden {
+        for item in line.left {
+            if item.label == "show preview" && item.keys == "p" { has_show = true }
+            if item.label == "hide preview" { has_hide = true }
+            if item.label == "focus preview" { has_tab = true }
+        }
+    }
+    assert has_show && !has_hide && !has_tab
+    let app = tui.TestApp.new<Msg>(80u16, 24u16)
+    let _ = app.draw { mut v => draw(s, mut v) }
+    assert app.row(0u64) == "jj-evolved  ·  /tmp/repo"
+
+    let shown = draw_test_state(80u16, 24u16)
+    let lines = draw_shortcut_lines(shown)
+    let found_tab = false
+    let found_hide = false
+    for line in lines {
+        for item in line.left {
+            if item.label == "focus preview" && item.keys == "Tab" { found_tab = true }
+            if item.label == "hide preview" && item.keys == "p" { found_hide = true }
+        }
+    }
+    assert found_tab && found_hide
+
+    shown.focus = Pane.Preview
+    let preview_lines = draw_shortcut_lines(shown)
+    let back = false
+    let page = false
+    for line in preview_lines {
+        for item in line.left {
+            if item.label == "back to revisions" && item.keys == "Tab" { back = true }
+            if item.label == "page" && item.keys == "PgDn/PgUp" { page = true }
+        }
+    }
+    assert back && page
+}
+
+test "draw survives every terminal size" {
+    check_draw_size(80u16, 24u16)
+    check_draw_size(200u16, 50u16)
+    check_draw_size(40u16, 10u16)
+    check_draw_size(5u16, 3u16)
+    check_draw_size(1u16, 1u16)
+}

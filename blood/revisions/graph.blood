@@ -1,0 +1,419 @@
+namespace jjevolved.revisions
+
+/// The revision graph: what it shows, which revision is selected and where it is scrolled.
+pub struct GraphView {
+    pub snapshot: jjevolved.model.Snapshot
+    /// An index into `snapshot.revisions`.
+    pub selected: u64 = 0
+    /// The first row on screen, counting the changed files among the graph's rows.
+    pub scroll: u64 = 0
+    /// The changed files under the expanded revision. After moving or filtering in it, call `reveal`.
+    pub files: FileList
+    /// The commit ID of the revision whose files are open.
+    priv expanded: Option<str> = .None
+    /// The graph row the files come before. None when no revision is expanded, or the expanded one isn't in the graph.
+    priv files_at: Option<u64> = .None
+    /// The graph row each revision starts on.
+    priv headings: Vec<u64> = []
+    /// The commit IDs of the revisions marked ● while a rebase is being chosen.
+    priv marks: Set<str> = Set.new()
+    /// The commit IDs of the search's matches, and of the revisions outside the revset.
+    priv matches: Set<str> = Set.new()
+    priv outside: Set<str> = Set.new()
+    /// The labels of each commit that has bookmarks. None until they are known: then jj's own text is shown.
+    priv labels: Option<Map<str, Vec<str>>> = .None
+}
+
+/// Where the graph was: its selection and its scroll position, for going back to an earlier snapshot.
+pub struct Place { priv commit_id: str, priv selected: u64, priv scroll: u64 }
+
+priv const NO_HEADING: u64 = std.u64.MAX
+
+pub fn GraphView.new() -> GraphView {
+    GraphView { snapshot: jjevolved.model.Snapshot { root: "", revisions: [], graph: [], has_more: false }, files: FileList.new() }
+}
+
+/// The selected revision, or none while the graph is empty.
+pub fn GraphView.selection(g: GraphView) -> Option<view jjevolved.model.Revision> { g.snapshot.revisions.get_view(g.selected) }
+
+/// Marks what a rebase would move with ●: `source` and every commit in `moving`, by full commit ID, replacing earlier
+/// marks. They stay through `set_content`, and commits that aren't in the graph are simply not drawn.
+pub fn GraphView.mark(mut g: GraphView, source: str, moving: Vec<str>) {
+    g.marks = Set.new()
+    g.marks.insert(source.clone())
+    for id in moving { g.marks.insert(id.clone()) }
+}
+
+pub fn GraphView.unmark(mut g: GraphView) { g.marks = Set.new() }
+
+/// How many marked commits aren't in the graph, for the hint's "N outside view".
+pub fn GraphView.marked_outside(g: GraphView) -> u64 {
+    if g.marks.len() == 0 { return 0 }
+    let inside: Set<str> = Set.new()
+    for r in g.snapshot.revisions { if g.marks.contains(r.commit_id) { inside.insert(r.commit_id.clone()) } }
+    g.marks.len() - inside.len()
+}
+
+/// Marks the search's matches with `*` and a faint band, and the revisions outside the revset with `+`, by full commit ID.
+/// Both stay through `set_content` until the next call.
+pub fn GraphView.set_navigation(mut g: GraphView, matches: Vec<str>, outside: Vec<str>) {
+    g.matches = Set.new()
+    for id in matches { g.matches.insert(id.clone()) }
+    g.outside = Set.new()
+    for id in outside { g.outside.insert(id.clone()) }
+}
+
+/// Labels the revisions with their bookmarks and how those compare with the remotes. Call it after `set_content`, which
+/// goes back to jj's own text.
+pub fn GraphView.set_bookmarks(mut g: GraphView, bookmarks: Vec<jjevolved.model.Bookmark>) {
+    // The bookmarks of a name, by their indexes.
+    let named: Map<str, Vec<u64>> = Map.new()
+    for i in 0..bookmarks.len() {
+        let same = named.remove(bookmarks[i].name) ?? []
+        same.push(i)
+        named.insert(bookmarks[i].name.clone(), move same)
+    }
+    let labels: Map<str, Vec<str>> = Map.new()
+    for i in 0..bookmarks.len() {
+        let same = named.get_view(bookmarks[i].name) ?? continue
+        let .Some(label) = bookmark_label(bookmarks, i, same) else { continue }
+        for id in bookmarks[i].targets {
+            let there = labels.remove(id) ?? []
+            there.push(label.clone())
+            labels.insert(id.clone(), move there)
+        }
+    }
+    g.labels = .Some(move labels)
+}
+
+/// The label of bookmark `at`, given those of the same name. A local one has * when it is on no remote, and ↑ and ↓ with
+/// the commits it is ahead of and behind its remotes. A remote one in step with the local one has none, and neither has
+/// the made-up "git" remote's when it adds nothing.
+priv fn bookmark_label(all: Vec<jjevolved.model.Bookmark>, at: u64, same: Vec<u64>) -> Option<str> {
+    let b = all[at]
+    let name = jjevolved.repository.terminal_text(b.name)
+    let conflict = if b.has_conflict { "!" } else { "" }
+    let is_real = jjevolved.model.is_real_remote(b)
+    if !b.remote.is_empty() {
+        for i in same {
+            let local = all[i]
+            if !local.remote.is_empty() { continue }
+            let is_in_step = !local.has_conflict && !b.has_conflict && local.targets.len() == 1 && b.targets.len() == 1
+                && local.targets[0] == b.targets[0]
+            if is_in_step && (b.is_tracked || !is_real) { return .None }
+            let is_covered = local.has_conflict && !is_real
+            for id in b.targets { if !local.targets.contains(id) { is_covered = false } }
+            if is_covered { return .None }
+            break
+        }
+        return .Some("[$name@${jjevolved.repository.terminal_text(b.remote)}$conflict]")
+    }
+    let ahead: u64 = 0
+    let behind: u64 = 0
+    for i in same {
+        let other = all[i]
+        if !jjevolved.model.is_real_remote(other) || !other.is_tracked || other.targets.is_empty() { continue }
+        ahead = std.num.max(ahead, other.ahead)
+        behind = std.num.max(behind, other.behind)
+    }
+    let counts = if b.has_conflict || ahead == 0 && behind == 0 { "" } else {
+        " ${if ahead > 0 { "↑$ahead" } else { "" }}${if behind > 0 { "↓$behind" } else { "" }}"
+    }
+    .Some("[$name${if b.is_local_only { "*" } else { "" }}$conflict$counts]")
+}
+
+/// Opens the changed files under the revision `commit_id`, with the first one selected and no marks or filter. False when
+/// it isn't in the graph.
+pub fn GraphView.expand(mut g: GraphView, commit_id: str, move files: Vec<jjevolved.model.ChangedFile>, height: u64) -> bool {
+    g.files = FileList.new()
+    let _ = g.follow(commit_id, move files, height)
+    if g.files_at is .None { g.collapse(height) }
+    g.is_expanded()
+}
+
+/// Shows the files of the same change after a reload, under the commit it is now. Selection, marks and filter stay. How
+/// many marked files left the change.
+pub fn GraphView.follow(mut g: GraphView, commit_id: str, move files: Vec<jjevolved.model.ChangedFile>, height: u64) -> u64 {
+    let gone = g.files.set_files(move files)
+    g.expanded = .Some(commit_id.clone())
+    g.files_at = graph_files_at(g.snapshot, commit_id)
+    // The list first, then the revision, which matters more where both don't fit.
+    if g.files_at is .Some(at) {
+        let end = at + g.files.rows(height)
+        if end > g.scroll + height { g.scroll = end - height }
+    }
+    g.reveal(height)
+    gone
+}
+
+/// Closes the changed files.
+pub fn GraphView.collapse(mut g: GraphView, height: u64) {
+    g.expanded = .None
+    g.files_at = .None
+    g.files = FileList.new()
+    g.reveal(height)
+}
+
+/// Whether changed files are open under a revision in the graph.
+pub fn GraphView.is_expanded(g: GraphView) -> bool { g.files_at is .Some(_) }
+
+/// The row after the last one of revision `commit_id`.
+priv fn graph_files_at(snapshot: jjevolved.model.Snapshot, commit_id: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for at in 0..snapshot.graph.len() {
+        let rev = match snapshot.graph[at] {
+            .Revision { rev, .. } => rev
+            .Description { rev, .. } => rev
+            .Edge { .. } => continue
+        }
+        if rev < snapshot.revisions.len() && snapshot.revisions[rev].commit_id == commit_id { found = .Some(at + 1) }
+    }
+    found
+}
+
+/// The graph's lanes that go on below graph row `at`.
+priv fn graph_lane(snapshot: jjevolved.model.Snapshot, at: u64) -> str {
+    match snapshot.graph[at] {
+        .Description { prefix, .. } => prefix.clone()
+        .Edge { .. } => ""
+        .Revision { prefix, .. } => {
+            let out: str = ""
+            for c: u32 in prefix.chars() { out.push_scalar(if c == 0x2502 { c } else { ' ' }) }
+            out
+        }
+    }
+}
+
+/// How many rows there are to scroll through.
+priv fn graph_rows(g: GraphView, height: u64) -> u64 {
+    g.snapshot.graph.len() + (if g.is_expanded() { g.files.rows(height) } else { 0 })
+}
+
+pub fn GraphView.place(g: GraphView) -> Place {
+    let commit_id = if g.selection() is .Some(r) { r.commit_id.clone() } else { "" }
+    Place { commit_id, selected: g.selected, scroll: g.scroll }
+}
+
+/// Goes back to `place` once the snapshot it was taken from is shown again.
+pub fn GraphView.restore(mut g: GraphView, place: Place, height: u64) {
+    g.selected = place.selected
+    for i in 0..g.snapshot.revisions.len() { if g.snapshot.revisions[i].commit_id == place.commit_id { g.selected = i } }
+    if g.selected >= g.snapshot.revisions.len() { g.selected = 0 }
+    g.scroll = place.scroll
+    g.reveal(height)
+}
+
+/// Shows `snapshot`. The selection follows its commit, else its change ID while that names one revision, else stays at
+/// the same place in the list. The scroll position is kept, except to keep a selection that was on screen there.
+pub fn GraphView.set_content(mut g: GraphView, move snapshot: jjevolved.model.Snapshot, height: u64) {
+    let was_visible = if graph_heading(g, g.selected, height) is .Some(at) { at >= g.scroll && at - g.scroll < height } else { false }
+    let is_first = g.snapshot.revisions.is_empty()
+    let selected = if is_first { 0 } else { graph_recover(snapshot, g.snapshot.revisions[g.selected], g.selected) }
+    let headings = Vec.filled(snapshot.revisions.len(), NO_HEADING)
+    for at in 0..snapshot.graph.len() {
+        if snapshot.graph[at] is .Revision { rev, .. } && rev < headings.len() && headings[rev] == NO_HEADING { headings[rev] = at }
+    }
+    g.files_at = if g.expanded is .Some(id) { graph_files_at(snapshot, id) } else { .None }
+    g.labels = .None
+    g.snapshot = snapshot
+    g.headings = headings
+    g.selected = selected
+    if is_first { g.scroll = 0 }
+    if was_visible { g.reveal(height) } else { g.scroll = graph_clamp_scroll(g.scroll, graph_rows(g, height), height) }
+}
+
+/// Where `old`, once at index `at`, is in `next`: its commit, else the only revision with its change ID, else the same
+/// place.
+priv fn graph_recover(next: jjevolved.model.Snapshot, old: jjevolved.model.Revision, at: u64) -> u64 {
+    let same_change: u64 = 0
+    let found: u64 = 0
+    for i in 0..next.revisions.len() {
+        if next.revisions[i].commit_id == old.commit_id { return i }
+        if next.revisions[i].change_id == old.change_id {
+            same_change += 1
+            found = i
+        }
+    }
+    if same_change == 1 { return found }
+    if next.revisions.is_empty() { 0 } else { std.num.min(at, next.revisions.len() - 1) }
+}
+
+/// Scrolls the least that brings the selection into a view of `height` rows, and the selected file into its list. Call it
+/// when the height changes.
+pub fn GraphView.reveal(mut g: GraphView, height: u64) {
+    if g.is_expanded() { g.files.reveal(g.files.rows(height)) }
+    let rows = graph_rows(g, height)
+    let max_scroll = graph_max_scroll(rows, height)
+    let h = graph_heading(g, g.selected, height)
+    if h is .Some(at) {
+        if at < g.scroll {
+            g.scroll = at
+        } else if height > 0 && at - g.scroll >= height {
+            g.scroll = at - height + 1
+        }
+    }
+    if g.scroll > max_scroll { g.scroll = max_scroll }
+}
+
+/// Selects revision `at`, or the last one, and scrolls it into a view of `height` rows.
+pub fn GraphView.select(mut g: GraphView, at: u64, height: u64) {
+    let n = g.snapshot.revisions.len()
+    g.selected = if n == 0 { 0 } else if at >= n { n - 1 } else { at }
+    g.reveal(height)
+}
+
+/// Moves the selection by `delta` revisions, stopping at either end.
+pub fn GraphView.move_by(mut g: GraphView, delta: i64, height: u64) {
+    let n = g.snapshot.revisions.len()
+    if n == 0 {
+        g.selected = 0
+        g.reveal(height)
+        return
+    }
+    let last = n - 1
+    let cur = if g.selected > last { last } else { g.selected }
+    if delta < 0 {
+        let back = std.i64.unsigned_abs(delta)
+        g.selected = if back > cur { 0 } else { cur - back }
+    } else {
+        let fwd = delta.to_u64()
+        let room = last - cur
+        g.selected = if fwd > room { last } else { cur + fwd }
+    }
+    g.reveal(height)
+}
+
+/// Selects the working copy. False when it isn't in the graph.
+pub fn GraphView.select_working_copy(mut g: GraphView, height: u64) -> bool {
+    for at in 0..g.snapshot.revisions.len() {
+        if g.snapshot.revisions[at].is_working_copy {
+            g.select(at, height)
+            return true
+        }
+    }
+    false
+}
+
+/// Scrolls by `delta` rows and leaves the selection alone, as the mouse wheel does.
+pub fn GraphView.scroll_by(mut g: GraphView, delta: i64, height: u64) {
+    let rows = graph_rows(g, height)
+    let max_scroll = graph_max_scroll(rows, height)
+    let cur = if g.scroll > max_scroll { max_scroll } else { g.scroll }
+    if delta < 0 {
+        let back = std.i64.unsigned_abs(delta)
+        g.scroll = if back > cur { 0 } else { cur - back }
+    } else {
+        let fwd = delta.to_u64()
+        let room = max_scroll - cur
+        g.scroll = if fwd > room { max_scroll } else { cur + fwd }
+    }
+}
+
+/// Draws `height` rows of `width` columns. Clicking a revision's row sends `pick` with its index, and clicking a changed
+/// file `pick_file` with its place among those shown.
+pub fn GraphView.draw<Msg>(
+    g: GraphView, mut v: tui.View<Msg>, theme: jjevolved.ui.Theme, width: u16, height: u16, pick: u64 -> Msg, pick_file: u64 -> Msg,
+) {
+    let h = height.to_u64()
+    let rows = graph_rows(g, h)
+    let scroll = graph_clamp_scroll(g.scroll, rows, h)
+    let has_bar = rows > h
+    let text_width = if has_bar && width > 0 { width - 1 } else { width }
+    let list_rows = if g.is_expanded() { g.files.rows(h) } else { 0 }
+    let files_at = g.files_at ?? rows
+    let lane = if g.is_expanded() { graph_lane(g.snapshot, files_at - 1) } else { "" }
+    v.row(tui.Box.fixed(width, height)) { mut v =>
+        v.col(tui.Box.fixed(text_width, height)) { mut v =>
+            for row in scroll..std.num.min(rows, scroll + h) {
+                if row >= files_at && row < files_at + list_rows {
+                    g.files.draw_row(mut v, theme, lane, row - files_at, list_rows, text_width, pick_file)
+                } else {
+                    graph_draw_row(g, mut v, theme, if row < files_at { row } else { row - list_rows }, text_width, pick)
+                }
+            }
+        }
+        if has_bar { jjevolved.ui.draw_scrollbar(mut v, theme, height, rows, scroll) }
+    }
+}
+
+/// Draws graph row `at`.
+priv fn graph_draw_row<Msg>(g: GraphView, mut v: tui.View<Msg>, theme: jjevolved.ui.Theme, at: u64, width: u16, pick: u64 -> Msg) {
+    let row = g.snapshot.graph[at]
+    // An edge belongs to no revision.
+    let (rev, prefix, is_heading) = match row {
+        .Revision { rev, prefix } => (rev, prefix.clone(), true)
+        .Description { rev, prefix } => (rev, prefix.clone(), false)
+        .Edge { text } => (std.u64.MAX, text.clone(), false)
+    }
+    let first = v.decl.spans.len()
+    let .Some(r) = g.snapshot.revisions.get_view(rev) else {
+        let line = v.open_rich(width: .fixed(width), height: .fixed(1), background: theme.panel)
+        v.span("   ")
+        jjevolved.ui.graph_spans(mut v, prefix, theme)
+        end_graph_row(mut v, move line, first, width)
+        return
+    }
+    // An expanded revision leaves the highlight to its files.
+    let is_open = g.is_expanded() && g.expanded == .Some(r.commit_id.clone())
+    let is_selected = rev == g.selected && !is_open
+    let is_match = g.matches.contains(r.commit_id)
+    let back = if is_selected { theme.selected } else if is_match { theme.matched } else { theme.panel }
+    let line = v.open_rich(width: .fixed(width), height: .fixed(1), background: back)
+    if is_heading && g.marks.contains(r.commit_id) {
+        v.span("●", foreground: theme.accent, bold: true)
+    } else if is_heading && is_open {
+        v.span("▾", foreground: theme.text, bold: true)
+    } else {
+        v.span(if is_selected { theme.cursor_bar() } else { " " }, foreground: theme.accent, bold: true)
+    }
+    let marker = if !is_heading { " " } else if g.outside.contains(r.commit_id) { "+" } else if is_match { "*" } else { " " }
+    v.span("$marker ", foreground: theme.accent, bold: true)
+    jjevolved.ui.graph_spans(mut v, prefix, theme)
+    if is_heading {
+        jjevolved.ui.change_id_spans(mut v, jjevolved.model.short_change_id(r), r.change_prefix, theme)
+        if g.labels is .Some(labels) {
+            if labels.get_view(r.commit_id) is .Some(there) {
+                for i in 0..there.len() { v.span(" ${there[i]}", foreground: theme.bookmark) }
+            }
+        } else {
+            jjevolved.ui.bookmark_spans(mut v, r.bookmarks, theme)
+        }
+        if r.has_conflict { v.span(" ! conflict", foreground: theme.conflict) }
+    } else {
+        v.span(first_line(r.description), foreground: theme.text, bold: is_selected && !theme.has_band())
+    }
+    end_graph_row(mut v, move line, first, width)
+    v.on_click(pick(rev))
+}
+
+priv fn end_graph_row<Msg>(mut v: tui.View<Msg>, move row: tui.RichGroup, first: u64, width: u16) {
+    jjevolved.ui.cut_spans(mut v, first, width)
+    v.end_rich(move row)
+}
+
+priv fn first_line(description: str) -> str {
+    let end = description.find("\n") ?? description.len()
+    if end == 0 { "(no description)" } else { jjevolved.ui.clean(description[0..end].clone()) }
+}
+
+priv fn graph_max_scroll(rows: u64, height: u64) -> u64 {
+    if rows > height { rows - height } else { 0 }
+}
+
+priv fn graph_clamp_scroll(scroll: u64, rows: u64, height: u64) -> u64 {
+    let max_scroll = graph_max_scroll(rows, height)
+    if scroll > max_scroll { max_scroll } else { scroll }
+}
+
+/// The row revision `rev` starts on in a view of `height` rows.
+priv fn graph_heading(g: GraphView, rev: u64, height: u64) -> Option<u64> {
+    if rev < g.headings.len() {
+        let h = g.headings[rev]
+        if h == NO_HEADING { return .None }
+        // Files open above it push it down.
+        let pushed = if g.files_at is .Some(at) && at <= h { g.files.rows(height) } else { 0 }
+        .Some(h + pushed)
+    } else {
+        .None
+    }
+}

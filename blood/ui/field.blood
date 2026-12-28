@@ -1,0 +1,187 @@
+/// A text field: one line, or an area whose long lines wrap between words.
+namespace jjevolved.ui
+
+/// Typed text with its caret. It knows the editing keys only; what Enter, Escape and Tab do is the app's to say.
+pub struct Field {
+    priv input: tui.TextInputState
+    priv is_area: bool
+    /// The first wrapped row an area shows.
+    priv top: u64 = 0
+    /// The first column a line shows.
+    priv left: u64 = 0
+}
+
+/// Text broken into rows, and where the caret is among them.
+priv struct FieldRows { rows: Vec<str>, col: u64, row: u64 }
+
+/// A one-line field with `text` in it and the caret at its end. Line breaks become spaces.
+pub fn Field.line(text: str) -> Field {
+    Field { input: tui.TextInputState.single_line().with_text(text.clone()), is_area: false }
+}
+
+/// A field of several lines, with the caret at the end of `text`.
+pub fn Field.area(text: str) -> Field {
+    Field { input: tui.TextInputState.multiline().with_text(text.clone()), is_area: true }
+}
+
+pub fn Field.text(f: Field) -> str { f.input.text() }
+
+/// The caret's place, in bytes from the start.
+pub fn Field.caret(f: Field) -> u64 { f.input.caret() }
+
+/// Replaces the text and puts the caret at byte `caret`, or at the start of the character around it. This can't be undone.
+pub fn Field.set(mut f: Field, text: str, caret: u64) {
+    f.input.set_text(text.clone())
+    f.top = 0
+    f.left = 0
+    // tui has no way to place the caret, only keys that move it.
+    while f.input.caret() > caret {
+        let before = f.input.caret()
+        let _ = f.input.handle_key(tui.KeyEvent { code: terminal.KEY_LEFT })
+        if f.input.caret() == before { break }
+    }
+}
+
+/// Types `text` at the caret, as Enter does with a line break in an area.
+pub fn Field.insert(mut f: Field, text: str) { let _ = f.input.insert(text) }
+
+/// Inserts pasted text, without anything a terminal would act on.
+pub fn Field.paste(mut f: Field, text: str) {
+    if f.is_area || !terminal.has_term_hazard(text) {
+        let _ = f.input.paste(text)
+        return
+    }
+    // PasteReader has already replaced each CSI with one ESC. Drop just that marker, never the next character.
+    // Line ends disappear too. A tab stays one editable character; only its drawing takes two columns.
+    let kept = std.text.with_capacity(text.len())
+    for c: u32 in text.chars() {
+        if c == '\t' || !terminal.is_term_hazard(c) { kept.push_scalar(c) }
+    }
+    if !kept.is_empty() { f.insert(kept) }
+}
+
+/// Handles a typing, deleting or moving key. Whether it changed the text or moved the caret.
+pub fn Field.key(mut f: Field, code: u32, mods: u8) -> bool {
+    let revision = f.input.rev()
+    let caret = f.input.caret()
+    let is_ctrl = (mods & terminal.MOD_CTRL) != 0
+    let is_alt = (mods & terminal.MOD_ALT) != 0
+    let letter = tui.engine.lower_ascii(code)
+    if code == terminal.KEY_ENTER || code == 10 || code == terminal.KEY_ESCAPE { return false }
+    if is_ctrl && !is_alt && letter == 'd' {
+        field_press(mut f, terminal.KEY_DELETE, 0)
+    } else if is_ctrl && !is_alt && letter == 'b' {
+        field_press(mut f, terminal.KEY_LEFT, 0)
+    } else if is_ctrl && !is_alt && letter == 'f' {
+        field_press(mut f, terminal.KEY_RIGHT, 0)
+    } else if is_alt && !is_ctrl && letter == 'b' {
+        field_press(mut f, terminal.KEY_LEFT, terminal.MOD_ALT)
+    } else if is_alt && !is_ctrl && letter == 'f' {
+        field_press(mut f, terminal.KEY_RIGHT, terminal.MOD_ALT)
+    } else if is_alt && !is_ctrl && letter == 'd' {
+        field_press(mut f, terminal.KEY_RIGHT, terminal.MOD_ALT)
+        let end = f.input.caret()
+        let _ = f.input.replace_range(caret, end, "")
+    } else if is_alt && code == terminal.KEY_BACKSPACE {
+        field_press(mut f, 'w', terminal.MOD_CTRL)
+    } else if is_alt && code >= 32 && code < 127 {
+        // tui would type the letter.
+        return false
+    } else {
+        field_press(mut f, code, mods)
+    }
+    f.input.rev() != revision || f.input.caret() != caret
+}
+
+priv fn field_press(mut f: Field, code: u32, mods: u8) { let _ = f.input.handle_key(tui.KeyEvent { code, mods }) }
+
+/// Remembers where a field of this size is scrolled to, so that moving the caret back doesn't scroll until it has to.
+/// Call it after a key and when the size changes.
+pub fn Field.reveal(mut f: Field, width: u16, height: u16, method: ui.tokens.WidthMethod) {
+    if !f.is_area {
+        f.left = line_left(f.left, line_col(f, method), width.to_u64())
+        return
+    }
+    let placed = field_rows(f, width.to_u64(), method)
+    f.top = field_top(f.top, placed.row, placed.rows.len(), height.to_u64())
+}
+
+/// Draws the field, or `placeholder` while it is empty. `is_muted` is for text that typing would replace.
+pub fn Field.draw<Msg>(
+    f: Field, mut v: tui.View<Msg>, key: str, theme: Theme, width: u16, height: u16, placeholder: str = "", is_muted: bool = false,
+) {
+    if width == 0 || height == 0 { return }
+    let color = if is_muted { theme.muted } else { theme.text }
+    if f.input.is_empty() {
+        v.input_box(key, placeholder, tui.InputOptions {
+            width: .fixed(width), height: .fixed(height), foreground: color, placeholder_color: theme.muted
+            multiline: f.is_area, is_placeholder: true
+        })
+        return
+    }
+    if !f.is_area {
+        let text = f.input.text()
+        let col = line_col(f, v.width_method)
+        let scroll = line_left(f.left, col, width.to_u64())
+        v.input_box(key, text.replace("\t", "  "), tui.InputOptions {
+            width: .fixed(width), height: .fixed(1), foreground: color, cursor_col: col.to_u32(), scroll_x: scroll.to_u32()
+        })
+        return
+    }
+    let placed = field_rows(f, width.to_u64(), v.width_method)
+    let h = height.to_u64()
+    let top = field_top(f.top, placed.row, placed.rows.len(), h)
+    let shown = std.text.join(placed.rows.slice(top, std.num.min(placed.rows.len(), top + h)), "\n")
+    v.input_box(key, shown, tui.InputOptions {
+        width: .fixed(width), height: .fixed(height), foreground: color, multiline: true
+        cursor_col: placed.col.to_u32(), cursor_row: (placed.row - top).to_u32()
+    })
+}
+
+priv fn line_col(f: Field, method: ui.tokens.WidthMethod) -> u64 { ui.tokens.str_width_range_with(f.input.text(), 0, f.input.caret(), method, 2) }
+
+/// The first column to show, as near to `left` as keeps a fifth of `width` free on both sides of the caret at `col`.
+priv fn line_left(left: u64, col: u64, width: u64) -> u64 {
+    let margin = std.num.min(std.num.max(1, width / 5), std.u64.saturating_sub(width, 1) / 2)
+    // The caret takes a column too.
+    let least = std.u64.saturating_sub(col + margin + 1, width)
+    let most = std.u64.saturating_sub(col, margin)
+    std.num.max(least, std.num.min(left, most))
+}
+
+/// The first row to show of `rows`, as near to `top` as keeps `row` among the `height` shown.
+priv fn field_top(top: u64, row: u64, rows: u64, height: u64) -> u64 {
+    let least = std.u64.saturating_sub(row + 1, height)
+    let most = std.num.min(row, std.u64.saturating_sub(rows, height))
+    std.num.max(least, std.num.min(top, most))
+}
+
+priv fn field_rows(f: Field, width: u64, method: ui.tokens.WidthMethod) -> FieldRows {
+    let text = f.input.text()
+    let caret = f.input.caret()
+    // The last column is kept for the caret behind a full row.
+    let cols = std.num.max(1, std.u64.saturating_sub(width, 1))
+    let out = FieldRows { rows: [], col: 0, row: 0 }
+    let start: u64 = 0
+    loop {
+        let end = text.find_from("\n", start) ?? text.len()
+        let at = start
+        loop {
+            let part = ui.tokens.wrap_break_with(text, at, end, cols, method)
+            let is_last = part.next >= end
+            // Between two rows, the caret is at the start of the second.
+            if caret >= at && (caret < part.next || is_last && caret <= end) {
+                out.row = out.rows.len()
+                out.col = std.num.min(cols, ui.tokens.str_width_with(text[at..caret], method))
+            }
+            // A line's trailing spaces are text being typed, so they stay on its last row.
+            let shown_end = if is_last { end } else { part.end }
+            out.rows.push(text[at..shown_end].clone())
+            if is_last { break }
+            at = part.next
+        }
+        if end >= text.len() { break }
+        start = end + 1
+    }
+    out
+}

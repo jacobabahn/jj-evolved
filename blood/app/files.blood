@@ -1,0 +1,168 @@
+/// Looking through the files a change touches, one diff at a time.
+namespace jjevolved.app
+
+priv const REWRITTEN: str = "The change was rewritten, so its files are being read again. Press S again once they are listed."
+
+/// `l`: reads the files of the selected change, then lists them under it.
+fn State.start_files(mut s: State) {
+    let .Some(revision) = s.graph.snapshot.revisions.get_cloned(s.graph.selected) else { return }
+    s.begin(.Files)
+    s.announce("Loading changed files…")
+    s.ask_files(revision)
+}
+
+priv fn State.ask_files(mut s: State, revision: jjevolved.model.Revision) {
+    s.files_request += 1
+    s.is_reading_files = true
+    s.effects.push(.Run(.Files { request: s.files_request, revision: revision.clone() }))
+}
+
+/// Whether the field in the status row has the keys.
+fn State.is_typing(s: State) -> bool { s.help.is_none() && s.mode is .Files { files: Files { typing: .Some(_), .. } } }
+
+fn State.on_files(mut s: State, revision: jjevolved.model.Revision, move files: Vec<jjevolved.model.ChangedFile>) {
+    s.is_reading_files = false
+    let height = s.rows_inside()
+    if s.mode.clone() is .Files { files: open } {
+        // The change was rewritten. Its files are the new commit's now.
+        if open.revision.change_id != revision.change_id { return }
+        s.mode = .Files { files: Files { revision: revision.clone(), typing: open.typing.clone() } }
+        let gone = s.graph.follow(revision.commit_id, move files, height)
+        if gone > 0 { s.report("$gone selected ${if gone == 1 { "file" } else { "files" }} left the change.", false) } else if s.message == REWRITTEN { s.report("The files of the rewritten change are listed. Press S again to squash.", false) }
+        s.load_diff(true)
+        s.ask_waiting_diff()
+        return
+    }
+    if !s.is_busy || s.work != Work.Files { return }
+    s.is_busy = false
+    s.end_announcement()
+    if !s.graph.expand(revision.commit_id, move files, height) { return }
+    s.focus = Pane.Revisions
+    s.mode = .Files { files: Files { revision: revision.clone() } }
+    s.load_diff(false)
+    s.ask_waiting_diff()
+}
+
+fn State.on_no_files(mut s: State, message: str, now: u64) {
+    s.is_reading_files = false
+    if s.is_busy && s.work == Work.Files {
+        s.is_busy = false
+        s.report(message, true)
+        s.refresh_if_wanted(now)
+    } else if s.mode is .Files { .. } {
+        s.report(message, true)
+    }
+}
+
+/// After a reload: keeps the files on their change, reads them again when it was rewritten, and closes them when it is gone.
+fn State.follow_files(mut s: State) {
+    let .Files { files } = s.mode.clone() else { return }
+    let .Some(now) = s.graph.snapshot.revisions.get_cloned(s.graph.selected) else { return s.lose_files() }
+    if now.change_id != files.revision.change_id { return s.lose_files() }
+    if now.commit_id != files.revision.commit_id { s.ask_files(now) }
+}
+
+/// Whether the files on screen are those of the commit the change is now. Actions on chosen files refuse to start before.
+/// If they aren't it says so, and reads them again unless that is under way.
+fn State.has_current_files(mut s: State, files: Files) -> bool {
+    if s.graph.selection() is .Some(now) && now.commit_id == files.revision.commit_id { return true }
+    s.report(REWRITTEN, true)
+    if !s.is_reading_files { s.follow_files() }
+    false
+}
+
+priv fn State.lose_files(mut s: State) {
+    s.close_files()
+    s.report("Collapsed changed files: the change left the graph.", false)
+}
+
+fn State.close_files(mut s: State) {
+    // A reply that is still coming is for a list that is closed.
+    s.files_request += 1
+    s.is_reading_files = false
+    let height = s.rows_inside()
+    s.mode = .Browse
+    s.graph.collapse(height)
+    s.fit_panes()
+    s.reload_diff()
+}
+
+/// Shows the diff of the file the user went to.
+fn State.follow_file(mut s: State, now: u64) {
+    let height = s.rows_inside()
+    s.graph.reveal(height)
+    s.follow_move(now)
+}
+
+fn State.on_files_key(mut s: State, files: Files, code: u32, now: u64) {
+    match code {
+        'q' => s.effects.push(.Quit)
+        '?' => {
+            s.help = .Some(0)
+            s.report("", false)
+            s.fit_panes()
+        }
+        'p' => s.toggle_preview()
+        _ if code == terminal.KEY_ESCAPE || code == 'h' || code == 'l' || code == terminal.KEY_LEFT || code == terminal.KEY_RIGHT => {
+            if !s.graph.files.filter().is_empty() {
+                s.set_filter("", now)
+            } else if !s.is_busy {
+                s.close_files()
+            }
+        }
+        ' ' => if s.graph.files.selected_path().is_some() { s.graph.files.toggle_mark() } else { s.report("No file to select.", false) }
+        'S' => if !s.is_busy { s.squash_files() }
+        'c' => {
+            let count = s.graph.files.clear_marks()
+            s.report(if count == 0 { "No files are selected." } else { "Unselected $count ${if count == 1 { "file" } else { "files" }}." }, false)
+        }
+        '/' => {
+            let filter = s.graph.files.filter()
+            s.field = jjevolved.ui.Field.line(filter)
+            s.focus = Pane.Revisions
+            s.mode = .Files { files: Files { revision: files.revision.clone(), typing: .Some(filter) } }
+        }
+        'j' | 'k' => {
+            let delta: i64 = if code == 'j' { 1 } else { -1 }
+            if s.focus == Pane.Preview { s.preview.scroll_by(delta) } else if s.graph.files.move_by(delta) { s.follow_file(now) }
+        }
+        _ if code == terminal.KEY_ENTER => {
+            if !s.is_preview_shown { s.toggle_preview() }
+            s.focus = Pane.Preview
+        }
+        _ if code == terminal.KEY_TAB => if s.is_preview_shown {
+            s.focus = if s.focus == Pane.Preview { Pane.Revisions } else { Pane.Preview }
+        }
+        _ if code == terminal.KEY_PAGE_DOWN => s.preview.page(1)
+        _ if code == terminal.KEY_PAGE_UP => s.preview.page(-1)
+        _ => {}
+    }
+}
+
+/// A key while the filter is typed. The list follows every one.
+fn State.on_filter_key(mut s: State, code: u32, mods: u8, now: u64) {
+    let .Files { files } = s.mode.clone() else { return }
+    if code == terminal.KEY_ENTER || code == terminal.KEY_ESCAPE {
+        s.mode = .Files { files: Files { revision: files.revision.clone() } }
+        if code == terminal.KEY_ESCAPE && files.typing is .Some(before) { s.set_filter(before, now) }
+        return
+    }
+    let _ = s.field.key(code, mods)
+    let text = s.field.text()
+    s.set_filter(text, now)
+}
+
+fn State.paste_filter(mut s: State, text: str, now: u64) {
+    s.field.paste(text)
+    let filter = s.field.text()
+    s.set_filter(filter, now)
+}
+
+priv fn State.set_filter(mut s: State, text: str, now: u64) {
+    if s.graph.files.filter() == text { return }
+    let is_other = s.graph.files.set_filter(text)
+    let height = s.rows_inside()
+    s.graph.reveal(height)
+    // With every file hidden the preview names the filter, which changed.
+    if is_other || s.graph.files.selected_path().is_none() { s.follow_move(now) }
+}

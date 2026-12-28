@@ -1,0 +1,124 @@
+/// The graph a mutation would leave. jj runs the real command and records its operation without making it current, so the
+/// repository, its operation log and the working copy stay as they are.
+namespace jjevolved.repository
+
+/// What the two trees show: the ends of the move, and the changes to mark.
+priv struct TreeScope {
+    revision: jjevolved.model.Revision
+    destination: jjevolved.model.Revision
+    insert_before: Option<jjevolved.model.Revision> = .None
+    moving: Vec<jjevolved.model.Revision>
+    /// Existing revisions an insert moves onto the rebased ones.
+    following: Vec<jjevolved.model.Revision> = []
+}
+
+/// `projected` is the operation the mutation would make, from `project_operation`.
+priv fn compare_trees(root: str, scope: TreeScope, operation_id: str, projected: str) -> jjevolved.model.TreeComparison needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    let source = scope.revision.commit_id.clone()
+    let context = "$source:: | ${scope.destination.commit_id}:: | parents($source)"
+    let focus: Vec<str> = [scope.revision.change_id.clone(), scope.destination.change_id.clone()]
+    if scope.insert_before is .Some(b) {
+        context.push(" | ${b.commit_id}::")
+        focus.push(b.change_id.clone())
+    }
+    // Change IDs, because the commits get new IDs.
+    let changes = run(root, ["--at-op", operation_id.clone(), "log", "--no-graph", "--limit", "200", "-r", context, "-T", "change_id ++ \"\\n\""])?.trim().split("\n")
+    for change in changes {
+        if !valid_change_id(change) { fail jj_error("Unexpected change ID in preview context.") }
+    }
+
+    let affected = "(${present(changes, "")} | ${present(focus, "::")})"
+    let revset = "$affected | parents($affected)"
+    let marker = "if(${among(scope.moving)}, \"● \", if(${among(scope.following)}, \"↳ \", \"\")) ++ "
+    let row = "change_id.shortest(8) ++ \" \" ++ local_bookmarks.map(|b| \"[\" ++ b.name() ++ if(b.conflict(), \"!\") ++ \"]\").join(\" \") ++ if(conflict, \" ! conflict\") ++ \"\\n\" ++ coalesce(description.first_line(), \"(no description)\") ++ \"\\n\""
+    let prefix = "\"[\" ++ json(change_id) ++ \",\" ++ json(change_id.shortest().prefix()) ++ \"]\" ++ \"\\n\""
+    let commands: Vec<Vec<str>> = []
+    for op in [operation_id.clone(), projected.clone()] {
+        let log: Vec<str> = ["--at-op", op.clone(), "log", "--config", "ui.log-word-wrap=false", "--limit", "40", "-r", revset.clone(), "-T"]
+        let tree = log.clone()
+        tree.push("$marker$row")
+        commands.push(tree)
+        log.append_move([prefix.clone(), "--no-graph"])
+        commands.push(log)
+    }
+    if projected != operation_id { commands.push(conflicts_args(operation_id, projected)) }
+    let out = run_all(root, commands)?
+    jjevolved.model.TreeComparison {
+        before: terminal_text(out[0]), before_prefixes: parse_prefixes(out[1])?
+        after: terminal_text(out[2]), after_prefixes: parse_prefixes(out[3])?
+        new_conflicts: if out.len() > 4 { count_new_conflicts(out[4]) } else { 0 }
+    }
+}
+
+priv fn present(ids: [str], suffix: str) -> str {
+    let terms: Vec<str> = []
+    for id in ids { terms.push("present($id)$suffix") }
+    std.text.join(terms, " | ")
+}
+
+/// A template condition: whether a row's change is one of `revisions`.
+priv fn among(revisions: [jjevolved.model.Revision]) -> str {
+    if revisions.is_empty() { return "false" }
+    let ids: Vec<str> = []
+    for r in revisions { ids.push(r.change_id.clone()) }
+    "\" ${std.text.join(ids, " ")} \".contains(\" \" ++ change_id ++ \" \")"
+}
+
+/// Runs `args` without making the result current, and answers its operation, or the same one when nothing would change.
+priv fn project_operation(root: str, operation_id: str, args: [str]) -> str needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    let all: Vec<str> = ["--at-op", operation_id.clone(), "--no-integrate-operation"]
+    for a in args { all.push(a.clone()) }
+    let said = run_output(root, all)?
+    projected_id(operation_id, "${said.stdout}\n${said.stderr}")?
+}
+
+/// The operation jj announced. It also prints descriptions, which anyone may have written, but only after other text on
+/// their line. So only whole lines count, and the last announcement wins.
+priv fn projected_id(operation_id: str, said: str) -> str fails { jjevolved.model.JjError } {
+    let announcement = "Operation left uncommitted because --no-integrate-operation was requested: "
+    let announced = ""
+    let is_unchanged = false
+    for line in said.split("\n") {
+        if line == "Nothing changed." { is_unchanged = true }
+        if !line.starts_with(announcement) { continue }
+        let id = line[announcement.len()..]
+        let is_id = !id.is_empty()
+        for i in 0..id.len() { is_id = is_id && is_hex_digit(id.byte(i)) }
+        if is_id { announced = id.clone() }
+    }
+    if !announced.is_empty() { return announced }
+    if is_unchanged { return operation_id.clone() }
+    fail jj_error("jj did not return a preview operation ID. Cannot inspect the result.")
+}
+
+/// Lists the conflicted commits only one of the two operations shows: `-` for the old one's and `+` for the new one's.
+/// jj's own message counts conflict roots, and a rewrite can also conflict changes outside the source's stack.
+priv fn conflicts_args(before: str, after: str) -> Vec<str> {
+    let old = "at_operation($before, visible_heads())"
+    let new = "at_operation($after, visible_heads())"
+    ["--at-op", after.clone(), "log", "--no-graph", "-r", "($old..$new | $new..$old) & conflicts()", "-T", "if(hidden, \"-\", \"+\") ++ change_id ++ \"\\n\""]
+}
+
+priv fn count_new_conflicts(rows: str) -> u64 {
+    let old: Set<str> = Set.new()
+    let new: Set<str> = Set.new()
+    for row in rows.split("\n") {
+        if row.is_empty() { continue }
+        let id = row[1..].clone()
+        if row.starts_with("-") { let _ = old.insert(id) } else { let _ = new.insert(id) }
+    }
+    let count: u64 = 0
+    for id in new.items_view() { if !old.contains(id) { count += 1 } }
+    count
+}
+
+priv fn parse_prefixes(output: str) -> Vec<jjevolved.model.ChangePrefix> fails { jjevolved.model.JjError } {
+    let prefixes: Vec<jjevolved.model.ChangePrefix> = []
+    for line in output.split("\n") {
+        if line.is_empty() { continue }
+        let row = std.json.decode<Vec<str>>(line) catch { std.json.Bad { .. } => fail jj_error("Unexpected jj prefix record.") }
+        if row.len() != 2 { fail jj_error("Unexpected jj prefix record.") }
+        prefixes.push(jjevolved.model.ChangePrefix { change_id: row[0].clone(), prefix: row[1].clone() })
+    }
+    prefixes
+}

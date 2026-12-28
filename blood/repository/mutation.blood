@@ -1,0 +1,385 @@
+/// Reviewing a mutation and applying exactly what was reviewed.
+namespace jjevolved.repository
+
+/// Works out what `action` would do, without doing it. The working copy is snapshotted first, as jj itself would.
+pub fn prepare(helper: Helper, action: jjevolved.model.Mutation) -> jjevolved.model.PreparedMutation needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    // Refuses what can't be a command before anything runs.
+    if !(action is .FetchAll { .. }) { let _ = mutation_args(action)? }
+    run(helper.root, ["status"])?
+    let operation_id = helper.op_id()?
+    let prepared = action.clone()
+    let summary = ""
+    let trees: Option<jjevolved.model.TreeComparison> = .None
+    let disk = jjevolved.model.DiskChanges {}
+    let caution: Option<str> = .None
+    let remotes: Vec<jjevolved.model.Remote> = []
+    match action {
+        .Fetch { remote } | .Push { remote, .. } | .Track { remote, .. } | .Untrack { remote, .. } => {
+            let review = review_remote(helper, remote, operation_id, action)?
+            summary = review.summary.clone()
+            caution = review.caution.clone()
+            remotes = review.remotes.clone()
+        }
+        .Publish { remote, revision, .. } => {
+            assert_current(helper, [revision.clone()], operation_id)?
+            let review = review_remote(helper, remote, operation_id, action)?
+            summary = review.summary.clone()
+            caution = review.caution.clone()
+            remotes = review.remotes.clone()
+        }
+        .FetchAll { remotes: chosen } => {
+            let review = review_fetch_all(helper.root, chosen)?
+            summary = review.summary.clone()
+            remotes = review.remotes.clone()
+        }
+        .BookmarkCreate { name, revision } => {
+            assert_current(helper, [revision.clone()], operation_id)?
+            summary = "Create local bookmark $name at\n${jjevolved.model.label(revision)}"
+        }
+        .BookmarkMove { name, revision } => {
+            assert_current(helper, [revision.clone()], operation_id)?
+            summary = "bookmark-move $name\nCurrent targets: ${local_targets(jj_bookmarks(helper.root, operation_id)?, name)?}\nNew target: ${jjevolved.model.label(revision)}"
+        }
+        .BookmarkRename { name, new_name } => {
+            summary = "bookmark-rename $name\nCurrent targets: ${local_targets(jj_bookmarks(helper.root, operation_id)?, name)?}\nNew name: $new_name"
+        }
+        .BookmarkDelete { name, remotes: chosen, push } => {
+            let bookmarks = jj_bookmarks(helper.root, operation_id)?
+            let targets = local_targets(bookmarks, name)?
+            let review = review_deletion(helper.root, name, chosen, push, bookmarks)?
+            summary = "bookmark-delete $name\nCurrent targets: $targets\n${review.summary}"
+            remotes = review.remotes.clone()
+        }
+        .New { parent } => {
+            assert_current(helper, [parent.clone()], operation_id)?
+            summary = "Create an empty child of ${jjevolved.model.label(parent)}"
+        }
+        .Edit { revision } => {
+            assert_current(helper, [revision.clone()], operation_id)?
+            summary = "Make this change the working copy:\n${jjevolved.model.label(revision)}"
+        }
+        .Describe { revision, description } => {
+            assert_current(helper, [revision.clone()], operation_id)?
+            summary = "Describe ${jjevolved.model.label(revision)}\n\n$description"
+        }
+        .Abandon { revision } => {
+            assert_current(helper, [revision.clone()], operation_id)?
+            let affected = log_revisions(helper, helper.fast, "${revision.commit_id}::", operation_id, .Some(200))?
+            summary = "Abandon ${jjevolved.model.label(revision)}\n\nAffected revision/descendant context (up to 200):\n${labels(affected, "")}\n\nDescendants may be rewritten and conflicts may result."
+            let result = project_operation(helper.root, operation_id, mutation_args(action)?)?
+            disk = disk_changes(helper.root, operation_id, result)?
+        }
+        .Squash { squash } => {
+            assert_current(helper, [squash.revision.clone(), squash.destination.clone()], operation_id)?
+            let full = complete_squash(helper, squash)?
+            prepared = .Squash { squash: full.clone() }
+            summary = squash_summary(helper, squash)?
+            let result = project_operation(helper.root, operation_id, mutation_args(prepared)?)?
+            let scope = TreeScope { revision: squash.revision.clone(), destination: squash.destination.clone(), moving: [squash.revision.clone()] }
+            trees = .Some(compare_trees(helper.root, scope, operation_id, result)?)
+            disk = disk_changes(helper.root, operation_id, result)?
+        }
+        .Rebase { rebase } => {
+            assert_current(helper, [rebase.revision.clone()], operation_id)?
+            let targets: Vec<jjevolved.model.Revision> = [rebase.destination.clone()]
+            if rebase.insert_before is .Some(b) { targets.push(b.clone()) }
+            assert_current(helper, targets, operation_id, true)?
+            let scope = review_scope(helper, rebase, operation_id)?
+            summary = scope.summary.clone()
+            let result = project_operation(helper.root, operation_id, mutation_args(action)?)?
+            trees = .Some(compare_trees(helper.root, TreeScope {
+                revision: rebase.revision.clone(), destination: rebase.destination.clone(), insert_before: rebase.insert_before.clone()
+                moving: scope.moving, following: scope.following
+            }, operation_id, result)?)
+        }
+        .Undo { operation } => {
+            if operation.id != operation_id { fail jj_error("The latest operation changed. Open operation history again.") }
+            let changes = run(helper.root, ["--ignore-working-copy", "--at-op=@", "op", "show", operation.id.clone(), "--no-graph", "--git", "-p"])?
+            disk = undo_changes(helper.root, operation_id, project_operation(helper.root, operation_id, mutation_args(action)?)?)?
+            summary = "Undo this exact operation by applying its inverse:\n\n${short_operation_ids(terminal_text(masked_before_diff(readable_operation(helper.root, operation.id, changes)?)))}"
+        }
+    }
+    if helper.op_id()? != operation_id { fail jj_error("Repository changed while preparing the preview. Try again.") }
+    jjevolved.model.PreparedMutation { action: prepared, operation_id, summary: terminal_text(summary), trees, disk, caution, remotes }
+}
+
+/// A local bookmark's commits, for a review.
+priv fn local_targets(bookmarks: [jjevolved.model.Bookmark], name: str) -> str fails { jjevolved.model.JjError } {
+    let found = find_bookmark(bookmarks, name, "")
+    if found.is_none() { fail jj_error("This local bookmark no longer exists. Reload bookmarks.") }
+    targets_or(found, "deleted")
+}
+
+/// Runs what was reviewed, once, and never through the helper. Refuses before running it when the repository or a reviewed
+/// remote has changed. A local change can't be cancelled: a jj that takes more than 30 s is asked to stop, and killed 5 s
+/// later. A fetch or push is asked to stop once `is_cancelled` answers true, or after 10 minutes.
+pub fn apply(root: str, prepared: jjevolved.model.PreparedMutation, is_cancelled: () -> bool) -> jjevolved.model.Applied needs { std.sys.Process, std.sys.Env, std.sys.ProcSys } fails { jjevolved.model.ApplyError } {
+    let is_remote = jjevolved.model.is_network(prepared.action)
+    let args = try {
+        let args = if is_remote { [] } else { mutation_args(prepared.action)? }
+        run(root, ["status"])?
+        if op_id(root)? != prepared.operation_id {
+            fail jj_error("Repository changed since this preview. Review the action again before applying.")
+        }
+        if !prepared.remotes.is_empty() {
+            let configured = parse_remotes(run(root, ["--ignore-working-copy", "git", "remote", "list"])?)?
+            if !has_remotes(configured, prepared.remotes) || prepared.action is .FetchAll { .. } && configured.len() != prepared.remotes.len() {
+                fail jj_error("Remote configuration changed since this preview. Review the action again.")
+            }
+        }
+        args
+    } catch { jjevolved.model.JjError { message } => fail .Refused { message } }
+    if is_remote { return apply_remote(root, prepared, is_cancelled)? }
+    apply_local(root, prepared, args)?
+}
+
+pub const REWRITTEN_MESSAGE: str = "A change was rewritten since review. Reload and review again."
+
+priv fn apply_local(root: str, prepared: jjevolved.model.PreparedMutation, args: [str]) -> jjevolved.model.Applied needs { std.sys.Process, std.sys.Env, std.sys.ProcSys } fails { jjevolved.model.ApplyError } {
+    if args[0] == "bookmark" {
+        run_write(root, args, TIMEOUT_NS, WRITE_GRACE_NS)?
+        return jjevolved.model.Applied {}
+    }
+    let marker = write_marker()
+    let all: Vec<str> = [marker.clone()]
+    for arg in args { all.push(arg.clone()) }
+    run_write(root, all, TIMEOUT_NS, WRITE_GRACE_NS) catch {
+        jjevolved.model.ApplyError.Failed { message } => return check_write(root, prepared, marker, message)?
+        _ => ?
+    }
+    check_write(root, prepared, marker)?
+}
+
+/// A full commit ID alone can still name a hidden revision after jj snapshots the folder.
+priv fn visible(id: str) -> str { "exactly($id & ::visible_heads(), 1)" }
+
+/// What `apply` passes to jj, after the global flags. Every revision is a full commit ID.
+pub fn mutation_args(action: jjevolved.model.Mutation) -> Vec<str> fails { jjevolved.model.JjError } {
+    match action {
+        .New { parent } => ["new", visible(parent.commit_id)]
+        .Edit { revision } => ["edit", visible(revision.commit_id)]
+        .Describe { revision, description } => ["describe", visible(revision.commit_id), message_arg(description)?]
+        .Abandon { revision } => ["abandon", visible(revision.commit_id)]
+        .Squash { squash } => {
+            let args: Vec<str> = ["squash", "--from", visible(squash.revision.commit_id), "--into", visible(squash.destination.commit_id)]
+            // Without either, jj would open an editor to combine two descriptions. It ends one it is given with a newline, so
+            // one that wasn't edited is never given.
+            args.push(match squash.description { .Some(d) => message_arg(d)?, .None => "--use-destination-message" })
+            args.push("--")
+            for path in squash.files { args.push(literal_path(path)) }
+            args
+        }
+        .Rebase { rebase } => {
+            let args: Vec<str> = ["rebase", if rebase.descendants { "--source" } else { "--revisions" }, visible(rebase.revision.commit_id)]
+            let destination = visible(rebase.destination.commit_id)
+            match rebase.target {
+                .Onto => args.append_move(["--onto", destination])
+                .Before => args.append_move(["--insert-before", destination])
+                .After => args.append_move(["--insert-after", destination])
+                .Between => {
+                    let .Some(before) = rebase.insert_before else { fail jj_error("Choose the revision to insert before.") }
+                    args.append_move(["--insert-after", destination, "--insert-before", visible(before.commit_id)])
+                }
+            }
+            args
+        }
+        .Undo { operation } => ["op", "revert", operation.id.clone(), "--what", "repo"]
+        .BookmarkCreate { name, revision } => ["bookmark", "create", "--revision", revision.commit_id.clone(), "--", new_bookmark_name(name)?]
+        .BookmarkMove { name, revision } => ["bookmark", "set", "--allow-backwards", "--revision", revision.commit_id.clone(), "--", new_bookmark_name(name)?]
+        .BookmarkRename { name, new_name } => ["bookmark", "rename", "--", jj_string(name), new_bookmark_name(new_name)?]
+        .BookmarkDelete { name, .. } => ["bookmark", "delete", "--", exact_name(name)]
+        .Track { remote, name } => ["bookmark", "track", "--remote", exact_name(remote), "--", exact_name(name)]
+        .Untrack { remote, name } => ["bookmark", "untrack", "--remote", exact_name(remote), "--", exact_name(name)]
+        .Fetch { remote } => fetch_args(remote)
+        .FetchAll { .. } => fail jj_error("A fetch from every remote is not a single jj command.")
+        .Push { remote, name } => push_args(remote, name)
+        .Publish { remote, name, .. } => push_args(remote, name)
+    }
+}
+
+/// One argument, so that a description starting with a dash, such as a list, isn't taken for an option.
+priv fn message_arg(description: str) -> str fails { jjevolved.model.JjError } {
+    // The system would end the argument there.
+    if description.contains("\u{0}") { fail jj_error("A description can't contain a NUL character.") }
+    "--message=$description"
+}
+
+/// A fileset naming exactly one path, whatever characters it has.
+priv fn literal_path(path: str) -> str { "root-file:${jj_string(path)}" }
+
+/// `text` as a string literal of jj's fileset and template languages. They don't know JSON's \\u escapes.
+priv fn jj_string(text: str) -> str {
+    let digits: [u8] = "0123456789abcdef"
+    let out = std.bytes.Bytes.new()
+    out.push_str("\"")
+    let bytes: [u8] = text
+    for b in bytes {
+        if b < 0x20 || b == 0x7F {
+            out.push_str("\\x")
+            out.push_bytes([digits[(b / 16).to_u64()], digits[(b % 16).to_u64()]])
+        } else {
+            if b == '"' || b == '\\' { out.push_str("\\") }
+            out.push_bytes([b])
+        }
+    }
+    out.push_str("\"")
+    out.into_str_lossy()
+}
+
+/// `s` with the old paths of renamed files among its files.
+priv fn complete_squash(h: Helper, s: jjevolved.model.Squash) -> jjevolved.model.Squash needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    let full = s.clone()
+    if !s.files.is_empty() {
+        let changed = h.files(s.revision.commit_id)?
+        for path in s.files {
+            if !changed.any({ f => f.path == path }) { fail jj_error("${shown_path(path)} is not among the changed files of ${jjevolved.model.short_change_id(s.revision)} now. Choose the files again.") }
+        }
+        for file in changed {
+            if file.source is .Some(source) && s.files.contains(file.path) && !full.files.contains(source) { full.files.push(source.clone()) }
+        }
+    }
+    full
+}
+
+/// `asked` names the files as they were chosen.
+priv fn squash_summary(h: Helper, asked: jjevolved.model.Squash) -> str needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    let shown: Vec<str> = []
+    for path in asked.files { shown.push(shown_path(path)) }
+    let names = if shown.is_empty() { "all" } else { std.text.join(shown, ", ") }
+    // Read again, because a Revision's is cleaned for showing.
+    let description = match asked.description { .Some(d) => d.clone(), .None => full_description(h.root, asked.destination.commit_id)? }
+    let changes = h.diff_files(asked.revision.commit_id, asked.files, { => false })?
+    "Squash from ${jjevolved.model.label(asked.revision)}\nInto ${jjevolved.model.label(asked.destination)}\nFiles: $names\nThe source is abandoned if emptied.\nDestination description:\n$description\n\n$changes"
+}
+
+/// `r` and every descendant, which is what a rebase with descendants moves.
+pub fn rebase_scope(helper: Helper, r: jjevolved.model.Revision) -> Vec<jjevolved.model.Revision> needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    log_revisions(helper, helper.bulk, "${r.commit_id}::", "@", .None)?
+}
+
+@derive(std.Json)
+priv struct OperationRecord { id: str, description: str, time: str, current: bool }
+
+/// The operation an undo takes back.
+pub fn latest_operation(root: str) -> jjevolved.model.Operation needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    let template = "'{\"id\":' ++ json(id) ++ ',\"description\":' ++ json(description) ++ ',\"time\":' ++ json(time.end().ago()) ++ ',\"current\":' ++ json(current_operation) ++ '}\n'"
+    let output = run(root, ["--ignore-working-copy", "--at-op=@", "op", "log", "--no-graph", "--limit", "1", "-T", template])?.trim()
+    if output.is_empty() { fail jj_error("No operation to undo.") }
+    let o = std.json.decode<OperationRecord>(output) catch { std.json.Bad { .. } => fail jj_error("Unexpected jj template record.") }
+    jjevolved.model.Operation { id: o.id.clone(), description: short_operation_ids(terminal_text(o.description)), time: terminal_text(o.time), is_current: o.current }
+}
+
+/// jj shows an operation's command, which can hold a remote's URL. File contents stay exactly as they are.
+priv fn masked_before_diff(changes: str) -> str {
+    let at = if changes.starts_with("diff --git ") { 0 } else { changes.find("\ndiff --git ") ?? changes.len() }
+    "${mask_passwords(changes[0..at])}${changes[at..]}"
+}
+
+/// jj writes operation IDs in full, 128 hex characters. The first 12, which its op log shows, still name the operation.
+priv fn short_operation_ids(text: str) -> str {
+    let bytes: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = at
+        let is_hex = true
+        while end < bytes.len() && is_word(bytes[end]) {
+            is_hex = is_hex && is_hex_digit(bytes[end])
+            end += 1
+        }
+        if end == at { end += 1 }
+        out.push_bytes(bytes[at..if is_hex && end - at >= 64 { at + 12 } else { end }])
+        at = end
+    }
+    out.into_str_lossy()
+}
+
+priv fn is_hex_digit(b: u8) -> bool { b >= '0' && b <= '9' || b >= 'a' && b <= 'f' }
+
+priv fn is_word(b: u8) -> bool { b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b == '_' }
+
+priv fn jj_error(message: str) -> jjevolved.model.JjError { jjevolved.model.JjError { message: message.clone() } }
+
+/// The revisions of `revset` as of an operation, newest first.
+priv fn log_revisions(h: Helper, lane: std.sync.Channel<Slot>, revset: str, operation_id: str, limit: Option<u64>) -> Vec<jjevolved.model.Revision> needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    let template = revision_template()
+    let output = match ask(h, lane, log_request(revset, template, limit, false, operation_id), TIMEOUT_NS, { => false })? {
+        .Some(text) => text
+        .None => {
+            let args: Vec<str> = ["--ignore-working-copy", "--at-op", operation_id.clone(), "log", "--no-graph"]
+            if limit is .Some(n) { args.append_move(["--limit", "$n"]) }
+            args.append_move(["-r", revset.clone(), "-T", template])
+            run(h.root, args)?
+        }
+    }
+    parse_log(h.root, output)?.revisions
+}
+
+/// Fails unless every revision is still a visible commit of its change.
+priv fn assert_current(h: Helper, revisions: [jjevolved.model.Revision], operation_id: str, rebase_destination: bool = false) needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    for r in revisions {
+        let visible = log_revisions(h, h.fast, "present(change_id(${r.change_id}))", operation_id, .None)?
+        if rebase_destination && visible.len() > 1 {
+            fail jj_error("The rebase destination has more than one version. Resolve the divergence or choose another destination.")
+        }
+        if !visible.any({ v => v.commit_id == r.commit_id }) {
+            fail jj_error("The selected revision has changed. Refresh and select it again.")
+        }
+    }
+}
+
+/// What a rebase moves, and the review's words for it.
+priv struct ReviewScope {
+    summary: str
+    moving: Vec<jjevolved.model.Revision>
+    /// Existing revisions an insert moves onto the rebased ones.
+    following: Vec<jjevolved.model.Revision> = []
+}
+
+priv fn review_scope(h: Helper, r: jjevolved.model.Rebase, operation_id: str) -> ReviewScope needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    let source = r.revision.commit_id.clone()
+    let how_far = if r.descendants { "selected revision and descendants" } else { "selected revision only; descendants fill the gap" }
+    let summary = "Rebase ${jjevolved.model.label(r.revision)}\n${target_summary(r)}\nScope: $how_far\n"
+    let moving: Vec<jjevolved.model.Revision> = []
+    if r.descendants {
+        moving = log_revisions(h, h.bulk, "$source::", operation_id, .None)?
+        summary.push("\n● Will rebase ${moving.len()} changes, including the source:\n${labels(moving, "● ")}\n\nTrees show up to 40 revisions; the list above includes the full rebase scope.")
+    } else {
+        moving.push(r.revision.clone())
+        let affected = log_revisions(h, h.fast, "$source::", operation_id, .Some(200))?
+        summary.push("\nAffected revision/descendant context (up to 200):\n${labels(affected, "")}")
+    }
+    let following: Vec<jjevolved.model.Revision> = []
+    if r.target != .Onto {
+        let is_after = r.target == .After
+        let anchor = match r.insert_before { .Some(b) if r.target == .Between => b.clone(), _ => r.destination.clone() }
+        let from = if is_after { "${anchor.commit_id}+::" } else { "${anchor.commit_id}::" }
+        following = log_revisions(h, h.fast, "($from) ~ ($source${if r.descendants { "::" } else { "" }})", operation_id, .Some(201))?
+        let count = if following.len() > 200 { "more than 200" } else { "${following.len()}" }
+        following.truncate(200)
+        let name = jjevolved.model.short_change_id(anchor)
+        let heading = if is_after { "Descendants of $name" } else { "$name and its descendants" }
+        summary.push(if following.is_empty() { "\n\n$heading: none move." } else {
+            "\n\n$heading also move onto the rebased changes ($count):\n${labels(following, "↳ ")}"
+        })
+    }
+    summary.push("\n\nDescendants may be rewritten and conflicts may result.")
+    ReviewScope { summary, moving, following }
+}
+
+priv fn labels(revisions: [jjevolved.model.Revision], mark: str) -> str {
+    let lines: Vec<str> = []
+    for r in revisions { lines.push("$mark${jjevolved.model.label(r)}") }
+    std.text.join(lines, "\n")
+}
+
+/// Where the rebase puts its changes, naming every boundary in full.
+priv fn target_summary(r: jjevolved.model.Rebase) -> str {
+    let destination = jjevolved.model.label(r.destination)
+    match r.target {
+        .Onto => "Onto $destination"
+        .Before => "Target: insert before $destination"
+        .After => "Target: insert after $destination"
+        .Between => "Target: between two revisions\nAfter  $destination\nBefore ${match r.insert_before { .Some(b) => jjevolved.model.label(b), .None => "(not chosen)" }}"
+    }
+}

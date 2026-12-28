@@ -1,0 +1,172 @@
+/// Typing the revset that the graph shows.
+namespace jjevolved.app
+
+const REVSET_HEIGHT: OverlayHeight = OverlayHeight.Rows { rows: 13 }
+
+/// `L`: opens the prompt with the revset that applies, which typing replaces.
+fn State.open_revset(mut s: State) {
+    // The graph stays as it is behind the prompt, so a check under way is dropped.
+    s.request += 1
+    s.is_checking = false
+    let opened = jjevolved.ui.clean(s.revset)
+    let symbols = s.completions.symbols.clone()
+    s.field = jjevolved.ui.Field.line(opened)
+    s.is_prefilled = !opened.is_empty()
+    s.completions = jjevolved.revisions.Completions.new(opened, s.recent)
+    s.completions.bookmarks = s.bookmarks.clone()
+    s.completions.symbols = symbols
+    s.completions.refresh(opened, opened.len())
+    s.mode = .Revset
+    s.report("", false)
+    s.fit_panes()
+    s.reveal_revset()
+    s.effects.push(.Run(.Symbols))
+}
+
+/// Tags and aliases come after the prompt has opened. A suggestion that was taken stays.
+fn State.on_symbols(mut s: State, symbols: jjevolved.model.RevsetSymbols) {
+    s.completions.symbols = symbols.clone()
+    s.suggest_again()
+}
+
+/// The first graph is shown before its bookmarks are read, so they can come after the prompt has opened too.
+fn State.suggest_bookmarks(mut s: State) {
+    s.completions.bookmarks = s.bookmarks.clone()
+    s.suggest_again()
+}
+
+priv fn State.suggest_again(mut s: State) {
+    if s.mode is .Revset && !s.completions.is_taken() { s.completions.refresh(s.field.text(), s.field.caret()) }
+}
+
+fn State.on_revset_key(mut s: State, code: u32, mods: u8, is_held: bool, now: u64) {
+    if s.is_busy { return }
+    let is_ctrl = (mods & terminal.MOD_CTRL) != 0
+    if code == terminal.KEY_ENTER {
+        if !is_held { s.apply_revset(now) }
+        return
+    }
+    if code == terminal.KEY_ESCAPE {
+        s.browse()
+        s.report("", false)
+        s.return_to_diff()
+        s.refresh_if_wanted(now)
+        return
+    }
+    let is_back = code == terminal.KEY_UP || code == terminal.KEY_TAB && (mods & terminal.MOD_SHIFT) != 0 || is_ctrl && code == 'p'
+    if is_back || code == terminal.KEY_DOWN || code == terminal.KEY_TAB || is_ctrl && code == 'n' {
+        if s.completions.next(is_back) is .Some((text, caret)) {
+            s.is_prefilled = false
+            s.field.set(text, caret)
+            s.reveal_revset()
+        }
+        return
+    }
+    if s.is_prefilled {
+        s.is_prefilled = false
+        let is_text = (mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)) == 0 && is_typed_text(code)
+        if is_text { s.field.set("", 0) }
+    }
+    if s.field.key(code, mods) { s.follow_revset() }
+}
+
+/// Whether the key types a character. The terminal's other keys are in the private use area.
+priv fn is_typed_text(code: u32) -> bool { code >= 32 && code != 127 && code != terminal.KEY_BACKSPACE && !(code >= 0xe000 && code <= 0xf8ff) && code < 0x110000 }
+
+fn State.paste_revset(mut s: State, text: str) {
+    if s.is_busy { return }
+    if s.is_prefilled { s.field.set("", 0) }
+    s.is_prefilled = false
+    s.field.paste(text)
+    s.follow_revset()
+}
+
+priv fn State.follow_revset(mut s: State) {
+    // An error stays until the next Enter, as nothing has said yet that the change mends it.
+    s.completions.update(s.field.text(), s.field.caret())
+    s.reveal_revset()
+}
+
+/// Keeps some of the text on both sides of the caret in view.
+priv fn State.reveal_revset(mut s: State) {
+    let (outer, _) = overlay_size(s, REVSET_HEIGHT)
+    let method = s.editor.width_method
+    s.field.reveal(if outer > 4 { outer - 4 } else { 1 }, 1, method)
+}
+
+/// Enter: loads what was typed. The prompt stays open until jj has accepted it. An empty one stands for the configured revset.
+priv fn State.apply_revset(mut s: State, now: u64) {
+    let typed = s.field.text().trim().clone()
+    s.asked_revset = s.field.text()
+    let revset: Option<str> = if typed.is_empty() { s.default_revset.clone() } else { .Some(typed) }
+    let limit = if revset is .Some(asked) && asked == s.revset { s.limit } else { PAGE }
+    s.load_revset(.Revset, revset, limit, now)
+    s.report("Loading revset…", false)
+}
+
+/// jj accepted the revset.
+fn State.close_applied_revset(mut s: State) {
+    s.recent = jjevolved.revisions.record_revset(s.recent, s.field.text())
+    s.is_message_held = false
+    s.browse()
+}
+
+/// jj's complaint about the revset `query`. A syntax error is a caret under its place in the field, which starts at
+/// `indent`, and a line that says what is wrong.
+fn revset_error(text: str, query: str, indent: u64, cols: u64, method: ui.tokens.WidthMethod) -> Vec<str> {
+    let column: u64 = 0
+    let mark = ""
+    let note = ""
+    for line in text.split("\n") {
+        if column == 0 && line.contains("--> 1:") {
+            let i = (line.find("--> 1:") ?? 0) + 6
+            while i < line.len() && line.byte(i) >= '0' && line.byte(i) <= '9' {
+                column = column * 10 + (line.byte(i) - '0').to_u64()
+                i += 1
+            }
+        }
+        let shown = line.trim()
+        if mark.is_empty() && shown.starts_with("|") {
+            let rest = shown[1..].trim()
+            if rest.starts_with("^") && rest.replace("^", "").replace("-", "").is_empty() { mark = rest.clone() }
+        }
+        if note.is_empty() && shown.starts_with("= ") { note = shown[2..].clone() }
+    }
+    if column == 0 || mark.is_empty() { return message_lines(text, cols) }
+    let first = draw_first_line(text)
+    let summary = if first.starts_with("Error: ") { first[7..].clone() } else { first }
+    let extra = if summary.ends_with(note) { "" } else { note }
+    // jj counts characters.
+    let before = ""
+    let count: u64 = 1
+    for c: u32 in query.chars() {
+        if count >= column { break }
+        before.push_scalar(c)
+        count += 1
+    }
+    let at = indent + ui.tokens.str_width_with(before, method)
+    // Where the field scrolls, a caret under it would point at nothing.
+    if indent + ui.tokens.str_width_with(query, method) > cols || at + mark.len() > cols {
+        return message_lines("$summary at column $column${if extra.is_empty() { "" } else { ": $extra" }}", cols)
+    }
+    let caret = "${std.text.repeat(" ", at)}$mark"
+    let shown = if extra.is_empty() { caret } else { ui.tokens.fit("$caret ${jjevolved.ui.clean(extra)}", cols, ui.tokens.Cut.Right) }
+    [shown, ui.tokens.fit(summary, cols, ui.tokens.Cut.Right)]
+}
+
+fn draw_revset_prompt(s: State, mut v: tui.View<Msg>) {
+    let (outer, _) = overlay_size(s, REVSET_HEIGHT)
+    let width: u16 = if outer > 2 { outer - 2 } else { 1 }
+    let theme = s.theme
+    let cols = width.to_u64()
+    let lines = if s.is_error { revset_error(s.message, s.asked_revset, 2, cols, v.width_method) } else { message_lines(s.message, cols) }
+    let color = if s.is_error { theme.conflict } else { theme.muted }
+    draw_overlay(s, mut v, "revset", "Revset", REVSET_HEIGHT) { mut v =>
+        v.row(width: .fixed(width), height: .fixed(1), gap: 0) { mut v =>
+            v.text("› ", width: .fixed(std.num.min(width, 2)), height: .fixed(1), foreground: theme.accent)
+            if width > 2 { s.field.draw(mut v, "revset-field", theme, width - 2, 1, "", s.is_prefilled) }
+        }
+        draw_message(mut v, lines, color, width)
+        s.completions.draw(mut v, theme, width)
+    }
+}

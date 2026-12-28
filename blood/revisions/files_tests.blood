@@ -1,0 +1,120 @@
+namespace jjevolved.revisions
+
+priv fn batch_file(path: str) -> jjevolved.model.ChangedFile {
+    jjevolved.model.ChangedFile { path: path.clone(), status: jjevolved.model.FileStatus.Modified }
+}
+
+priv fn batch_files() -> Vec<jjevolved.model.ChangedFile> { [batch_file("src/a.ts"), batch_file("README.md"), batch_file("src/b.ts")] }
+
+/// Three revisions of two rows each.
+priv fn batch_graph() -> GraphView {
+    let revisions: Vec<jjevolved.model.Revision> = [
+        batch_revision("c0", "zzzzzzzzzz", "first"), batch_revision("c1", "yyyyyyyyyy", "second"), batch_revision("c2", "xxxxxxxxxx", "third")
+    ]
+    let graph: Vec<jjevolved.model.GraphRow> = []
+    for i in 0..3 {
+        graph.push(.Revision { rev: i, prefix: "○  " })
+        graph.push(.Description { rev: i, prefix: "│  " })
+    }
+    let g = GraphView.new()
+    g.set_content(jjevolved.model.Snapshot { root: "", revisions, graph, has_more: false }, 12)
+    g
+}
+
+priv fn batch_draw(g: GraphView, height: u16) -> Vec<str> {
+    let app: tui.TestApp<u64> = tui.TestApp.new<u64>(60u16, height)
+    let theme = jjevolved.ui.Theme.terminal()
+    app.rt.set_theme(theme.to_tui(.Truecolor))
+    let _ = app.draw { mut v => g.draw(mut v, theme, 60u16, height, { at => at }, { at => at }) }
+    let out: Vec<str> = []
+    for row in 0..height.to_u64() { out.push(app.row(row)) }
+    out
+}
+
+test "marks survive the filter and a reload, and name what an action acts on" {
+    let l = FileList.new()
+    assert l.set_files(batch_files()) == 0
+    assert l.targets() is .Some(t) && t.label == "highlighted file"
+    l.toggle_mark()
+    let _ = l.move_by(2)
+    l.toggle_mark()
+    assert l.set_filter("readme")
+    assert l.shown_count() == 1 && l.position_text() == "1 of 3 files"
+    assert l.targets() is .Some(t) && t.label == "2 selected" && t.paths.len() == 2 && t.paths[1] == "src/b.ts"
+    assert l.set_files([batch_file("README.md"), batch_file("src/b.ts")]) == 1
+    assert l.marked().len() == 1 && l.clear_marks() == 1
+}
+
+test "a filter that hides every file leaves nothing to act on" {
+    let l = FileList.new()
+    let _ = l.set_files(batch_files())
+    assert l.set_filter("nothing")
+    assert l.selected() is .None && l.targets() is .None && !l.move_by(1)
+    assert l.set_filter("")
+    assert l.selected_path() == .Some("src/a.ts")
+}
+
+test "changed files show under their revision, on its lanes" {
+    let g = batch_graph()
+    g.select(1, 12)
+    assert g.expand("c1", batch_files(), 12)
+    g.files.toggle_mark()
+    let rows = batch_draw(g, 12)
+    assert rows[2].starts_with("▾")
+    assert rows[4].contains("│") && rows[4].contains("✓ M src/a.ts")
+    assert rows[6].contains("M src/b.ts")
+    assert rows[7].contains("xxxxxxxx")
+    g.collapse(12)
+    assert batch_draw(g, 12)[4].contains("xxxxxxxx")
+}
+
+test "a long list of files keeps to a third of the graph and scrolls" {
+    let g = batch_graph()
+    let files: Vec<jjevolved.model.ChangedFile> = []
+    for i in 0..20 { files.push(batch_file("file$i")) }
+    assert g.expand("c0", files, 12)
+    assert g.files.move_by(10)
+    g.reveal(12)
+    let rows = batch_draw(g, 12)
+    assert rows[5].contains("file10") && rows[6].contains("yyyyyyyy")
+}
+
+test "an expanded revision that leaves the graph shows no files" {
+    let g = batch_graph()
+    assert !g.expand("gone", batch_files(), 12) && !g.is_expanded()
+}
+
+test "search and revset markers sit in the gutter" {
+    let g = batch_graph()
+    g.set_navigation(["c1"], ["c2"])
+    let rows = batch_draw(g, 6)
+    assert rows[2].starts_with(" * ") && rows[4].starts_with(" + ") && rows[3].starts_with("   ")
+}
+
+test "bookmark labels say how they compare with their remotes" {
+    let g = batch_graph()
+    let main = batch_bookmark("main", "origin", "c1")
+    main.is_tracked = true
+    main.ahead = 1
+    let new = batch_bookmark("new", "", "c0")
+    new.is_local_only = true
+    let old = batch_bookmark("old", "origin", "c2")
+    old.is_tracked = true
+    g.set_bookmarks([
+        batch_bookmark("main", "", "c0"), main, batch_bookmark("main", "git", "c0"), new, batch_bookmark("old", "", "c2"), old
+    ])
+    let rows = batch_draw(g, 6)
+    assert rows[0].contains(" [main ↑1] [new*]") && !rows[0].contains("@git")
+    assert rows[2].contains(" [main@origin]")
+    assert rows[4].contains(" [old]") && !rows[4].contains("@origin")
+}
+
+test "a place is found again after another snapshot" {
+    let g = batch_graph()
+    g.select(2, 2)
+    let place = g.place()
+    let scroll = g.scroll
+    g.select(0, 2)
+    g.restore(place, 2)
+    assert g.selected == 2 && g.scroll == scroll
+}

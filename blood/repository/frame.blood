@@ -1,0 +1,58 @@
+/// What the helper writes: a JSON header line, then exactly `len` bytes. See native/PROTOCOL.md.
+namespace jjevolved.repository
+
+priv const MAX_HEADER_BYTES: u64 = 1048576
+
+/// The output wasn't a frame, so nothing more from this process can be trusted.
+@derive(Copy)
+priv struct BadFrame {}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Header {
+    len: u64
+    ready: Option<bool> = .None
+    jj_version: Option<str> = .None
+    protocol: Option<u64> = .None
+    id: Option<u64> = .None
+    ok: Option<bool> = .None
+}
+
+priv struct Frame { header: Header, payload: str }
+
+/// Splits the helper's output into frames, whatever the chunk boundaries. Read into `bytes`, then ask for `next`.
+priv struct FrameParser {
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// How far the unfinished header line has been searched for its end.
+    searched: u64 = 0
+    header: Option<Header> = .None
+    /// Where the payload begins, once there is a header.
+    start: u64 = 0
+}
+
+/// The next whole frame, or none until more bytes arrive.
+priv fn next_frame(mut p: FrameParser) -> Option<Frame> fails { BadFrame } {
+    if p.header.is_none() {
+        let all = p.bytes.view_of()
+        let at = p.searched
+        while at < all.len() && all[at] != '\n' { at += 1 }
+        p.searched = at
+        if at > MAX_HEADER_BYTES { fail BadFrame {} }
+        if at == all.len() { return .None }
+        let line = std.text.from_utf8_lossy(all[0..at])
+        p.header = .Some(std.json.decode<Header>(line) catch { std.json.Bad { .. } => fail BadFrame {} })
+        p.start = at + 1
+    }
+    let .Some(header) = p.header else { return .None }
+    if p.bytes.len() - p.start < header.len { return .None }
+    let end = p.start + header.len
+    // Decoded whole, so a character split across chunks survives.
+    let frame = Frame { header: header.clone(), payload: std.text.from_utf8_lossy(p.bytes.view_of()[p.start..end]) }
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(p.bytes.view_of()[end..])
+    p.bytes = move rest
+    p.header = .None
+    p.searched = 0
+    p.start = 0
+    .Some(frame)
+}

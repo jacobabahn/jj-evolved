@@ -1,0 +1,254 @@
+namespace jjevolved.preview
+
+priv fn diff_of(path: str, rows: [str]) -> Diff {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64 + rows.len() * 8u64)
+    let lines: Vec<Line> = []
+    buf.push_str("@@ -1 +1 @@")
+    let hunk_end: u32 = buf.len().to_u32()
+    buf.push_byte('\n')
+    lines.push(Line { start: 0u32, end: hunk_end, kind: .Hunk, file: 0u32, hunk: 0u32 })
+    for row in rows {
+        let start: u32 = buf.len().to_u32()
+        buf.push_str(row)
+        let end: u32 = buf.len().to_u32()
+        buf.push_byte('\n')
+        let first: u8 = row.byte(0u64)
+        let kind: LineKind = if first == '+' { .Added } else if first == '-' { .Removed } else { .Context }
+        lines.push(Line { start, end, kind, file: 0u32, hunk: 0u32 })
+    }
+    let files: Vec<File> = []
+    files.push(File { path: path.clone(), first: 0u32, has_hunks: true, digits: 1u32 })
+    Diff { text: std.bytes.Bytes.into_str_lossy(move buf), lines, files }
+}
+
+priv fn has_tone(spans: [syntax.Span], tone: syntax.Tone) -> bool {
+    for sp in spans {
+        if sp.tone == tone { return true }
+    }
+    false
+}
+
+priv fn all_tone(spans: [syntax.Span], tone: syntax.Tone) -> bool {
+    if spans.len() == 0u64 { return false }
+    for sp in spans {
+        if sp.tone != tone { return false }
+    }
+    true
+}
+
+test "language maps extensions, dotfiles, and aliases" {
+    assert language("a.rs") == "rs"
+    assert language("src/a.BLOOD") == "blood"
+    assert language("x.TS") == "ts"
+    assert language("x.py") == "py"
+    assert language("x.sh") == "sh"
+    assert language("x.json") == "json"
+    assert language("x.c") == "c"
+    assert language("x.h") == "h"
+    assert language("x.cpp") == "cpp"
+    assert language("x.hh") == "cpp"
+    assert language("x.ino") == "cpp"
+    assert language("x.sql") == "sql"
+    assert language("x.swift") == "swift"
+    assert language("x.jsx") == "jsx"
+    assert language("x.tsx") == "tsx"
+    assert syntax.start(language("x.TSX")).language == .WebScript
+    assert syntax.start(language("x.h")).language == .C
+    assert language("x.diff") == ""
+    assert language("x.patch") == ""
+    assert language("a/.bashrc") == "bash"
+    assert language(".zshrc") == "bash"
+    assert language("/home/u/.profile") == "bash"
+    assert language("x/.bash_profile") == "bash"
+    assert language("c") == ""
+    assert language("sh") == ""
+    assert language("Makefile") == ""
+    assert language("x.unknown") == ""
+    assert language("a.b/x.rs") == "rs"
+}
+
+test "clean drops controls and expands tabs" {
+    assert clean("plain text") == "plain text"
+    assert clean("a\tb") == "a  b"
+    assert clean("a\t\tb") == "a    b"
+    assert clean("\u{1b}[31mred\u{1b}[0m") == "[31mred[0m"
+    assert clean("a\u{7}b\u{7f}c\u{9b}d") == "abcd"
+    assert clean("\u{202e}abc\u{202c}") == "abc"
+    assert clean("x\u{200b}y") == "x\u{200b}y"
+    assert clean("a\u{0a}b") == "ab"
+    assert clean("é\t世界") == "é  世界"
+}
+
+test "tone_style follows the change preview palette" {
+    let theme = jjevolved.ui.Theme.terminal()
+    theme.text = tui.Color.hex(0x010203)
+    theme.muted = tui.Color.hex(0x040506)
+    theme.accent = tui.Color.hex(0x070809)
+    theme.commit = tui.Color.hex(0x0a0b0c)
+    theme.change_id = tui.Color.hex(0x0d0e0f)
+    theme.bookmark = tui.Color.hex(0x101112)
+    theme.number = tui.Color.hex(0x131415)
+    theme.property = tui.Color.hex(0x161718)
+    theme.operator = tui.Color.hex(0x191a1b)
+    assert tone_style(.Keyword, theme) == tui.Style { foreground: theme.change_id, bold: true }
+    assert tone_style(.StringLit, theme) == tui.Style { foreground: theme.bookmark }
+    assert tone_style(.Comment, theme) == tui.Style { foreground: theme.muted, italic: true }
+    assert tone_style(.Number, theme) == tui.Style { foreground: theme.number }
+    assert tone_style(.Constant, theme) == tui.Style { foreground: theme.number }
+    assert tone_style(.Type, theme) == tui.Style { foreground: theme.accent }
+    assert tone_style(.Function, theme) == tui.Style { foreground: theme.commit }
+    assert tone_style(.Property, theme) == tui.Style { foreground: theme.property }
+    assert tone_style(.Operator, theme) == tui.Style { foreground: theme.operator }
+    assert tone_style(.Punctuation, theme) == tui.Style { foreground: theme.operator }
+    assert tone_style(.Plain, theme) == tui.Style { foreground: theme.text }
+    assert tone_style(.Space, theme) == tui.Style { foreground: theme.text }
+    assert tone_style(.Parameter, theme) == tui.Style { foreground: theme.text }
+    assert tone_style(.Variable, theme) == tui.Style { foreground: theme.text }
+    assert tone_style(.Addition, theme) == tui.Style { foreground: theme.text }
+    assert tone_style(.Deletion, theme) == tui.Style { foreground: theme.text }
+    assert tone_style(.Info, theme) == tui.Style { foreground: theme.text }
+}
+
+test "a string or template opened on a removed line does not colour added lines" {
+    let ds = diff_of("a.rs", ["-let s = \"open", "+let x = 1;"])
+    let ss = sides_before(ds, 2u64)
+    assert ss.new == syntax.start("rs")
+    assert ss.old != ss.new
+    let outs: Vec<syntax.Span> = []
+    ss.lex(ds, 2u64, "let x = 1;", mut outs)
+    assert has_tone(outs.view_of(), .Keyword)
+    assert !has_tone(outs.view_of(), .StringLit)
+
+    let dt = diff_of("a.ts", ["-const t = `open", "+const y = 2"])
+    let st = sides_before(dt, 2u64)
+    assert st.new == syntax.start("ts")
+    assert st.old != st.new
+    let outt: Vec<syntax.Span> = []
+    st.lex(dt, 2u64, "const y = 2", mut outt)
+    assert has_tone(outt.view_of(), .Number)
+    assert !has_tone(outt.view_of(), .StringLit)
+}
+
+test "a block comment opened on a context line colours added and removed lines" {
+    let d = diff_of("a.c", [" /* open", "+int a = 1;", "-int b = 2;"])
+    let s2 = sides_before(d, 2u64)
+    assert s2.old == s2.new
+    let out: Vec<syntax.Span> = []
+    s2.lex(d, 2u64, "int a = 1;", mut out)
+    assert all_tone(out.view_of(), .Comment)
+    let s3 = sides_before(d, 3u64)
+    s3.lex(d, 3u64, "int b = 2;", mut out)
+    assert all_tone(out.view_of(), .Comment)
+}
+
+test "a context line advances both divergent sides while showing the new side" {
+    let d = diff_of("a.rs", ["-let s = \"open", " let x = 1", "-still string", "+still 2"])
+    let s2 = sides_before(d, 2u64)
+    let o2: Vec<syntax.Span> = []
+    s2.lex(d, 2u64, "let x = 1", mut o2)
+    assert has_tone(o2.view_of(), .Keyword)
+    assert !has_tone(o2.view_of(), .StringLit)
+
+    let s3 = sides_before(d, 3u64)
+    let o3: Vec<syntax.Span> = []
+    s3.lex(d, 3u64, "still string", mut o3)
+    assert all_tone(o3.view_of(), .StringLit)
+
+    let s4 = sides_before(d, 4u64)
+    let o4: Vec<syntax.Span> = []
+    s4.lex(d, 4u64, "still 2", mut o4)
+    assert has_tone(o4.view_of(), .Number)
+    assert !has_tone(o4.view_of(), .StringLit)
+}
+
+test "continued lines are not lexed and leave state alone" {
+    let d1 = diff_of("a.c", [" /* open", " filler", " */", " tail"])
+    d1.lines[3u64].continued = true
+    let s1 = sides_before(d1, 3u64)
+    let b1 = s1
+    let out: Vec<syntax.Span> = []
+    s1.lex(d1, 3u64, "*/", mut out)
+    assert out.len() == 0u64
+    assert s1.old == b1.old && s1.new == b1.new
+    s1.lex(d1, 4u64, "tail", mut out)
+    assert all_tone(out.view_of(), .Comment)
+
+    let d2 = diff_of("a.c", [" /* open", " filler", " */", " tail"])
+    d2.lines[4u64].continued = true
+    let s2 = sides_before(d2, 3u64)
+    let b2 = s2
+    s2.lex(d2, 3u64, "*/", mut out)
+    assert out.len() == 0u64
+    assert s2.old == b2.old && s2.new == b2.new
+    s2.lex(d2, 4u64, "tail", mut out)
+    assert out.len() == 0u64
+    assert s2.old == b2.old && s2.new == b2.new
+}
+
+test "a plain language does no lexing" {
+    let d = diff_of("a.txt", ["-let x = 1", "+const y = 2"])
+    let s = sides_before(d, 2u64)
+    let before = s
+    let out: Vec<syntax.Span> = []
+    out.push(syntax.Span { start: 0u64, end: 1u64, tone: .Keyword })
+    s.lex(d, 2u64, "const y = 2", mut out)
+    assert out.len() == 0u64
+    assert s.old == before.old && s.new == before.new
+}
+
+test "sides_before matches lexing straight through in a short hunk" {
+    let d = diff_of("a.c", [
+        " int a;", " /* open", " int b;", " int c;", "+ int d;",
+        " // line", "- int e;", " */", " int f;",
+    ])
+    let old = syntax.start(language(d.files[0u64].path))
+    let new = syntax.start(language(d.files[0u64].path))
+    let out: Vec<syntax.Span> = []
+    for i in 1u64..d.lines.len() {
+        let got = sides_before(d, i)
+        assert got.old == old && got.new == new
+        let raw: view str = Diff.line_text(d, i)
+        let code: str = raw[1..]
+        match d.lines[i].kind {
+            .Removed => syntax.lex_line(mut old, code, mut out)
+            .Added => syntax.lex_line(mut new, code, mut out)
+            .Context => {
+                syntax.lex_line(mut old, code, mut out)
+                syntax.lex_line(mut new, code, mut out)
+            }
+            _ => ()
+        }
+    }
+}
+
+test "sides_before misses a comment opened beyond its lookback" {
+    let rows: Vec<str> = [" /* open"]
+    for _ in 0..599u64 { rows.push(" int x;") }
+    rows.push("+ int y = 2;")
+    let d = diff_of("a.c", rows.view_of())
+    let i: u64 = d.lines.len() - 1u64
+    let s = sides_before(d, i)
+    let out: Vec<syntax.Span> = []
+    s.lex(d, i, "int y = 2;", mut out)
+    assert has_tone(out.view_of(), .Type)
+    assert !all_tone(out.view_of(), .Comment)
+}
+
+test "sides_before near the end of a long hunk is quick and repeatable" {
+    let rows: Vec<str> = []
+    for _ in 0..5000u64 { rows.push(" int x = 1;") }
+    let d = diff_of("a.c", rows.view_of())
+    let i: u64 = 5000u64
+    let first = sides_before(d, i)
+    let second = sides_before(d, i)
+    assert first.old == second.old && first.new == second.new
+    provide { std.sys.Clock.Live } {
+        let t0: u64 = std.sys.Clock.now()
+        for _ in 0..4u64 {
+            let s = sides_before(d, i)
+            assert s.old == first.old && s.new == first.new
+        }
+        let elapsed: u64 = std.sys.Clock.now() - t0
+        assert elapsed < 1_000_000_000u64
+    }
+}

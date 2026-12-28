@@ -1,0 +1,374 @@
+/// What a review shows of a prepared change: files that change on disk, new conflicts, the graph before and after, and the summary.
+namespace jjevolved.history
+
+/// Everything inside the review overlay below its source and message lines. It scrolls as one piece.
+pub struct ReviewView {
+    pub width: u16 = 80
+    pub height: u16 = 24
+    /// How the terminal measures text. Set it before `resize`.
+    pub width_method: ui.tokens.WidthMethod = .Unicode
+    /// What happens to files on disk: a sentence, then how many files each way. Empty when nothing does.
+    warning: Vec<str> = []
+    /// `warning` in rows that fit. It is never cut, since its end matters as much as its start.
+    priv warning_rows: Vec<str> = []
+    priv files: Vec<FileRow> = []
+    priv has_trees: bool = false
+    priv before: Tree = Tree { title: "Current tree" }
+    priv after: Tree = Tree { title: "After rebase" }
+    priv new_conflicts: u64 = 0
+    /// Rows scrolled off of the part above the summary. The summary scrolls once all of them are.
+    priv head_top: u64 = 0
+    priv summary: jjevolved.preview.PreviewView
+    priv has_bar: bool = false
+    /// The row each line of the summary starts on, then how many rows it has. Empty without a scroll bar, and when
+    /// the summary is over COUNTED_BYTES.
+    priv summary_starts: Vec<u64> = []
+}
+
+/// One of the two graphs. `lines` are cleaned.
+priv struct Tree {
+    title: str
+    lines: Vec<str> = []
+    prefixes: Vec<jjevolved.model.ChangePrefix> = []
+}
+
+/// A row of the lists of files on disk.
+priv enum FileRow {
+    Heading { text: str }
+    Path { text: str }
+    More { count: u64 }
+}
+
+/// How many files each list names.
+const LISTED: u64 = 20
+
+/// The longest summary whose rows are all counted for the scroll bar. In a longer one a line or two moves no thumb.
+const COUNTED_BYTES: u64 = 262144
+
+/// Below this many columns the graphs are one above the other. Side by side, each would have too few for a description.
+const SIDE_BY_SIDE: u16 = 60
+
+pub fn ReviewView.new() -> ReviewView {
+    let summary = jjevolved.preview.PreviewView.new()
+    summary.draws_bar = false
+    ReviewView { summary: move summary }
+}
+
+/// Names the revisions in the graph pane, whose unique prefixes are emphasised in the summary. The trees bring their own.
+pub fn ReviewView.set_prefixes(mut r: ReviewView, revisions: Vec<jjevolved.model.Revision>) {
+    r.summary.prefixes.clear()
+    for revision in revisions {
+        r.summary.prefixes.push(jjevolved.model.ChangePrefix { change_id: revision.change_id.clone(), prefix: revision.change_prefix.clone() })
+    }
+}
+
+/// Shows `prepared` from the top.
+pub fn ReviewView.set_content(mut r: ReviewView, prepared: jjevolved.model.PreparedMutation) {
+    r.set_disk(prepared.disk)
+    r.has_trees = false
+    r.new_conflicts = 0
+    r.before.lines.clear()
+    r.after.lines.clear()
+    if prepared.trees is .Some(trees) {
+        r.has_trees = true
+        r.after.title = if prepared.action is .Squash { .. } { "After squash" } else { "After rebase" }
+        r.new_conflicts = trees.new_conflicts
+        r.before.lines = tree_lines(trees.before)
+        r.before.prefixes = trees.before_prefixes.clone()
+        r.after.lines = tree_lines(trees.after)
+        r.after.prefixes = trees.after_prefixes.clone()
+    }
+    r.head_top = 0
+    r.summary.set_content(summary_lines(prepared.summary), false)
+    r.settle()
+}
+
+fn ReviewView.set_disk(mut r: ReviewView, disk: jjevolved.model.DiskChanges) {
+    let has_files = disk.count() > 0
+    let sentence: str = if disk.other_workspace is .Some(name) {
+        let whose: str = if name.is_empty() { "another workspace" } else { "the workspace ${jjevolved.preview.clean(name)}" }
+        let here = if has_files { " Files change here too." } else { "" }
+        "This takes back a snapshot of $whose. The edits it recorded are removed there when it is next updated.$here"
+    } else if disk.is_snapshot && has_files {
+        "This takes back a snapshot of your working copy. The edits it recorded are removed from disk."
+    } else if disk.is_snapshot {
+        "This takes back a snapshot of your working copy. No file on disk changes."
+    } else if has_files {
+        "This changes files on disk."
+    } else {
+        ""
+    }
+    r.warning.clear()
+    if !sentence.is_empty() { r.warning.push(sentence) }
+    if has_files { r.warning.push(count_text(disk)) }
+    r.files.clear()
+    list_files(mut r.files, "Deleted from disk", disk.deleted)
+    list_files(mut r.files, if disk.is_snapshot { "Changed back" } else { "Changed" }, disk.reverted)
+    list_files(mut r.files, "Brought back", disk.restored)
+}
+
+/// Such as "2 files deleted, 1 changed back, 1 brought back".
+priv fn count_text(disk: jjevolved.model.DiskChanges) -> str {
+    let changed = if disk.is_snapshot { "changed back" } else { "changed" }
+    let out = ""
+    for (count, done) in [(disk.deleted.len(), "deleted"), (disk.reverted.len(), changed), (disk.restored.len(), "brought back")] {
+        if count == 0 { continue }
+        if out.is_empty() {
+            out.push("$count file${if count == 1 { "" } else { "s" }} $done")
+        } else {
+            out.push(", $count $done")
+        }
+    }
+    out
+}
+
+priv fn list_files(mut rows: Vec<FileRow>, heading: str, paths: Vec<str>) {
+    if paths.is_empty() { return }
+    rows.push(.Heading { text: "$heading (${paths.len()}):" })
+    let listed = std.num.min(paths.len(), LISTED)
+    for i in 0..listed { rows.push(.Path { text: jjevolved.preview.clean(paths[i]) }) }
+    if listed < paths.len() { rows.push(.More { count: paths.len() - listed }) }
+}
+
+/// Tells the view its size. Call it before `draw` whenever it may have changed.
+pub fn ReviewView.resize(mut r: ReviewView, width: u16, height: u16) {
+    r.width = width
+    r.height = height
+    r.settle()
+}
+
+/// Moves by screen rows, down when positive, and stops at either end.
+pub fn ReviewView.scroll_by(mut r: ReviewView, rows: i64) {
+    let left = rows.unsigned_abs()
+    if rows < 0 {
+        left = r.summary.scroll_up(left)
+        r.head_top = r.head_top.saturating_sub(left)
+        r.fit_summary()
+        return
+    }
+    let step = std.num.min(left, r.last_head_top().saturating_sub(r.head_top))
+    r.head_top += step
+    r.fit_summary()
+    left -= step
+    if left > 0 && r.head_top == r.head_rows() { r.summary.scroll_by(std.num.min(left, std.i64.MAX.to_u64()).to_i64()) }
+}
+
+/// Moves by a page less three rows, as the original's overlays do, down when `pages` is positive.
+pub fn ReviewView.page(mut r: ReviewView, pages: i64) {
+    r.scroll_by(pages.saturating_mul(std.num.max(1, r.height.to_i64() - 3)))
+}
+
+/// Whether there is nothing below what is on screen.
+pub fn ReviewView.is_at_end(r: ReviewView) -> bool { r.head_top == r.last_head_top() && r.summary.is_at_end() }
+
+/// As in the original, the empty lines between a hunk and the text after it are left out.
+priv fn summary_lines(summary: str) -> jjevolved.preview.Diff {
+    let d = jjevolved.preview.parse(summary.clone())
+    let kept = ""
+    let is_after_hunk = false
+    let from: u64 = 0
+    for line in d.lines {
+        let is_dropped = is_after_hunk && line.kind is .Text && line.start == line.end
+        if is_dropped {
+            let before: view str = d.text[from..line.start.to_u64()]
+            kept.push(before)
+            from = std.num.min(line.end.to_u64() + 1, d.text.len())
+        } else {
+            is_after_hunk = line.hunk != jjevolved.preview.NONE
+        }
+    }
+    if from == 0 { return move d }
+    let rest: view str = d.text[from..]
+    kept.push(rest)
+    jjevolved.preview.parse(move kept)
+}
+
+priv fn tree_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.trim_end().split("\n") { out.push(jjevolved.preview.clean(line)) }
+    out
+}
+
+/// Decides whether there is a scroll bar, and keeps the scrolling within what there is.
+priv fn ReviewView.settle(mut r: ReviewView) {
+    r.summary.width_method = r.width_method
+    r.has_bar = false
+    r.wrap_warning()
+    r.fit_summary()
+    let height = r.height.to_u64()
+    if r.width > 1 && r.head_rows() + r.summary.rows_up_to(height + 1) > height {
+        r.has_bar = true
+        r.wrap_warning()
+        r.fit_summary()
+    }
+    r.head_top = std.num.min(r.head_top, r.last_head_top())
+    r.fit_summary()
+    if r.head_top < r.head_rows() { r.summary.scroll_by(std.i64.MIN) }
+    r.summary_starts = if r.has_bar && r.summary.diff.text.len() <= COUNTED_BYTES { r.summary.row_starts() } else { [] }
+}
+
+/// Wraps the warning for the width there is.
+priv fn ReviewView.wrap_warning(mut r: ReviewView) {
+    r.warning_rows.clear()
+    for line in r.warning {
+        for row in jjevolved.preview.wrap_line(line, r.content_width().to_u64(), r.width_method) { r.warning_rows.push(row.clone()) }
+    }
+}
+
+/// Gives the summary the rows the part above it leaves.
+priv fn ReviewView.fit_summary(mut r: ReviewView) {
+    let above = r.head_rows() - std.num.min(r.head_top, r.head_rows())
+    r.summary.resize(r.content_width(), r.height.to_u64().saturating_sub(above).to_u16())
+}
+
+priv fn ReviewView.content_width(r: ReviewView) -> u16 { if r.has_bar { r.width - 1 } else { r.width } }
+
+priv fn ReviewView.is_side_by_side(r: ReviewView) -> bool { r.width >= SIDE_BY_SIDE }
+
+priv fn ReviewView.conflict_rows(r: ReviewView) -> u64 { if r.new_conflicts > 0 { 1 } else { 0 } }
+
+/// Rows about files on disk, with the empty one after them.
+priv fn ReviewView.disk_rows(r: ReviewView) -> u64 {
+    if r.warning.is_empty() { 0 } else { r.warning_rows.len() + r.files.len() + 1 }
+}
+
+/// Rows of the part above the summary.
+priv fn ReviewView.head_rows(r: ReviewView) -> u64 {
+    if !r.has_trees { return r.disk_rows() }
+    let before = r.before.lines.len()
+    let after = r.after.lines.len()
+    r.disk_rows() + r.conflict_rows() + if r.is_side_by_side() { std.num.max(before, after) + 2 } else { before + after + 4 }
+}
+
+/// The most rows of it that can be scrolled off: all of them, unless the summary ends before the last row.
+priv fn ReviewView.last_head_top(r: ReviewView) -> u64 {
+    let height = r.height.to_u64()
+    let head = r.head_rows()
+    std.num.min(head, (head + r.summary.rows_up_to(height)).saturating_sub(height))
+}
+
+/// Draws the visible rows and, when there is more than fits, a scroll bar in the last column. It fills `width` x `height`.
+pub fn ReviewView.draw<Msg>(r: ReviewView, mut v: tui.View<Msg>, theme: jjevolved.ui.Theme) {
+    if r.width == 0 || r.height == 0 { return }
+    // An overlay's text lies on the panel colour.
+    let over = jjevolved.ui.Theme { bg: theme.panel, ..theme }
+    let head = r.head_rows()
+    let shown = std.num.min(head, r.head_top + r.height.to_u64())
+    let row = v.open_row(width: .fixed(r.width), height: .fixed(r.height), background: over.bg)
+    let col = v.open_col(width: .fixed(r.content_width()), height: .fixed(r.height))
+    for i in r.head_top..shown { r.draw_head(mut v, over, i) }
+    if r.summary.height > 0 { r.summary.draw(mut v, over) }
+    v.end(move col)
+    if r.has_bar { r.draw_bar(mut v, over) }
+    v.end(move row)
+}
+
+priv fn ReviewView.draw_head<Msg>(r: ReviewView, mut v: tui.View<Msg>, theme: jjevolved.ui.Theme, head_row: u64) {
+    let width = r.content_width()
+    if head_row < r.disk_rows() {
+        r.draw_disk(mut v, theme, head_row)
+        return
+    }
+    let row = head_row - r.disk_rows()
+    if row < r.conflict_rows() {
+        let text = "! Creates conflicts in ${r.new_conflicts} change${if r.new_conflicts == 1 { "" } else { "s" }}"
+        draw_cut(mut v, text, theme.conflict, true, width)
+        return
+    }
+    let at = row - r.conflict_rows()
+    let line = v.open_row(width: .fixed(width), height: .fixed(1))
+    if r.is_side_by_side() {
+        let rows = std.num.max(r.before.lines.len(), r.after.lines.len())
+        let left = (width + 1) / 2
+        r.before.draw_row(mut v, theme, at, rows, left, .Left)
+        r.after.draw_row(mut v, theme, at, rows, width - left, .Right)
+    } else if at < r.before.lines.len() + 2 {
+        r.before.draw_row(mut v, theme, at, r.before.lines.len(), width, .Alone)
+    } else {
+        r.after.draw_row(mut v, theme, at - r.before.lines.len() - 2, r.after.lines.len(), width, .Alone)
+    }
+    v.end(move line)
+}
+
+priv fn ReviewView.draw_disk<Msg>(r: ReviewView, mut v: tui.View<Msg>, theme: jjevolved.ui.Theme, row: u64) {
+    let width = r.content_width()
+    if row < r.warning_rows.len() {
+        draw_cut(mut v, r.warning_rows[row], theme.conflict, true, width)
+        return
+    }
+    let at = row - r.warning_rows.len()
+    if at == r.files.len() {
+        draw_cut(mut v, "", theme.text, false, width)
+        return
+    }
+    match r.files[at] {
+        .Heading { text } => draw_cut(mut v, text, theme.conflict, false, width)
+        .Path { text } => draw_cut(mut v, "  $text", theme.text, false, width)
+        .More { count } => draw_cut(mut v, "  … and $count more", theme.text, false, width)
+    }
+}
+
+/// Draws `text` in one row, and "…" for what doesn't fit.
+priv fn draw_cut<Msg>(mut v: tui.View<Msg>, text: str, color: tui.Color, is_bold: bool, width: u16) {
+    let rich = v.open_rich(width: .fixed(width), height: .fixed(1), foreground: color)
+    let first = v.decl.spans.len()
+    v.span(text, foreground: color, bold: is_bold)
+    jjevolved.ui.cut_spans(mut v, first, width)
+    v.end_rich(move rich)
+}
+
+/// Where a graph's box is. The left one of two draws the border between them.
+@derive(Copy, Eq)
+priv enum Side { Left, Right, Alone }
+
+/// Draws row `at` of the graph's box, borders included, which has `rows` rows inside and is `width` columns wide.
+priv fn Tree.draw_row<Msg>(t: Tree, mut v: tui.View<Msg>, theme: jjevolved.ui.Theme, at: u64, rows: u64, width: u16, side: Side) {
+    let has_left = side != .Right
+    let borders: u16 = if has_left { 2 } else { 1 }
+    if width <= borders { return }
+    let inside = width - borders
+    if at == 0 || at == rows + 1 {
+        let is_top = at == 0
+        let edge = if !has_left { "" } else if is_top { "┌" } else { "└" }
+        let cols = inside.to_u64()
+        // As in the original, a title that doesn't fit is left out.
+        if is_top && t.title.len() + 6 <= width.to_u64() {
+            let lead: u64 = if has_left { 1 } else { 2 }
+            for _ in 0..lead { edge.push("─") }
+            edge.push(" ${t.title} ")
+            cols -= lead + t.title.len() + 2
+        }
+        for _ in 0..cols { edge.push("─") }
+        edge.push(match side {
+            .Left => if is_top { "┬" } else { "┴" }
+            _ => if is_top { "┐" } else { "┘" }
+        })
+        v.text(edge, width: .fixed(width), height: .fixed(1), foreground: theme.accent)
+        return
+    }
+    if has_left { v.text("│", width: .fixed(1), height: .fixed(1), foreground: theme.accent) }
+    let i = at - 1
+    if i < t.lines.len() {
+        let follows_moving = i > 0 && jjevolved.preview.is_moving_row(t.lines[i - 1])
+        jjevolved.preview.draw_jj_line(mut v, t.lines[i], follows_moving, t.prefixes, theme, inside)
+    } else {
+        v.text("", width: .fixed(inside), height: .fixed(1))
+    }
+    v.text("│", width: .fixed(1), height: .fixed(1), foreground: theme.accent)
+}
+
+/// The thumb goes by rows, as in the original, or by lines in a summary too long to count.
+priv fn ReviewView.draw_bar<Msg>(r: ReviewView, mut v: tui.View<Msg>, theme: jjevolved.ui.Theme) {
+    let height = r.height.to_u64()
+    if !r.summary_starts.is_empty() {
+        let rows = r.summary_starts[r.summary_starts.len() - 1]
+        let above = r.summary_starts[r.summary.top.line] + r.summary.rows_into_line()
+        jjevolved.ui.draw_scrollbar(mut v, theme, r.height, r.head_rows() + rows, r.head_top + above)
+        return
+    }
+    let total = std.num.max(r.head_rows() + r.summary.diff.lines.len(), height + 1)
+    let end = total - height
+    // Only the end puts the thumb at the bottom.
+    let offset = if r.is_at_end() { end } else { std.num.min(r.head_top + r.summary.top.line, end - 1) }
+    jjevolved.ui.draw_scrollbar(mut v, theme, r.height, total, offset)
+}

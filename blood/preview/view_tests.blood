@@ -1,0 +1,421 @@
+namespace jjevolved.preview
+
+priv fn view_theme() -> jjevolved.ui.Theme {
+    jjevolved.ui.Theme {
+        bg: tui.Color.hex(0x101010), text: tui.Color.hex(0xf0f0f0), muted: tui.Color.hex(0x808080)
+        border: tui.Color.hex(0x404040), commit: tui.Color.hex(0x0000f1), change_id: tui.Color.hex(0x0000f2)
+        bookmark: tui.Color.hex(0x0000f3), conflict: tui.Color.hex(0x0000f4), hunk: tui.Color.hex(0x0000f5)
+        accent: tui.Color.hex(0x0000f6)
+        added_bg: tui.Color.hex(0x002000), added_gutter: tui.Color.hex(0x004000), added_sign: tui.Color.hex(0x00ff00)
+        removed_bg: tui.Color.hex(0x200000), removed_gutter: tui.Color.hex(0x400000), removed_sign: tui.Color.hex(0xff0000)
+        ..jjevolved.ui.Theme.terminal()
+    }
+}
+
+priv fn view_open(text: str, width: u16, height: u16) -> PreviewView {
+    let p = PreviewView.new()
+    p.width_method = tui.TestApp.new<i32>(1, 1).rt.caps.width_method
+    p.resize(width, height)
+    p.set_content(parse(text.clone()), false)
+    p
+}
+
+priv fn view_paint(p: PreviewView) -> tui.TestApp<i32> {
+    let app = tui.TestApp.new<i32>(p.width, p.height)
+    let theme = view_theme()
+    app.draw { mut v => p.draw(mut v, theme) }
+    app
+}
+
+priv fn view_fg(app: tui.TestApp<i32>, col: u64, row: u64) -> tui.Color {
+    tui.Color.from_raw(terminal.unpack_fg_raw(app.rt.grid.next_b[row * app.rt.grid.cols + col]))
+}
+
+priv fn view_bg(app: tui.TestApp<i32>, col: u64, row: u64) -> tui.Color {
+    tui.Color.from_raw(terminal.unpack_bg_raw(app.rt.grid.next_b[row * app.rt.grid.cols + col]))
+}
+
+priv fn view_bold(app: tui.TestApp<i32>, col: u64, row: u64) -> bool {
+    (terminal.cell_style(app.rt.grid, col, row).attr.bits & ui.tokens.ATTR_BOLD) != 0
+}
+
+/// A file's diff: `added` new lines, then `n` old ones.
+priv fn view_patch(name: str, added: u64, n: u64) -> str {
+    let text = "diff --git a/$name b/$name\nindex 1111111..222222$added 100644\n--- a/$name\n+++ b/$name\n@@ -1,$n +1,${n + added} @@\n"
+    for i in 0..added { text.push("+new $i\n") }
+    for i in 0..n { text.push(" $name $i\n") }
+    text
+}
+
+priv fn view_top_text(p: PreviewView) -> str {
+    let text = p.diff.line_text(p.top.line)
+    text.to_owned()
+}
+
+/// Scrolls until the top row is the line `text`.
+priv fn view_scroll_to(mut p: PreviewView, text: str) {
+    p.scroll_by(std.i64.MIN)
+    for _ in 0..p.diff.lines.len() {
+        if p.diff.line_text(p.top.line) == text { return }
+        p.scroll_by(1)
+    }
+    assert false
+}
+
+const VIEW_MIXED: str = "diff --git a/a.rs b/a.rs\nindex 1111111..2222222 100644\n--- a/a.rs\n+++ b/a.rs\n@@ -9,4 +9,5 @@ fn main()\n let a = 1;\n-old\n+new value that is long enough to take several rows of a narrow pane, 漢字漢字漢字漢字漢字漢字 and 😀😀😀😀😀😀\n+\n+\tindented\n   \n last\n\\ No newline at end of file\n"
+
+test "PreviewView.draw lines up numbers, signs and code" {
+    let p = view_open(VIEW_MIXED, 40, 20)
+    let app = view_paint(p)
+    assert app.row(4) == "@@ -9,4 +9,5 @@ fn main()"
+    assert app.row(5) == "  9   let a = 1;"
+    assert app.row(6) == " 10 - old"
+    assert app.row(7) == " 10 + new value that is long enough to"
+    assert app.row(8) == "      take several rows of a narrow"
+    assert app.contains(" 11 +\n 12 +   indented\n")
+    assert app.contains("\n\\ No newline at end of file")
+}
+
+test "PreviewView.draw colours added, removed and context rows" {
+    let p = view_open(VIEW_MIXED, 40, 20)
+    let app = view_paint(p)
+    let t = view_theme()
+    assert view_fg(app, 0, 0) == t.muted
+    assert view_fg(app, 0, 4) == t.hunk
+    assert view_bg(app, 1, 5) == t.bg
+    assert view_bg(app, 38, 5) == t.bg
+    assert view_fg(app, 2, 5) == t.muted
+    assert view_bg(app, 0, 6) == t.removed_gutter
+    assert view_fg(app, 1, 6) == t.muted
+    assert view_fg(app, 4, 6) == t.removed_sign
+    assert view_bg(app, 5, 6) == t.removed_gutter
+    assert view_bg(app, 6, 6) == t.removed_bg
+    assert view_bg(app, 38, 6) == t.removed_bg
+    assert view_bg(app, 39, 6) == t.removed_bg
+    p.resize(40, 9)
+    assert view_bg(view_paint(p), 39, 6) == t.bg
+    assert view_fg(app, 4, 7) == t.added_sign
+    assert view_bg(app, 5, 8) == t.added_gutter
+    assert view_bg(app, 6, 8) == t.added_bg
+    assert view_bg(app, 38, 8) == t.added_bg
+}
+
+test "PreviewView.draw colours code by its syntax" {
+    let p = view_open(VIEW_MIXED, 40, 20)
+    let app = view_paint(p)
+    let t = view_theme()
+    let keyword = tone_style(.Keyword, t).foreground
+    assert keyword != t.text
+    assert app.row(5).contains("let a")
+    assert view_fg(app, 6, 5) == keyword
+    assert view_fg(app, 8, 5) == keyword
+    assert view_fg(app, 10, 5) == t.text
+}
+
+test "PreviewView.draw emphasises conflict edges only" {
+    let text = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1,1 +1,6 @@\n+<<<<<<< side one\n+%%%%%%% diff\n+>>>>>>>\n+<<<<<<<x\n+<<<<<< six\n keep\n"
+    let p = view_open(text, 40, 20)
+    let app = view_paint(p)
+    let t = view_theme()
+    assert app.row(4) == " 1 + <<<<<<< side one"
+    assert view_fg(app, 5, 4) == t.conflict && view_bold(app, 5, 4)
+    assert view_fg(app, 13, 4) == t.conflict && view_bg(app, 13, 4) == t.added_bg
+    assert view_fg(app, 5, 5) != t.conflict && !view_bold(app, 5, 5)
+    assert view_fg(app, 5, 6) == t.conflict
+    assert view_fg(app, 5, 7) != t.conflict
+    assert view_fg(app, 5, 8) != t.conflict
+}
+
+test "PreviewView.draw keeps wide characters whole at the edge" {
+    let p = view_open("漢字漢字\n😀😀😀", 5, 8)
+    let app = view_paint(p)
+    assert app.row(0) == "漢字"
+    assert app.row(1) == "漢字"
+    assert app.row(2) == "😀😀"
+    assert app.row(3) == "😀"
+    p.resize(1, 8)
+    let narrow = view_paint(p)
+    assert !narrow.contains("漢") && !narrow.contains("…")
+}
+
+test "PreviewView.draw lets nothing a terminal acts on through" {
+    let hostile = "\u{1b}]0;title\u{7}a\u{1b}[31mb\u{202e}c\u{2066}d\u{9b}31me\u{7f}f\rg"
+    let text = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,1 +1,2 @@ $hostile\n+$hostile\n $hostile\n\ntext $hostile\n"
+    let p = view_open("$hostile\n$text", 30, 20)
+    let app = view_paint(p)
+    let out = app.ansi_str()
+    for bad in ["\u{1b}]0", "\u{1b}[31m", "\u{202e}", "\u{2066}", "\u{9b}", "\u{7f}", "\u{7}"] {
+        assert !out.contains(bad)
+    }
+    assert app.contains("[31mbcd")
+    assert !app.contains("\r")
+}
+
+test "PreviewView draws and scrolls at every small size" {
+    let app = tui.TestApp.new<i32>(32, 10)
+    let theme = view_theme()
+    let p = view_open("漢 long words here\n\n$VIEW_MIXED", 32, 10)
+    for w in 0u16..31 {
+        for h in 0u16..9 {
+            p.resize(w, h)
+            for move_by in [0i64, 1, 7, std.i64.MAX, -1, -3, std.i64.MIN] {
+                p.scroll_by(move_by)
+                app.draw { mut v => p.draw(mut v, theme) }
+                assert !app.contains("…")
+                for row in h.to_u64()..10 { assert app.row(row) == "" }
+                for row in 0..h.to_u64() { assert view_bg(app, w.to_u64(), row) == view_bg(app, 31, 9) }
+            }
+            assert p.top == (Top {})
+        }
+    }
+}
+
+priv fn view_without_bar(row: str) -> str {
+    row.replace("█", "").replace("▀", "").replace("▄", "").trim_end()
+}
+
+test "PreviewView.scroll_by goes back the way it came, a row at a time" {
+    let app = tui.TestApp.new<i32>(20, 6)
+    let theme = view_theme()
+    let p = view_open(VIEW_MIXED, 20, 6)
+    let tops: Vec<Top> = [p.top]
+    app.draw { mut v => p.draw(mut v, theme) }
+    let next = app.row(1)
+    loop {
+        let before = p.top
+        p.scroll_by(1)
+        if p.top == before { break }
+        app.draw { mut v => p.draw(mut v, theme) }
+        // The last column is the scroll bar's.
+        assert view_without_bar(app.row(0)) == view_without_bar(next)
+        next = app.row(1)
+        tops.push(p.top)
+    }
+    assert tops.len() > 15
+    let end = p.top
+    p.scroll_by(std.i64.MAX)
+    assert p.top == end
+    for i in 1..tops.len() {
+        p.scroll_by(-1)
+        assert p.top == tops[tops.len() - 1 - i]
+    }
+    p.scroll_by(-1)
+    assert p.top == (Top {})
+    p.scroll_by(9)
+    assert p.top == tops[9]
+    p.scroll_by(-4)
+    assert p.top == tops[5]
+}
+
+test "PreviewView.page keeps one row in view" {
+    let p = view_open(view_patch("a", 0, 40), 30, 10)
+    p.page(1)
+    assert p.top == Top { line: 9, at: 0 }
+    p.page(2)
+    assert p.top == Top { line: 27, at: 0 }
+    p.page(-1)
+    assert p.top == Top { line: 18, at: 0 }
+    p.page(std.i64.MAX)
+    assert p.top == last_top(p)
+    p.page(std.i64.MIN)
+    assert p.top == (Top {})
+}
+
+test "PreviewView.scroll_by puts the last line on the last row" {
+    let p = view_open(view_patch("a", 0, 40), 30, 10)
+    p.scroll_by(std.i64.MAX)
+    let app = view_paint(p)
+    assert app.row(9).starts_with(" 40   a 39")
+    assert app.row(9).ends_with("█")
+    let end = p.top
+    p.scroll_by(1)
+    assert p.top == end
+    p.scroll_by(std.i64.MIN)
+    assert view_paint(p).row(0).ends_with("█")
+}
+
+test "PreviewView.draw has no scroll bar when everything fits" {
+    let p = view_open(view_patch("a", 0, 3), 30, 10)
+    assert !view_paint(p).contains("█")
+    p.scroll_by(std.i64.MAX)
+    assert p.top == (Top {})
+    p.resize(30, 7)
+    assert view_paint(p).contains("█")
+    p.resize(30, 8)
+    assert !view_paint(p).contains("█")
+}
+
+test "PreviewView.set_content keeps the top line where it was" {
+    let p = view_open("${view_patch("a", 0, 30)}${view_patch("b", 0, 30)}", 30, 8)
+    view_scroll_to(mut p, " b 12")
+    let top = p.top
+    p.set_content(parse("${view_patch("a", 0, 30)}${view_patch("b", 0, 30)}"), true)
+    assert p.top == top
+    p.set_content(parse("${view_patch("a", 0, 30)}${view_patch("b", 5, 30)}"), true)
+    assert view_top_text(p) == " b 12"
+    p.set_content(parse("${view_patch("a", 9, 30)}${view_patch("b", 5, 30)}"), true)
+    assert view_top_text(p) == " b 12"
+    p.set_content(parse("${view_patch("a", 9, 30)}${view_patch("b", 5, 30)}"), false)
+    assert p.top == (Top {})
+    p.set_content(parse(view_patch("b", 5, 30)), true)
+    assert p.top == (Top {})
+}
+
+test "PreviewView.set_content falls back to the same place" {
+    let both = "${view_patch("a", 0, 30)}${view_patch("b", 0, 30)}"
+    let p = view_open(both, 30, 8)
+    view_scroll_to(mut p, " a 12")
+    let top = p.top
+    p.set_content(parse(view_patch("b", 0, 60)), true)
+    assert p.top == top
+    p.set_content(parse(both.clone()), false)
+    view_scroll_to(mut p, " a 12")
+    p.set_content(parse(both.replace(" a 12\n", " edited\n")), true)
+    assert p.top == top
+    assert view_top_text(p) == " edited"
+    p.set_content(parse(both.clone()), false)
+    view_scroll_to(mut p, " b 20")
+    p.set_content(parse(view_patch("a", 0, 10)), true)
+    assert p.top == last_top(p)
+    p.set_content(parse(""), true)
+    p.scroll_by(1)
+    p.resize(10, 3)
+    assert view_paint(p).text().trim() == ""
+    assert p.top == (Top {})
+}
+
+test "PreviewView.set_content tells repeated lines apart by what follows" {
+    let head = "diff --git a/a b/a\n--- a/a\n+++ b/a\n"
+    let old = "$head@@ -1,12 +1,12 @@\n }\n one\n }\n two\n }\n three\n }\n four\n }\n five\n }\n six\n"
+    let new = "$head@@ -1,12 +1,14 @@\n+x\n+y\n }\n one\n }\n two\n }\n three\n }\n four\n }\n five\n }\n six\n"
+    let p = view_open(old, 30, 4)
+    p.scroll_by(8)
+    assert p.diff.line_text(p.top.line + 1) == " three"
+    p.set_content(parse(new), true)
+    assert view_top_text(p) == " }"
+    assert p.diff.line_text(p.top.line + 1) == " three"
+}
+
+test "PreviewView.set_content stays on a header line whose text changed" {
+    let p = view_open("${view_patch("a", 0, 9)}${view_patch("b", 0, 30)}", 40, 8)
+    view_scroll_to(mut p, "index 1111111..2222220 100644")
+    p.scroll_by(14)
+    let line = p.top.line
+    assert view_top_text(p).starts_with("index")
+    p.set_content(parse("${view_patch("a", 2, 9)}${view_patch("b", 3, 30)}"), true)
+    assert p.top == Top { line: line + 2, at: 0 }
+    assert view_top_text(p).starts_with("index")
+}
+
+test "PreviewView.resize keeps the text at the top" {
+    let words = std.text.repeat("word ", 200)
+    let p = view_open("first\n$words\n${view_patch("a", 0, 30)}", 40, 5)
+    p.scroll_by(10)
+    let at = p.top.at
+    assert p.top.line == 1 && at > 0
+    p.resize(23, 5)
+    assert p.top.line == 1 && p.top.at <= at && at - p.top.at < 23
+    p.resize(40, 9)
+    assert p.top.line == 1 && p.top.at <= at && at - p.top.at < 63
+    p.scroll_by(std.i64.MAX)
+    p.resize(40, 30)
+    assert p.top == last_top(p)
+}
+
+test "PreviewView.draw colours the revision's metadata" {
+    let r = jjevolved.model.Revision {
+        commit_id: "0123456789abcdef", change_id: "klmnopqrstuv", change_prefix: "klm", description: "Title", author: "Ann"
+        bookmarks: "main", tags: "", parents: ["fedcba9876543210"], is_working_copy: true, has_conflict: true
+    }
+    let p = view_open("", 60, 20)
+    p.set_content(of_revision(r, ""), false)
+    let app = view_paint(p)
+    let t = view_theme()
+    let seen: u64 = 0
+    for row in 0..20 {
+        let text = app.row(row)
+        let (is_label, first, rest) = if text.starts_with("Change ") {
+            (true, t.change_id, t.muted)
+        } else if text.starts_with("Commit ") || text.starts_with("Parents ") {
+            (true, t.commit, t.commit)
+        } else if text.starts_with("Author ") {
+            (true, t.text, t.text)
+        } else if text.starts_with("Bookmarks ") {
+            (true, t.bookmark, t.bookmark)
+        } else if text.starts_with("Working copy  ! conflict") {
+            (true, t.text, t.text)
+        } else {
+            (false, t.text, t.text)
+        }
+        if !is_label { continue }
+        seen += 1
+        if text.starts_with("Working copy") {
+            assert view_fg(app, 0, row) == t.text && !view_bold(app, 0, row)
+            assert view_fg(app, 14, row) == t.conflict && view_bold(app, 14, row)
+            continue
+        }
+        assert view_fg(app, 0, row) == if text.starts_with("Author ") { t.text } else { t.muted }
+        assert view_fg(app, 10, row) == first
+        if text.starts_with("Change ") {
+            assert view_bold(app, 12, row) && view_fg(app, 12, row) == t.change_id
+            assert !view_bold(app, 13, row) && view_fg(app, 13, row) == rest
+        }
+    }
+    assert seen == 6
+}
+
+test "PreviewView.scroll_by copes with a line of 5 MB" {
+    let long = std.text.repeat("abcdefghi ", 500_000)
+    let p = view_open("$long END", 80, 24)
+    p.scroll_by(std.i64.MAX)
+    assert view_paint(p).row(23).contains("END")
+    p.scroll_by(-5)
+    p.scroll_by(5)
+    assert p.top == last_top(p)
+}
+
+test "PreviewView.set_content keeps its place in text after the files" {
+    let text = "${view_patch("a", 0, 5)}${std.text.repeat("trailing\n", 20)}"
+    let p = view_open(text, 30, 5)
+    p.scroll_by(14)
+    let top = p.top
+    assert p.diff.lines[top.line].file == NONE
+    p.set_content(parse("$text more\n"), true)
+    assert p.top == top
+}
+
+test "PreviewView.draw fills every row of a long line" {
+    let long = std.text.repeat("A", 5000)
+    let p = view_open("diff --git a/a b/a\n--- /dev/null\n+++ b/a\n@@ -0,0 +1,1 @@\n+$long\n", 86, 80)
+    let app = view_paint(p)
+    let row = std.text.repeat("A", 81)
+    assert app.row(4) == " 1 + $row"
+    for i in 5..65 { assert app.row(i) == "     $row" }
+    assert app.row(65) == "     ${std.text.repeat("A", 5000 - 61 * 81)}"
+}
+
+test "PreviewView.draw keeps an author and missing parents plain, and signs in the terminal's own colour" {
+    let r = jjevolved.model.Revision {
+        commit_id: "0123456789abcdef", change_id: "klmnopqrstuv", change_prefix: "klm", description: "Title", author: "Ann"
+        bookmarks: "", tags: "", parents: [], is_working_copy: false, has_conflict: false
+    }
+    let p = view_open("", 60, 30)
+    p.set_content(of_revision(r, view_patch("a", 1, 1)), false)
+    let app = tui.TestApp.new<i32>(60, 30)
+    let theme = jjevolved.ui.Theme.terminal()
+    app.rt.set_theme(theme.to_tui(app.rt.caps.color))
+    app.draw { mut v => p.draw(mut v, theme) }
+    assert app.row(4) == "Author    Ann" && view_fg(app, 0, 4) == theme.text
+    assert app.row(6) == "Parents   none" && view_fg(app, 0, 6) == theme.text && view_fg(app, 10, 6) == theme.text
+    assert app.row(13) == " 1 + new 0"
+    assert view_fg(app, 1, 13) == theme.muted && view_fg(app, 3, 13) == theme.text
+}
+
+test "PreviewView.draw colours TypeScript's built-in types as types" {
+    let p = view_open("diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1,1 +1,1 @@\n return function (x: number) {}\n", 60, 8)
+    let app = view_paint(p)
+    let t = view_theme()
+    assert app.row(4) == " 1   return function (x: number) {}"
+    assert view_fg(app, 12, 4) == t.change_id && view_bold(app, 12, 4)
+    assert view_fg(app, 25, 4) == t.accent && !view_bold(app, 25, 4)
+}

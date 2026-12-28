@@ -1,0 +1,197 @@
+/// Reads besides the graph and diffs. They go through the helper and never touch the working copy.
+namespace jjevolved.repository
+
+/// What `request` answers, or what jj prints for `args` when the helper can't.
+priv fn read(h: Helper, lane: std.sync.Channel<Slot>, request: str, args: [str]) -> str needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    match ask(h, lane, request, TIMEOUT_NS, { => false })? {
+        .Some(text) => text
+        .None => run(h.root, args)?
+    }
+}
+
+/// The revisions of `revset` without a graph, newest first. Without a limit it may read a whole history, which holds up
+/// nothing but other reads of that kind.
+pub fn Helper.revisions(h: Helper, revset: str, limit: Option<u64>) -> Vec<jjevolved.model.Revision> needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    if limit.is_none() { return log_revisions(h, h.bulk, revset, "@", limit)? }
+    log_revisions(h, h.fast, revset, "@", limit)?
+}
+
+/// What a typed revision or revset names. jj's own reason, such as an unknown name, is the answer and not a failure.
+pub fn Helper.resolve(h: Helper, revset: str, limit: u64) -> jjevolved.model.Resolution needs { std.sys.Process, std.sys.Env } {
+    let found = h.revisions(revset, .Some(limit + 1)) catch {
+        jjevolved.model.JjError { message } => return .Nothing { message: first_line_of_error(message) }
+    }
+    if found.is_empty() { return .Nothing { message: "`$revset` resolves to no revisions." } }
+    if found.len() == 1 { return .One { revision: found[0].clone() } }
+    .Several { count: std.num.min(found.len(), limit), has_more: found.len() > limit }
+}
+
+/// A syntax error goes on with a drawing of the expression, which doesn't fit on one line.
+priv fn first_line_of_error(message: str) -> str {
+    for line in message.split("\n") {
+        if line.trim().is_empty() { continue }
+        return if line.starts_with("Error: ") { line["Error: ".len()..].clone() } else { line.clone() }
+    }
+    "jj could not resolve this revset."
+}
+
+/// The files a revision changes, in jj's order. Paths are exact, for actions; show them with `shown_path`.
+pub fn Helper.files(h: Helper, commit_id: str) -> Vec<jjevolved.model.ChangedFile> needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    let template = "'[' ++ json(path) ++ ',' ++ json(status) ++ ',' ++ json(source.path()) ++ ']\n'"
+    let request = "\"kind\":\"files\",\"commitId\":${std.json.encode<str>(commit_id)},\"template\":${std.json.encode<str>(template)}"
+    parse_files(read(h, h.fast, request, ["--ignore-working-copy", "diff", "-r", commit_id.clone(), "-T", template])?)?
+}
+
+priv fn parse_files(output: str) -> Vec<jjevolved.model.ChangedFile> fails { jjevolved.model.JjError } {
+    let files: Vec<jjevolved.model.ChangedFile> = []
+    for line in output.split("\n") {
+        if line.is_empty() { continue }
+        let row = std.json.decode<Vec<str>>(line) catch { std.json.Bad { .. } => fail jj_error("Unexpected jj file record.") }
+        if row.len() != 3 { fail jj_error("Unexpected jj file record.") }
+        let status: jjevolved.model.FileStatus = match row[1] {
+            "added" => .Added
+            "modified" => .Modified
+            "removed" => .Removed
+            "renamed" => .Renamed
+            "copied" => .Copied
+            _ => fail jj_error("Unexpected jj file status.")
+        }
+        let source: Option<str> = if status == .Renamed && row[2] != row[0] { .Some(row[2].clone()) } else { .None }
+        files.push(jjevolved.model.ChangedFile { path: row[0].clone(), status, source })
+    }
+    files
+}
+
+@derive(std.Json)
+priv struct RawBookmark { name: str, remote: str, targets: Vec<str>, conflict: bool, tracked: bool, ahead: Option<u64>, behind: Option<u64> }
+
+/// Every bookmark, local and remote, in jj's order. Names are exact, for actions; show them with `terminal_text`.
+pub fn Helper.bookmarks(h: Helper) -> Vec<jjevolved.model.Bookmark> needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    // The helper has a method that reads the IDs without loading each commit. jj spells out the same list.
+    let request = "\"kind\":\"bookmarks\",\"template\":${std.json.encode<str>(bookmark_template("jj_evolved_added_target_ids"))}"
+    let output = read(h, h.fast, request, jj_bookmark_args("@"))?
+    // Without the remotes only the mark of a bookmark that is on none is missing.
+    let has_remotes = match (try h.remotes()) { .Ok(remotes) => !remotes.is_empty(), .Err(_) => false }
+    parse_bookmarks(output, has_remotes)?
+}
+
+/// The same from jj itself as of an operation, for reviewing and applying, without the mark of those on no remote.
+priv fn jj_bookmarks(root: str, operation_id: str) -> Vec<jjevolved.model.Bookmark> needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    parse_bookmarks(run(root, jj_bookmark_args(operation_id))?, false)?
+}
+
+priv fn jj_bookmark_args(operation_id: str) -> Vec<str> {
+    ["--ignore-working-copy", "--at-op=$operation_id", "bookmark", "list", "--all-remotes", "-T", bookmark_template("added_targets.filter(|c| c).map(|c| c.commit_id())")]
+}
+
+/// jj counts from the remote's side, so its "behind" is how far the local bookmark is ahead.
+priv fn bookmark_template(targets: str) -> str {
+    "'{\"name\":' ++ json(name) ++ ',\"remote\":' ++ json(if(remote, stringify(remote), \"\")) ++ ',\"targets\":' ++ json($targets) ++ ',\"conflict\":' ++ json(conflict) ++ ',\"tracked\":' ++ json(tracked) ++ if(remote && tracked, ',\"ahead\":' ++ json(tracking_behind_count.lower()) ++ ',\"behind\":' ++ json(tracking_ahead_count.lower()), ',\"ahead\":null,\"behind\":null') ++ '}\n'"
+}
+
+priv fn parse_bookmarks(output: str, has_remotes: bool) -> Vec<jjevolved.model.Bookmark> fails { jjevolved.model.JjError } {
+    let bookmarks: Vec<jjevolved.model.Bookmark> = []
+    // Any remote bookmark of the name counts, tracked or not: the name is on that remote already.
+    let pushed: Set<str> = Set.new()
+    for line in output.split("\n") {
+        if line.is_empty() { continue }
+        let raw = std.json.decode<RawBookmark>(line) catch { std.json.Bad { .. } => fail jj_error("Unexpected jj bookmark record.") }
+        for id in raw.targets { if !valid_commit_id(id) { fail jj_error("Unexpected jj bookmark record.") } }
+        let b = jjevolved.model.Bookmark {
+            name: raw.name.clone(), remote: raw.remote.clone(), targets: raw.targets.clone(), has_conflict: raw.conflict, is_tracked: raw.tracked
+            ahead: raw.ahead ?? 0, behind: raw.behind ?? 0
+        }
+        if jjevolved.model.is_real_remote(b) && !b.targets.is_empty() { let _ = pushed.insert(b.name.clone()) }
+        bookmarks.push(b)
+    }
+    if !has_remotes { return bookmarks }
+    let marked: Vec<jjevolved.model.Bookmark> = []
+    for b in bookmarks {
+        let item = b.clone()
+        item.is_local_only = b.remote.is_empty() && !b.targets.is_empty() && !pushed.contains(b.name)
+        marked.push(item)
+    }
+    marked
+}
+
+/// Names are exact, and so not quoted as jj prints them.
+pub fn Helper.remotes(h: Helper) -> Vec<jjevolved.model.Remote> needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    parse_remotes(read(h, h.fast, "\"kind\":\"remotes\"", ["--ignore-working-copy", "git", "remote", "list"])?)?
+}
+
+/// Each line is a name, bare or as a quoted string when it isn't a plain symbol, then spaces and the URL.
+priv fn parse_remotes(output: str) -> Vec<jjevolved.model.Remote> fails { jjevolved.model.JjError } {
+    let remotes: Vec<jjevolved.model.Remote> = []
+    for line in output.trim().split("\n") {
+        if line.is_empty() { continue }
+        let .Some((name, rest)) = take_name(line, ' ') else { fail jj_error("Unexpected jj remote list output.") }
+        let url = rest.trim()
+        if url.is_empty() { fail jj_error("Unexpected jj remote list output.") }
+        remotes.push(jjevolved.model.Remote { name, url })
+    }
+    remotes
+}
+
+/// Local tags and the revset aliases the user configured, for completion.
+pub fn Helper.revset_symbols(h: Helper) -> jjevolved.model.RevsetSymbols needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    let template = "if(!remote, json(name) ++ \"\\n\")"
+    let tags = read(h, h.fast, "\"kind\":\"tags\",\"template\":${std.json.encode<str>(template)}", ["--ignore-working-copy", "--at-op=@", "tag", "list", "-T", template])?
+    let aliases = run(h.root, [
+        "--ignore-working-copy", "config", "list", "--include-defaults", "revset-aliases", "-T", "\"[\" ++ json(name) ++ \",\" ++ json(value) ++ \"]\\n\""
+    ])?
+    let symbols = jjevolved.model.RevsetSymbols { tags: [], aliases: parse_aliases(aliases)? }
+    for line in tags.split("\n") {
+        if line.is_empty() { continue }
+        symbols.tags.push(std.json.decode<str>(line) catch { std.json.Bad { .. } => fail jj_error("Unexpected jj template field.") })
+    }
+    symbols
+}
+
+/// Reads rows of `[config path, value]`. jj's internal `builtin_` aliases are left out.
+priv fn parse_aliases(output: str) -> Vec<jjevolved.model.RevsetAlias> fails { jjevolved.model.JjError } {
+    let aliases: Vec<jjevolved.model.RevsetAlias> = []
+    for line in output.split("\n") {
+        if line.is_empty() { continue }
+        let row = std.json.decode<Vec<std.json.Value>>(line) catch { std.json.Bad { .. } => fail jj_error("Unexpected jj template record.") }
+        if row.len() != 2 { fail jj_error("Unexpected jj template record.") }
+        let name = match row[0] { .Str { value } => alias_name(value), _ => fail jj_error("Unexpected jj template field.") }
+        if name.is_empty() || name.starts_with("builtin_") { continue }
+        let definition = match row[1] { .Str { value } => value.clone(), _ => std.json.encode<std.json.Value>(row[1]) }
+        aliases.push(jjevolved.model.RevsetAlias { name, definition })
+    }
+    aliases
+}
+
+/// The alias in `revset-aliases.KEY`, where KEY is a bare, basic or literal TOML key. Empty when it can't be read.
+priv fn alias_name(path: str) -> str {
+    let start = "revset-aliases.".len()
+    if path.len() <= start { return "" }
+    let key = path[start..].clone()
+    if key.starts_with("'") && key.len() >= 2 { return key[1..key.len() - 1].clone() }
+    if key.starts_with("\"") { return std.json.decode<str>(key) ?? "" }
+    key
+}
+
+/// What `jj status` prints. It snapshots the working copy.
+pub fn status(root: str) -> str needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    terminal_text(run(root, ["status"])?)
+}
+
+@derive(std.Json)
+priv struct RevsetHistory { repositories: Map<str, std.json.Value> }
+
+/// The revsets the original last applied to this repository, newest first and at most 50. The file is the user's, so it is
+/// only read. A missing or broken one just means no suggestions.
+pub fn recent_revsets(root: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let state = std.sys.Env.var("XDG_STATE_HOME") ?? ""
+    if state.is_empty() { state = "${std.sys.Env.var("HOME") ?? ""}/.local/state" }
+    let text = std.sys.Fs.read_text("$state/jj-evolved/revset-history.json") ?? ""
+    let history = std.json.decode<RevsetHistory>(text) catch { std.json.Bad { .. } => return [] }
+    let found: Vec<str> = []
+    if history.repositories.lookup(root) is .Some(.List { items }) {
+        for i in 0..items.len() {
+            if items[i] is .Str { value } && found.len() < 50 { found.push(value.clone()) }
+        }
+    }
+    found
+}

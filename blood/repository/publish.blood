@@ -1,0 +1,192 @@
+/// Choosing what to push and where, and what a sync with trunk rebases.
+namespace jjevolved.repository
+
+/// The remote `jj git push` uses by itself, when that is exactly one: what git.push names, else the only remote or origin.
+/// None means that the app has to ask, also when git.push is written in a way this doesn't read.
+pub fn default_push_remote(root: str, remotes: [jjevolved.model.Remote]) -> Option<jjevolved.model.Remote> needs { std.sys.Process, std.sys.Env } {
+    let output = run(root, ["--ignore-working-copy", "config", "list", "git.push", "-T", "json(value) ++ \"\\n\""]) ?? ""
+    let lines = output.trim().split("\n")
+    let line = lines[lines.len() - 1].clone()
+    if line.is_empty() {
+        if remotes.len() == 1 { return .Some(remotes[0].clone()) }
+        for r in remotes { if r.name == "origin" { return .Some(r.clone()) } }
+        return .None
+    }
+    let patterns: Vec<NamePattern> = []
+    let value = std.json.decode<std.json.Value>(line) catch { std.json.Bad { .. } => return .None }
+    match value {
+        .Str { value } => patterns.push(name_pattern(value) ?? return .None)
+        .List { items } => for i in 0..items.len() {
+            let .Str { value } = items[i] else { return .None }
+            patterns.push(name_pattern(value) ?? return .None)
+        }
+        _ => return .None
+    }
+    let found: Option<jjevolved.model.Remote> = .None
+    for r in remotes {
+        if !patterns.any({ p => pattern_matches(p, r.name) }) { continue }
+        if found.is_some() { return .None }
+        found = .Some(r.clone())
+    }
+    found
+}
+
+@derive(Copy, Eq)
+priv enum PatternKind { Exact, Glob, Substring }
+
+priv struct NamePattern { kind: PatternKind, ignores_case: bool, text: str }
+
+/// Reads one of jj's name patterns: `exact:`, `glob:` or `substring:`, each also with `-i`, then a name, quoted or bare.
+/// A name alone is a glob. Anything else, such as `regex:`, `|`, a `**` or a character class, is none and never a guess.
+priv fn name_pattern(written: str) -> Option<NamePattern> {
+    let rest = written.trim()
+    let kind: PatternKind = .Glob
+    let ignores_case = false
+    for (word, k) in [("exact", PatternKind.Exact), ("glob", PatternKind.Glob), ("substring", PatternKind.Substring)] {
+        for (mark, i) in [("-i:", true), (":", false)] {
+            if written.trim().starts_with("$word$mark") {
+                kind = k
+                ignores_case = i
+                rest = written.trim()["$word$mark".len()..].clone()
+            }
+        }
+    }
+    let n = rest.len()
+    let text = ""
+    if n >= 2 && rest.starts_with("'") && rest.ends_with("'") {
+        text = rest[1..n - 1].clone()
+        if text.contains("'") { return .None }
+    } else if n >= 2 && rest.starts_with("\"") && rest.ends_with("\"") {
+        // Of JSON's escapes jj has only these.
+        let i: u64 = 1
+        while i < n - 1 {
+            if rest.byte(i) == '\\' {
+                let e = rest.byte(i + 1)
+                if e != '"' && e != '\\' && e != 't' && e != 'r' && e != 'n' { return .None }
+                i += 1
+            }
+            i += 1
+        }
+        text = std.json.decode<str>(rest) catch { std.json.Bad { .. } => return .None }
+    } else {
+        if !is_bare_name(rest) { return .None }
+        text = rest.clone()
+    }
+    if kind == .Glob {
+        if text.contains("**") { return .None }
+        let bytes: [u8] = text
+        for b in bytes { if b == '[' || b == ']' || b == '{' || b == '}' || b == '\\' { return .None } }
+    }
+    .Some(NamePattern { kind, ignores_case, text })
+}
+
+/// Words of letters, digits, `_`, `*` and `/`, joined by `.`, `+` or dashes. Letters beyond ASCII are left to jj.
+priv fn is_bare_name(text: str) -> bool {
+    let bytes: [u8] = text
+    let before: u8 = '.'
+    for b in bytes {
+        let is_joint = b == '.' || b == '+' || b == '-'
+        if !is_joint && !is_word(b) && b != '*' && b != '/' { return false }
+        if is_joint && (before == '.' || before == '+' || before == '-') && !(b == '-' && before == '-') { return false }
+        before = b
+    }
+    before != '.' && before != '+' && before != '-'
+}
+
+/// jj ignores the case of ASCII letters only.
+priv fn lower(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let bytes: [u8] = text
+    for b in bytes { out.push_bytes([if b >= 'A' && b <= 'Z' { b + 32 } else { b }]) }
+    out.into_str_lossy()
+}
+
+priv fn pattern_matches(p: NamePattern, name: str) -> bool {
+    let wanted = if p.ignores_case { lower(p.text) } else { p.text.clone() }
+    let given = if p.ignores_case { lower(name) } else { name.clone() }
+    match p.kind {
+        .Exact => given == wanted
+        .Substring => given.contains(wanted)
+        .Glob => glob_matches(wanted, given)
+    }
+}
+
+/// `*` is any text and `?` one byte, as in jj.
+priv fn glob_matches(pattern: [u8], name: [u8]) -> bool {
+    let p: u64 = 0
+    let n: u64 = 0
+    // The last star, and how far the name was when it was reached.
+    let star: Option<u64> = .None
+    let mark: u64 = 0
+    while n < name.len() {
+        if p < pattern.len() && pattern[p] == '*' {
+            star = .Some(p)
+            mark = n
+            p += 1
+        } else if p < pattern.len() && (pattern[p] == '?' || pattern[p] == name[n]) {
+            p += 1
+            n += 1
+        } else {
+            let .Some(s) = star else { return false }
+            p = s + 1
+            mark += 1
+            n = mark
+        }
+    }
+    while p < pattern.len() && pattern[p] == '*' { p += 1 }
+    p == pattern.len()
+}
+
+/// The bookmarks a publish of `revision` can use without asking. Immutable ancestors are left out, so a change on main is
+/// never offered "advance main and push", and so are conflicted bookmarks, which jj won't push.
+pub fn Helper.publish_bookmarks(h: Helper, revision: jjevolved.model.Revision, bookmarks: [jjevolved.model.Bookmark]) -> jjevolved.model.PublishBookmarks needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    let names = pushable_on(revision.commit_id, bookmarks)
+    if !names.is_empty() { return jjevolved.model.PublishBookmarks { names, is_advance: false } }
+    for r in log_revisions(h, h.fast, "heads(::${revision.commit_id} & bookmarks() & mutable())", "@", .None)? {
+        for name in pushable_on(r.commit_id, bookmarks) { if !names.contains(name) { names.push(name.clone()) } }
+    }
+    jjevolved.model.PublishBookmarks { names, is_advance: true }
+}
+
+priv fn pushable_on(commit_id: str, bookmarks: [jjevolved.model.Bookmark]) -> Vec<str> {
+    let names: Vec<str> = []
+    for b in bookmarks {
+        if !b.remote.is_empty() || !b.targets.contains(commit_id) { continue }
+        if !bookmarks.any({ x => x.name == b.name && x.has_conflict }) { names.push(b.name.clone()) }
+    }
+    names
+}
+
+/// The name `jj git push --change` would make, from the user's template. Empty when there is none.
+pub fn generated_bookmark_name(root: str, revision: jjevolved.model.Revision) -> str needs { std.sys.Process, std.sys.Env } {
+    let template = run(root, ["--ignore-working-copy", "config", "get", "templates.git_push_bookmark"]) ?? ""
+    if template.trim().is_empty() { return "" }
+    (run(root, ["--ignore-working-copy", "log", "--no-graph", "-r", revision.commit_id.clone(), "-T", template.trim()]) ?? "").trim()
+}
+
+/// What `jj rebase -b REVISION -d 'trunk()'` would do, as a rebase with descendants, or why it can't or needn't.
+pub fn Helper.trunk_rebase(h: Helper, revision: jjevolved.model.Revision) -> jjevolved.model.TrunkRebase needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    let id = revision.commit_id.clone()
+    let name = jjevolved.model.short_change_id(revision)
+    let trunks = log_revisions(h, h.fast, "trunk()", "@", .None)?
+    if trunks.is_empty() { fail jj_error("trunk() does not resolve to a revision in this repository.") }
+    let trunk = trunks[0].clone()
+    // Without a trunk bookmark on a remote it falls back to the root commit.
+    if !log_revisions(h, h.fast, "trunk() & root()", "@", .None)?.is_empty() {
+        return .NoTrunk { reason: "No trunk bookmark found, so there is nothing to rebase onto." }
+    }
+    if trunk.commit_id == id { return .Blocked { reason: "$name is trunk itself, so there is no stack to sync." } }
+    if !log_revisions(h, h.fast, "$id & immutable()", "@", .None)?.is_empty() {
+        return .Blocked { reason: "$name is immutable, so its stack cannot be rebased onto trunk." }
+    }
+    let roots = log_revisions(h, h.fast, "roots(trunk()..$id)", "@", .None)?
+    if roots.is_empty() { return .Nothing { reason: "Already part of trunk; nothing to rebase." } }
+    if roots.len() > 1 {
+        return .Blocked { reason: "This stack has ${roots.len()} roots, which the rebase preview cannot show. Run jj rebase -b $name -d 'trunk()' in a terminal." }
+    }
+    let root = roots[0].clone()
+    if root.parents.len() == 1 && root.parents[0] == trunk.commit_id {
+        return .Nothing { reason: "Already based on trunk (${jjevolved.model.short_change_id(trunk)}); nothing to rebase." }
+    }
+    .Rebase { rebase: jjevolved.model.Rebase { revision: root, destination: trunk, descendants: true } }
+}

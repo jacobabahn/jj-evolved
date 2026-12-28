@@ -1,0 +1,119 @@
+namespace jjevolved.ui
+
+/// `s` on one line, without anything a terminal would act on.
+pub fn clean(s: str) -> str {
+    if !terminal.has_term_hazard(s) { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    terminal.push_sanitized(mut out, s, false)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Adds jj's graph drawing to the open rich text.
+pub fn graph_spans<Msg>(mut v: tui.View<Msg>, prefix: str, theme: Theme) {
+    let text = clean(prefix)
+    if text.is_empty() { return }
+    let run: str = ""
+    let run_color = theme.muted
+    let has_run = false
+    for c: u32 in text.chars() {
+        let color = if c == '@' {
+            theme.accent
+        } else if c == 0x25c6 {
+            theme.commit
+        } else {
+            theme.muted
+        }
+        if has_run && color != run_color {
+            v.span(run, foreground: run_color)
+            run = ""
+            has_run = false
+        }
+        run.push_scalar(c)
+        run_color = color
+        has_run = true
+    }
+    if has_run { v.span(run, foreground: run_color) }
+}
+
+/// Adds a change ID to the open rich text, with its shortest unique prefix emphasised.
+pub fn change_id_spans<Msg>(mut v: tui.View<Msg>, id: str, prefix: str, theme: Theme) {
+    let text = clean(id)
+    let pre = clean(prefix)
+    if pre.len() > 0 && text.starts_with(pre) {
+        let n = pre.len()
+        let head: str = text[0..n].clone()
+        let tail: str = text[n..].clone()
+        v.span(head, foreground: theme.change_id, bold: true)
+        if !tail.is_empty() { v.span(tail, foreground: theme.muted) }
+        return
+    }
+    if !text.is_empty() { v.span(text, foreground: theme.change_id) }
+}
+
+/// Adds ` [name]` for each of jj's space-separated bookmarks to the open rich text.
+pub fn bookmark_spans<Msg>(mut v: tui.View<Msg>, bookmarks: str, theme: Theme) {
+    if bookmarks.is_empty() { return }
+    let text = clean(bookmarks)
+    let parts = text.split(" ")
+    for i in 0..parts.len() {
+        let part: str = parts[i].clone()
+        if part.is_empty() { continue }
+        let shown: str = if part.ends_with("??") {
+            let base: str = part[0..part.len() - 2].clone()
+            "${base}!"
+        } else {
+            part.clone()
+        }
+        v.span(" [${shown}]", foreground: theme.bookmark)
+    }
+}
+
+/// Cuts the open rich text's spans from `first` on to `width` columns. What doesn't fit gives way to a "…" in the last
+/// column, in the colour of what it covers. tui's own cut moves the "…" left over a space or half a wide character.
+pub fn cut_spans<Msg>(mut v: tui.View<Msg>, first: u64, width: u16) {
+    if width == 0 { return }
+    let method = v.width_method
+    let last = width.to_u64() - 1
+    let total: u64 = 0
+    for i in first..v.decl.spans.len() {
+        let from = v.decl.spans[i].off.to_u64()
+        total += ui.tokens.str_width_range_with(v.decl.text, from, from + v.decl.spans[i].len.to_u64(), method, 0)
+    }
+    if total <= width.to_u64() { return }
+    let col: u64 = 0
+    for i in first..v.decl.spans.len() {
+        let from = v.decl.spans[i].off.to_u64()
+        let end = from + v.decl.spans[i].len.to_u64()
+        let at = from
+        while at < end {
+            let next = std.text.cluster_bounded(v.decl.text, at, end).end
+            let cols = ui.tokens.cluster_width_with(v.decl.text, at, next, method)
+            if col + cols > last {
+                let color = tui.Color.from_raw(v.decl.spans[i].fg)
+                v.decl.spans[i].len = (at - from).to_u32()
+                v.decl.spans.truncate(i + 1)
+                v.decl.span_attr.truncate(i + 1)
+                v.span(if col < last { " …" } else { "…" }, foreground: color)
+                return
+            }
+            col += cols
+            at = next
+        }
+    }
+}
+
+/// `s` in lower case, for matching without regard to case. Covers ASCII, Latin-1, Greek and Cyrillic; other letters stay.
+pub fn lower(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    for c: u32 in s.chars() {
+        let is_shifted = c >= 0xC0 && c <= 0xDE && c != 0xD7 || c >= 0x391 && c <= 0x3A9 || c >= 0x410 && c <= 0x42F
+        out.push_scalar(if is_shifted { c + 32 } else if c >= 0x400 && c <= 0x40F { c + 80 } else { tui.engine.lower_ascii(c) })
+    }
+    out
+}
+
+/// `s` with spaces after it up to `cols` columns.
+pub fn pad_to(s: str, cols: u64, method: ui.tokens.WidthMethod) -> str {
+    let used = ui.tokens.str_width_with(s, method)
+    if used >= cols { s.clone() } else { "$s${std.text.repeat(" ", cols - used)}" }
+}
