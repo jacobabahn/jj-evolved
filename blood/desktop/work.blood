@@ -1,0 +1,233 @@
+/// What runs off the UI thread. Each open workspace has a slot with three tasks: one for history, one for diffs and one for writes.
+namespace jjdesktop
+
+/// How many workspaces can be open.
+pub const SLOTS: u64 = 10
+/// How long a diff nobody wants anymore may still run, so passing over a revision quickly can finish loading it.
+const STALE_NS: u64 = 150_000_000
+/// How long a task waits for work before it looks whether its helper can stop.
+const IDLE_NS: u64 = 30_000_000_000
+
+/// What the UI thread asks of a slot. `tab` comes back with the answer, so an answer for a closed tab is dropped.
+pub enum Order {
+    /// Finds the workspace at `path` and reads it from now on.
+    Open { tab: u64, path: str }
+    /// The diff task's part of opening.
+    Follow { tab: u64, root: str }
+    Job { tab: u64, job: jjevolved.app.Job }
+    Write { tab: u64, root: str, prepared: jjevolved.model.PreparedMutation }
+    Close
+}
+
+pub enum News {
+    Opened { root: str, recent: Vec<str> }
+    NotOpened { message: str }
+    Reply { reply: jjevolved.app.Reply }
+}
+
+pub struct Letter { pub tab: u64, pub news: News }
+
+/// One slot's queues and flags.
+pub struct Desk {
+    history: std.sync.Channel<Order>
+    diffs: std.sync.Channel<Order>
+    writes: std.sync.Channel<Order>
+    /// The newest diff asked for.
+    newest: std.sync.Atomic<u64>
+    /// From asking for a write until its answer is in the inbox. The app doesn't end in between.
+    is_writing: std.sync.Atomic<bool>
+    is_cancelled: std.sync.Atomic<bool>
+}
+
+/// What the tasks share with the UI thread.
+pub struct Office {
+    pub desks: Vec<Desk>
+    inbox: std.sync.Channel<Letter>
+    prefs: std.sync.Channel<Prefs>
+    /// A pipe the window waits on. It has at most one byte in it.
+    wake_in: i32
+    wake_out: i32
+    is_woken: std.sync.Atomic<bool>
+    is_quitting: std.sync.Atomic<bool>
+}
+
+/// Only `pipe`, which the standard library has no call for.
+shareable extern service PipeSys { fn pipe(mut ends: [i32]) -> i32 = "pipe"; }
+
+/// None when the system is out of file descriptors.
+pub fn Office.new() -> Option<Office> needs { PipeSys } {
+    let ends: [i32; 2] = [-1, -1]
+    if PipeSys.pipe(mut ends) != 0 { return .None }
+    let desks: Vec<Desk> = []
+    for _ in 0..SLOTS {
+        desks.push(Desk {
+            history: std.sync.Channel.unbounded<Order>(), diffs: std.sync.Channel.unbounded<Order>(), writes: std.sync.Channel.unbounded<Order>()
+            newest: std.sync.Atomic.new(0u64), is_writing: std.sync.Atomic.new(false), is_cancelled: std.sync.Atomic.new(false)
+        })
+    }
+    .Some(Office {
+        desks: move desks, inbox: std.sync.Channel.unbounded<Letter>(), prefs: std.sync.Channel.unbounded<Prefs>()
+        wake_in: ends[0], wake_out: ends[1], is_woken: std.sync.Atomic.new(false), is_quitting: std.sync.Atomic.new(false)
+    })
+}
+
+pub fn Office.release(move o: Office) {
+    let Office { desks, inbox, prefs, .. } = move o
+    for d in move desks {
+        let Desk { history, diffs, writes, .. } = move d
+        std.sync.Channel.release(move history)
+        std.sync.Channel.release(move diffs)
+        std.sync.Channel.release(move writes)
+    }
+    std.sync.Channel.release(move inbox)
+    std.sync.Channel.release(move prefs)
+}
+
+fn Desk.close(d: Desk) {
+    d.history.close()
+    d.diffs.close()
+    d.writes.close()
+}
+
+fn Desk.writes_now(d: Desk) -> bool { d.is_writing.load(.Acquire) }
+fn Desk.ask_stop(d: Desk) { d.is_cancelled.store(true, .Release) }
+fn Desk.want(d: Desk, request: u64) { d.newest.store(request, .Release) }
+
+fn Desk.write(d: Desk, tab: u64, root: str, move prepared: jjevolved.model.PreparedMutation) {
+    d.is_cancelled.store(false, .Release)
+    d.is_writing.store(true, .Release)
+    let _ = d.writes.send(.Write { tab, root: root.clone(), prepared: move prepared })
+}
+
+/// Ends every task once it is done with what it is doing.
+pub fn Office.close(o: Office) {
+    o.is_quitting.store(true, .Release)
+    for i in 0..o.desks.len() { o.desks[i].close() }
+    o.prefs.close()
+}
+
+pub fn Office.is_writing(o: Office) -> bool {
+    for i in 0..o.desks.len() { if o.desks[i].writes_now() { return true } }
+    false
+}
+
+/// Puts `news` in the inbox and wakes the window.
+fn Office.tell(o: Office, tab: u64, move news: News) needs { std.os.Libc } {
+    let _ = o.inbox.send(Letter { tab, news: move news })
+    if !o.is_woken.swap(true, .AcqRel) { let _ = try std.os.Libc.write(o.wake_out, "w") }
+}
+
+/// Empties the pipe. Whatever comes after this wakes the window again.
+fn Office.answer_wake(o: Office) needs { std.os.Libc } {
+    if !o.is_woken.load(.Acquire) { return }
+    let byte: [u8; 1] = [0]
+    let _ = try std.os.Libc.read(o.wake_in, mut byte)
+    o.is_woken.store(false, .Release)
+}
+
+/// Task `i` of `task_count()`.
+pub fn run_task(o: Office, i: u64) needs {
+    std.sys.Process, std.sys.Env, std.sys.ProcSys, std.sys.Fs, std.os.Libc
+} {
+    if i == SLOTS * 3 { return save_task(o) }
+    let desk = i / 3
+    match i % 3 {
+        0 => history_task(o, o.desks[desk])
+        1 => diff_task(o, o.desks[desk])
+        _ => write_task(o, o.desks[desk])
+    }
+}
+
+pub fn task_count() -> u64 { SLOTS * 3 + 1 }
+
+fn save_task(o: Office) needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    while (try o.prefs.recv()).ok() is .Some(prefs) { save_prefs(prefs) }
+}
+
+fn history_task(o: Office, d: Desk) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.os.Libc } {
+    while (try d.history.recv()).ok() is .Some(order) {
+        let .Open { tab, path } = order else { continue }
+        let opened: Result<str, jjevolved.model.JjError> = try jjevolved.repository.open(path)
+        match opened {
+            .Err(e) => o.tell(tab, .NotOpened { message: e.message.clone() })
+            .Ok(root) => {
+                o.tell(tab, .Opened { root: root.clone(), recent: jjevolved.repository.recent_revsets(root) })
+                let helper = jjevolved.repository.Helper.open(root)
+                serve(o, d, root, helper)
+                jjevolved.repository.Helper.release(move helper)
+            }
+        }
+    }
+}
+
+/// Answers for the workspace at `root` until its tab closes.
+fn serve(o: Office, d: Desk, root: str, helper: jjevolved.repository.Helper) needs { std.sys.Process, std.sys.Env, std.os.Libc } {
+    loop {
+        match d.history.recv_timeout(IDLE_NS) {
+            .Ok(order) => match order {
+                .Job { tab, job } => {
+                    let request = jjevolved.app.request_of(job)
+                    let reply = jjevolved.app.answer_or_failure(root, helper, job)
+                    let wants_bookmarks = reply is .Loaded { bookmarks: .None, .. }
+                    o.tell(tab, .Reply { reply: move reply })
+                    if wants_bookmarks {
+                        // Without them the labels are jj's own.
+                        let bookmarks = (try helper.bookmarks()).ok() ?? []
+                        o.tell(tab, .Reply { reply: .Bookmarked { request, bookmarks } })
+                    }
+                }
+                .Close => return
+                _ => {}
+            }
+            .Err(e) => if e is .Timeout { helper.stop_if_idle(std.perf.now_ns()) } else { return }
+        }
+    }
+}
+
+/// Reads the newest diff asked for, and skips the older ones still waiting.
+fn diff_task(o: Office, d: Desk) needs { std.sys.Process, std.sys.Env, std.os.Libc } {
+    while (try d.diffs.recv()).ok() is .Some(order) {
+        let .Follow { root, .. } = order else { continue }
+        let helper = jjevolved.repository.Helper.open(root)
+        serve_diffs(o, d, helper)
+        jjevolved.repository.Helper.release(move helper)
+    }
+}
+
+fn serve_diffs(o: Office, d: Desk, helper: jjevolved.repository.Helper) needs { std.sys.Process, std.sys.Env, std.os.Libc } {
+    loop {
+        match d.diffs.recv_timeout(IDLE_NS) {
+            .Ok(order) => match order {
+                .Job { tab, job } => {
+                    let .Diff { request, revision, path, .. } = job else { continue }
+                    if d.newest.load(.Acquire) != request { continue }
+                    let began = std.perf.now_ns()
+                    let reply: jjevolved.app.Reply = try {
+                        let paths: Vec<str> = if path is .Some(p) { [p.clone()] } else { [] }
+                        let text = helper.diff_files(revision.commit_id, paths, { =>
+                            o.is_quitting.load(.Acquire) || d.newest.load(.Acquire) != request && std.perf.now_ns() - began >= STALE_NS
+                        })?
+                        .Diffed { request, commit_id: revision.commit_id.clone(), diff: jjevolved.app.diff_of(revision, path, move text) }
+                    } catch { jjevolved.model.JjError { message } => .DiffFailed { request, message } }
+                    o.tell(tab, .Reply { reply: move reply })
+                }
+                .Close => return
+                _ => {}
+            }
+            .Err(e) => if e is .Timeout { helper.stop_if_idle(std.perf.now_ns()) } else { return }
+        }
+    }
+}
+
+/// Applies what was reviewed, once each. Nothing stops this task: not quitting, not another tab, not a refresh.
+fn write_task(o: Office, d: Desk) needs { std.sys.Process, std.sys.Env, std.sys.ProcSys, std.os.Libc } {
+    while (try d.writes.recv()).ok() is .Some(order) {
+        let .Write { tab, root, prepared } = order else { continue }
+        let reply: jjevolved.app.Reply = match try jjevolved.repository.apply(root, prepared, { => d.is_cancelled.load(.Acquire) }) {
+            .Ok(applied) => .Written { failure: .None, applied }
+            .Err(e) => .Written { failure: .Some(e) }
+        }
+        o.tell(tab, .Reply { reply: move reply })
+        d.is_writing.store(false, .Release)
+    }
+}

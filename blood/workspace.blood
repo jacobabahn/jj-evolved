@@ -1,0 +1,4 @@
+Workspace {
+    members: [".", "desktop"]
+    grants: [Grant { via: ["tui", "terminal"], caps: [.Env], allow_ffi: true }]
+}

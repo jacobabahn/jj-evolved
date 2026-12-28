@@ -1,0 +1,98 @@
+/// The colours of the window. The same palettes as the other desktop client.
+namespace jjdesktop
+
+@derive(Copy)
+pub struct Palette {
+    pub is_dark: bool
+    pub bg: ui.Color
+    pub panel: ui.Color
+    pub raised: ui.Color
+    pub hover: ui.Color
+    pub selected: ui.Color
+    pub line: ui.Color
+    pub text: ui.Color
+    pub muted: ui.Color
+    pub dim: ui.Color
+    pub accent: ui.Color
+    pub warning: ui.Color
+    pub danger: ui.Color
+    pub on_accent: ui.Color
+    pub added_bg: ui.Color
+    pub removed_bg: ui.Color
+}
+
+/// Every theme's name in the preferences file, and its title.
+pub const THEMES: [(str, str); 6] = [
+    ("dark", "Dark"), ("light", "Light"), ("gruvbox", "Gruvbox Dark"), ("tokyonight", "Tokyo Night"), ("catppuccin", "Catppuccin Mocha"), ("vesper", "Vesper")
+]
+
+pub fn theme_at(name: str) -> u64 {
+    for i in 0..THEMES.len() { if THEMES[i].0 == name { return i } }
+    0
+}
+
+/// The palette named `name`, or the dark one.
+pub fn Palette.named(name: str) -> Palette {
+    if name == "light" {
+        return build(false, [0xf6f8fa, 0xffffff, 0x182334, 0x485b70, 0x00775f, 0xd6dfe6, 0xd8f3ed, 0x97500a, 0xba3146], .Some([0xedf1f6, 0xe3eaf2, 0x64748b, 0xffffff]))
+    }
+    let named: Option<[u32; 9]> = if name == "gruvbox" { .Some([0x282828, 0x282828, 0xebdbb2, 0xa89984, 0x8ec07c, 0x665c54, 0x504945, 0xfabd2f, 0xfb4934]) }
+        else if name == "tokyonight" { .Some([0x1a1b26, 0x16161e, 0xc0caf5, 0xa9b1d6, 0x7dcfff, 0x414868, 0x292e42, 0xe0af68, 0xf7768e]) }
+        else if name == "catppuccin" { .Some([0x1e1e2e, 0x181825, 0xcdd6f4, 0xa6adc8, 0x94e2d5, 0x585b70, 0x45475a, 0xf9e2af, 0xf38ba8]) }
+        else if name == "vesper" { .Some([0x101010, 0x161616, 0xffffff, 0xa0a0a0, 0xffc799, 0x505050, 0x232323, 0x99ffe4, 0xff8080]) }
+        else { .None }
+    if named is .Some(c) { return build(true, c, .None) }
+    build(true, [0x10151d, 0x151c26, 0xedf3f9, 0xa7b6ca, 0x5ae0be, 0x2a3644, 0x163b39, 0xffc475, 0xff909c], .Some([0x212c39, 0x293749, 0x8598af, 0x0a2826]))
+}
+
+/// `c` is bg, panel, text, muted, accent, line, selected, warning and danger. `more` is raised, hover, dim and on_accent,
+/// which are mixed from the others when not given.
+priv fn build(is_dark: bool, c: [u32; 9], more: Option<[u32; 4]>) -> Palette {
+    let bg = rgb(c[0])
+    let panel = rgb(c[1])
+    let muted = rgb(c[3])
+    let accent = rgb(c[4])
+    let line = rgb(c[5])
+    let danger = rgb(c[8])
+    let green = if is_dark { rgb(0x3fb950) } else { rgb(0x2da44e) }
+    let p = Palette {
+        is_dark, bg, panel, text: rgb(c[2]), muted, accent, line, selected: rgb(c[6]), warning: rgb(c[7]), danger
+        raised: ui.Color.mix_srgb(panel, line, 0.28), hover: ui.Color.mix_srgb(panel, line, 0.58), dim: ui.Color.mix_srgb(muted, panel, 0.22), on_accent: bg
+        added_bg: ui.Color.mix_srgb(panel, green, 0.16), removed_bg: ui.Color.mix_srgb(panel, danger, 0.14)
+    }
+    if more is .Some(m) {
+        p.raised = rgb(m[0])
+        p.hover = rgb(m[1])
+        p.dim = rgb(m[2])
+        p.on_accent = rgb(m[3])
+    }
+    p
+}
+
+fn rgb(c: u32) -> ui.Color { ui.Color.from_rgb(c, 1.0) }
+
+pub fn Palette.kind(p: Palette) -> ui.tokens.Theme { if p.is_dark { .Dark } else { .Light } }
+
+/// The colour of code of `tone`.
+pub fn Palette.tone(p: Palette, tone: syntax.Tone) -> ui.Color {
+    match tone {
+        .Keyword => if p.is_dark { rgb(0xc792ea) } else { rgb(0x8250df) }
+        .StringLit => if p.is_dark { rgb(0xa5d6a7) } else { rgb(0x0a6640) }
+        .Comment => p.dim
+        .Number | .Constant => if p.is_dark { rgb(0xf2b37e) } else { rgb(0x953800) }
+        .Type => if p.is_dark { rgb(0x80cbc4) } else { rgb(0x0b6e78) }
+        .Function => if p.is_dark { rgb(0x82b4ff) } else { rgb(0x0550ae) }
+        .Property => if p.is_dark { rgb(0x9ecbff) } else { rgb(0x1f5fa8) }
+        .Operator | .Punctuation => p.muted
+        _ => p.text
+    }
+}
+
+test "every theme is a palette of its own" {
+    for i in 0..THEMES.len() {
+        assert theme_at(THEMES[i].0) == i
+        for j in 0..i { assert Palette.named(THEMES[i].0).accent != Palette.named(THEMES[j].0).accent }
+    }
+    assert !Palette.named("light").is_dark
+    assert Palette.named("nothing").bg == Palette.named("dark").bg
+}

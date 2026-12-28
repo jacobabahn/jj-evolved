@@ -1,0 +1,206 @@
+/// What the window knows, what can happen to it, and what it asks the run loop to do.
+namespace jjdesktop
+
+pub const SECOND: u64 = 1_000_000_000
+/// How many revisions the first page has, and how many more one press loads.
+pub const PAGE: u64 = 200
+/// How often a check looks at the working copy's files too. Other checks only look for new operations.
+const SNAPSHOT_NS: u64 = 30 * SECOND
+/// How long to wait for another move before reading a diff, while the selection keeps moving.
+const SETTLE_NS: u64 = 70_000_000
+
+pub const TABS_H: f32 = 38.0
+pub const BAR_H: f32 = 42.0
+pub const STATUS_H: f32 = 26.0
+pub const NOTICE_H: f32 = 34.0
+/// One line of the graph, and one of the diff.
+pub const ROW_H: f32 = 21.0
+pub const LINE_H: f32 = 18.0
+pub const FILE_H: f32 = 24.0
+pub const HEAD_H: f32 = 56.0
+pub const DIVIDER_W: f32 = 7.0
+pub const MONO_PT: f32 = 12.0
+
+/// What the wheel and the keys act on.
+@derive(Copy, Eq)
+pub enum Pane { History, Files, Diff, Sheet }
+
+/// Everything a button, a shortcut or the command palette can ask for.
+@derive(Copy, Eq)
+pub enum Act {
+    Nothing
+    OpenFolder
+    CloseTab
+    NextTab
+    PreviousTab
+    Refresh
+    LoadMore
+    GoToWorkingCopy
+    GoToParent
+    GoToChild
+    ShowFiles
+    AllFiles
+    ToggleInspector
+    ExpandInspector
+    ToggleWrap
+    DismissNotice
+    Cancel
+}
+
+pub enum Msg {
+    Key { key: ui.KeyIn, mods: ui.Mods, is_repeat: bool }
+    KeyUp { key: ui.KeyIn }
+    Text { text: str }
+    Wheel { pane: Pane, dx: f32, dy: f32 }
+    Do { act: Act }
+    SelectTab { at: u64 }
+    CloseTab { at: u64 }
+    SelectRevision { at: u64 }
+    /// A changed file, by its place in the list, or all of them.
+    SelectFile { at: Option<u64> }
+    /// The divider is at `x`.
+    Divide { x: f32 }
+    DivideDone
+    ResetDivider
+    Edited { change: ui.FieldChange }
+    Choose { at: u64 }
+    Resized { info: ui.WindowInfo }
+    Tick
+    Due
+    Close
+    Nothing
+}
+
+/// What the run loop does for the state, in order.
+pub enum Effect {
+    Order { slot: u64, order: Order }
+    Write { slot: u64, tab: u64, root: str, prepared: jjevolved.model.PreparedMutation }
+    /// Ask the fetch or push that runs to stop.
+    Stop { slot: u64 }
+    Save { prefs: Prefs }
+    Quit
+}
+
+/// Something that stays on screen until it is dismissed.
+pub struct Notice {
+    pub text: str
+    pub is_error: bool
+}
+
+/// What `Tab.is_busy` stands for.
+@derive(Copy, Eq)
+pub enum Work { Open, Load, More }
+
+@derive(Copy, Eq)
+pub enum DiffState { Empty, Loading, Shown, Failed }
+
+/// One open workspace.
+pub struct Tab {
+    pub id: u64
+    pub slot: u64
+    /// The folder as it was asked for, until `root` is known.
+    pub path: str
+    pub root: str = ""
+    /// Empty until the first load says what it is.
+    pub revset: str = ""
+    /// The configured revset, once it is known.
+    pub default_revset: Option<str> = .None
+    pub limit: u64 = PAGE
+    pub snapshot: jjevolved.model.Snapshot = jjevolved.model.Snapshot { root: "", revisions: [], graph: [], has_more: false }
+    /// The graph row each revision starts on.
+    pub headings: Vec<u64> = []
+    /// The labels of each commit that has bookmarks. None until they are read: then jj's own text is shown.
+    pub labels: Option<Map<str, Vec<str>>> = .None
+    pub bookmarks: Vec<jjevolved.model.Bookmark> = []
+    pub selected: u64 = 0
+    pub scroll: f32 = 0.0
+    /// The operation the graph shows.
+    pub operation: str = ""
+    pub request: u64 = 0
+    pub diff_request: u64 = 0
+    pub files_request: u64 = 0
+    pub is_busy: bool = true
+    pub work: Work = Work.Open
+    pub is_checking: bool = false
+    pub check_error: str = ""
+    pub last_snapshot_ns: u64 = 0
+    /// Something may have changed on disk, so the next check looks at the files too.
+    pub wants_snapshot: bool = false
+    pub message: str = "Opening…"
+    pub is_error: bool = false
+    pub notice: Option<Notice> = .None
+    /// The files the selected revision changes, for the commit `files_of`.
+    pub files: Vec<jjevolved.model.ChangedFile> = []
+    pub files_of: str = ""
+    /// The file whose diff is shown, or all of them.
+    pub file: Option<u64> = .None
+    pub files_scroll: f32 = 0.0
+    pub diff: jjevolved.preview.Diff = jjevolved.preview.Diff { text: "", lines: [], files: [] }
+    pub diff_state: DiffState = DiffState.Empty
+    /// The commit and path the diff is of, or is being read for.
+    pub diff_of: str = ""
+    pub rows: DiffRows = DiffRows {}
+    pub diff_scroll: f32 = 0.0
+    pub diff_x: f32 = 0.0
+    /// When to read the diff, while the selection keeps moving.
+    pub diff_at: Option<u64> = .None
+    pub last_move_ns: u64 = 0
+    pub pane: Pane = Pane.History
+    /// Revsets used lately in this repository.
+    pub recent: Vec<str> = []
+    pub view: View = View {}
+    pub effects: Vec<Effect> = []
+}
+
+/// The sizes a tab scrolls by, from `App.layout`.
+@derive(Copy)
+pub struct View {
+    pub body_h: f32 = 600.0
+    pub files_h: f32 = 0.0
+    pub diff_h: f32 = 400.0
+    pub cols: u64 = 80
+    pub is_wrapped: bool = true
+}
+
+/// The sizes everything is drawn with, which scrolling needs too.
+@derive(Copy)
+pub struct Layout {
+    pub graph_w: f32
+    pub side_w: f32
+    pub body_h: f32
+    pub files_h: f32
+    pub diff_h: f32
+    /// The columns of code in the diff.
+    pub cols: u64
+}
+
+pub struct App {
+    pub tabs: Vec<Tab> = []
+    pub at: u64 = 0
+    priv next_tab: u64 = 1
+    pub prefs: Prefs
+    pub palette: Palette
+    /// Why the preferences aren't saved, or empty.
+    pub prefs_error: str = ""
+    pub width: f32
+    pub height: f32
+    pub is_focused: bool = true
+    pub is_inspector_shown: bool = true
+    pub is_expanded: bool = false
+    /// The width of one character of code.
+    pub char_w: f32 = 7.2
+    /// The same as the font has it, in 1/1024 of a point, which only drawing can measure.
+    pub char_seen: std.sync.Atomic<u32> = std.sync.Atomic.new(0u32)
+    /// Choosing a folder: `field` has the path.
+    pub is_opening: bool = false
+    pub open_error: str = ""
+    pub field: ui.TextField = ui.TextField {}
+    pub choice: u64 = 0
+    pub is_quitting: bool = false
+    /// Whether the mouse was used since the keys last had the focus.
+    pub wants_focus: bool = true
+    /// The key that is down, to tell a held one from a new press. Text comes without saying which it is.
+    pub held_text: str = ""
+    pub held_ns: u64 = 0
+    pub effects: Vec<Effect> = []
+}

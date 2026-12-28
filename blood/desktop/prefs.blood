@@ -1,0 +1,84 @@
+/// What the app remembers between runs.
+namespace jjdesktop
+
+const RECENT_PATHS: u64 = 12
+
+@derive(std.Json)
+pub struct Prefs {
+    pub theme: str = "dark"
+    /// The history's part of the width.
+    pub split: f64 = 0.44
+    pub width: f64 = 1280.0
+    pub height: f64 = 820.0
+    pub is_wrapped: bool = true
+    /// The workspaces opened last, the latest first.
+    pub recent: Vec<str> = []
+}
+
+/// What was read, and why it couldn't be. A file that can't be read is never written over.
+pub struct PrefsFile { pub prefs: Prefs, pub error: str }
+
+/// `desktop-blood.json` in the folder of the other desktop client, which has a `desktop.json` of its own there. None when
+/// JJ_EVOLVED_DESKTOP_CONFIG is empty: then nothing is remembered.
+fn prefs_path() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("JJ_EVOLVED_DESKTOP_CONFIG") is .Some(dir) {
+        return if dir.is_empty() { .None } else { .Some(std.path.join(dir, "desktop-blood.json")) }
+    }
+    let home = std.sys.Env.var("HOME") ?? return .None
+    if home.is_empty() { return .None }
+    let own = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+    let dir = if is_mac() { "$home/Library/Application Support" } else if own.is_empty() { "$home/.config" } else { own }
+    .Some("$dir/jj-evolved/desktop-blood.json")
+}
+
+pub fn is_mac() -> bool { std.os.target_os() == 1 }
+
+pub fn read_prefs() -> PrefsFile needs { std.sys.Env, std.sys.Fs } {
+    let .Some(path) = prefs_path() else { return PrefsFile { prefs: Prefs {}, error: "" } }
+    if !(std.sys.Fs.exists(path) ?? true) { return PrefsFile { prefs: Prefs {}, error: "" } }
+    let text = try { std.sys.Fs.read_text(path)? } catch { _ => return PrefsFile { prefs: Prefs {}, error: "Can't read $path. Settings aren't saved until it can be read." } }
+    parse_prefs(text, path)
+}
+
+fn parse_prefs(text: str, path: str) -> PrefsFile {
+    let read: Result<Prefs, std.json.Bad> = try std.json.decode<Prefs>(text)
+    match read {
+        .Ok(prefs) => PrefsFile { prefs: sane(prefs), error: "" }
+        .Err(_) => PrefsFile { prefs: Prefs {}, error: "$path isn't valid. Settings aren't saved until it is corrected or removed." }
+    }
+}
+
+priv fn sane(prefs: Prefs) -> Prefs {
+    let p = prefs.clone()
+    if !(p.split >= 0.2 && p.split <= 0.8) { p.split = 0.44 }
+    if !(p.width >= 640.0 && p.width <= 8000.0) { p.width = 1280.0 }
+    if !(p.height >= 400.0 && p.height <= 8000.0) { p.height = 820.0 }
+    p
+}
+
+/// Writes the whole file at once. A failure costs only the settings, so it isn't reported.
+fn save_prefs(prefs: Prefs) needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let .Some(path) = prefs_path() else { return }
+    if !read_prefs().error.is_empty() { return }
+    try { std.fs_ops.ensure_parent(path)?; std.fs_ops.write_atomic(path, std.json.encode(prefs))? } catch { _ => {} }
+}
+
+/// Puts `path` first among the workspaces opened last.
+pub fn Prefs.note_path(mut p: Prefs, path: str) {
+    let out: Vec<str> = [path.clone()]
+    for r in p.recent { if r != path && out.len() < RECENT_PATHS { out.push(r.clone()) } }
+    p.recent = out
+}
+
+test "preferences come back as they were saved, and a broken file is kept" {
+    let p = Prefs { theme: "light", split: 0.5, is_wrapped: false }
+    p.note_path("/a")
+    p.note_path("/b")
+    p.note_path("/a")
+    let back = parse_prefs(std.json.encode(p), "/x")
+    assert back.error.is_empty()
+    assert back.prefs.theme == "light" && back.prefs.split == 0.5 && !back.prefs.is_wrapped
+    assert back.prefs.recent == ["/a", "/b"]
+    assert !parse_prefs("{ not json", "/x").error.is_empty()
+    assert parse_prefs("{\"split\":9}", "/x").prefs.split == 0.44
+}

@@ -1,0 +1,139 @@
+/// The window without a window: what keys and answers do to the state, and what is drawn for it.
+namespace jjdesktop
+
+fn sample_revision(i: u64) -> jjevolved.model.Revision {
+    let n = "${1000000 + i}"
+    jjevolved.model.Revision {
+        commit_id: "c${n}c${n}", change_id: "k${n}klmnopqr", change_prefix: "k${n}", description: "change $i\n", author: "Test User"
+        bookmarks: "", tags: "", parents: ["c${1000001 + i}c${1000001 + i}"], is_working_copy: i == 0, has_conflict: false
+    }
+}
+
+fn sample_snapshot(n: u64) -> jjevolved.model.Snapshot {
+    let revisions: Vec<jjevolved.model.Revision> = []
+    let graph: Vec<jjevolved.model.GraphRow> = []
+    for i in 0..n {
+        revisions.push(sample_revision(i))
+        graph.push(.Revision { rev: i, prefix: if i == 0 { "@  " } else { "○  " } })
+        graph.push(.Description { rev: i, prefix: "│  " })
+    }
+    jjevolved.model.Snapshot { root: "/w", revisions, graph, has_more: false }
+}
+
+fn sample_loaded(request: u64, n: u64, operation: str) -> Letter {
+    Letter { tab: 1, news: .Reply { reply: .Loaded { request, revset: "all()", limit: 200, operation: operation.clone(), snapshot: sample_snapshot(n), bookmarks: .Some([]) } } }
+}
+
+/// The window with one workspace of `n` revisions open.
+fn sample_app(n: u64) -> App {
+    let a = App.new(PrefsFile { prefs: Prefs {}, error: "" }, ["/w"], 0)
+    a.on_letter(Letter { tab: 1, news: .Opened { root: "/w", recent: [] } }, 0)
+    let request = a.tabs[0].request
+    a.on_letter(sample_loaded(request, n, "op1"), 0)
+    a.effects = []
+    a
+}
+
+fn press(mut a: App, text: str, now: u64) {
+    a.on(.Text { text: text.clone() }, now)
+    a.on(.KeyUp { key: .Space }, now)
+}
+
+fn press_key(mut a: App, key: ui.KeyIn, now: u64) { a.on(.Key { key, mods: ui.Mods {}, is_repeat: false }, now) }
+
+/// How many orders of a kind the state asked for, and forgets them.
+fn diffs_asked(mut a: App) -> u64 {
+    let n: u64 = 0
+    for e in a.effects { if e is .Order { order: .Job { job: .Diff { .. }, .. }, .. } { n += 1 } }
+    a.effects = []
+    n
+}
+
+fn drawn(a: App) -> ui.Scene<Msg> {
+    let w = ui.Scene.open<Msg>(1024, a.width, a.height)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    w
+}
+
+test "only the rows on screen are drawn, however long the history is" {
+    let small = drawn(sample_app(40)).node_count()
+    let a = sample_app(10000)
+    assert drawn(a).node_count() == small
+    a.on(.Wheel { pane: .History, dx: 0.0, dy: 200000.0 }, 0)
+    assert a.tabs[0].scroll == 200000.0
+    assert drawn(a).node_count() <= small + 1
+    a.on(.Wheel { pane: .History, dx: 0.0, dy: 90000000.0 }, 0)
+    let end = 20000.0 * ROW_H - a.layout().body_h
+    assert a.tabs[0].scroll == end
+}
+
+test "moving fast reads one diff, where the selection stops" {
+    let a = sample_app(50)
+    press(mut a, "j", 10 * SECOND)
+    assert diffs_asked(mut a) == 1
+    for i in 1..10 { press(mut a, "j", 10 * SECOND + i * 10_000_000) }
+    assert diffs_asked(mut a) == 0
+    assert a.tabs[0].selected == 10
+    let .Some(at) = a.due() else { assert false; return }
+    a.on(.Due, at)
+    assert diffs_asked(mut a) == 1
+    assert a.due().is_none()
+}
+
+test "a selection stays on its change and its place on screen when rows come above it" {
+    let a = sample_app(100)
+    for _ in 0..60 { press_key(mut a, .Down, 0) }
+    let before = a.tabs[0].headings[60].to_f32() * ROW_H - a.tabs[0].scroll
+    a.on(.Tick, 5 * SECOND)
+    a.on_letter(Letter { tab: 1, news: .Reply { reply: .Unchanged { request: a.tabs[0].request } } }, 5 * SECOND)
+    assert !a.tabs[0].is_checking
+    a.on(.Tick, 7 * SECOND)
+    let next = sample_snapshot(100)
+    next.revisions.insert(0, sample_revision(500)) ?? ()
+    let graph: Vec<jjevolved.model.GraphRow> = [.Revision { rev: 0, prefix: "○  " }]
+    for i in 0..100 {
+        graph.push(.Revision { rev: i + 1, prefix: "○  " })
+        graph.push(.Description { rev: i + 1, prefix: "│  " })
+    }
+    next.graph = graph
+    let request = a.tabs[0].request
+    a.on_letter(Letter { tab: 1, news: .Reply { reply: .Loaded { request, revset: "all()", limit: 200, operation: "op2", snapshot: next, bookmarks: .Some([]) } } }, 7 * SECOND)
+    assert a.tabs[0].selected == 61
+    assert a.tabs[0].selection() is .Some(r) && r.commit_id == sample_revision(60).commit_id
+    assert a.tabs[0].headings[61].to_f32() * ROW_H - a.tabs[0].scroll == before
+}
+
+test "an answer for an older question or a closed tab changes nothing" {
+    let a = sample_app(5)
+    a.on(.Do { act: .Refresh }, SECOND)
+    a.on_letter(sample_loaded(a.tabs[0].request - 1, 3, "old"), SECOND)
+    assert a.tabs[0].snapshot.revisions.len() == 5 && a.tabs[0].is_busy
+    a.on(.Do { act: .CloseTab }, SECOND)
+    assert a.tabs.is_empty() && a.is_opening
+    a.on_letter(sample_loaded(1, 3, "old"), SECOND)
+    assert a.tabs.is_empty()
+}
+
+test "a click selects a revision, and the inspector can take the whole width" {
+    let a = sample_app(20)
+    let w = drawn(a)
+    let row = ui.key("root").child("body").child("graph")
+    assert w.rect_of(row) is .Some(r) && r.w == a.layout().graph_w
+    a.on(.SelectRevision { at: 7 }, 0)
+    assert a.tabs[0].selected == 7
+    press(mut a, "d", SECOND)
+    assert a.layout().graph_w == 0.0 && a.layout().side_w == a.width
+    press_key(mut a, .Escape, SECOND)
+    assert a.layout().graph_w > 0.0
+}
+
+test "a folder that can't be opened says so until it is dismissed" {
+    let a = App.new(PrefsFile { prefs: Prefs {}, error: "" }, ["/nowhere"], 0)
+    a.on_letter(Letter { tab: 1, news: .NotOpened { message: "There is no jj repository in \"/nowhere\"" } }, 0)
+    assert a.tabs[0].notice is .Some(n) && n.text.contains("/nowhere")
+    a.on(.Tick, 100 * SECOND)
+    assert a.tabs[0].notice.is_some()
+    a.on(.Do { act: .DismissNotice }, 0)
+    assert a.tabs[0].notice.is_none()
+}
