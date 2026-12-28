@@ -305,6 +305,9 @@ export class HistoryForm extends ActionOverlay {
     }
   }
 
+  /** True when Enter would apply the prepared review. */
+  get applies() { return this.mode.kind === "fields" && this.review.ready && this.fieldList()[this.controls.getSelectedIndex()] === "apply"; }
+
   /** True while keys go to text: the destination search or the squash description. */
   get typing() { return !!this.destinationSearch?.active || this.mode.kind === "description"; }
 

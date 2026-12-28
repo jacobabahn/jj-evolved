@@ -36,6 +36,7 @@ type FixtureOptions = {
   theme?: ThemeName;
   kittyKeyboard?: boolean;
   timeoutMs?: number;
+  reviewPauseMs?: number;
   prepare?: (repository: Awaited<ReturnType<typeof fixture>>) => Promise<void>;
 };
 
@@ -82,7 +83,7 @@ export async function createUiFixture(options: FixtureOptions = {}) {
     let app: ReturnType<typeof createApp> | undefined;
     try {
       const repo = await Repository.open(f.path);
-      app = createApp(withoutTerminalHandover(screen.renderer), repo, themes[options.theme ?? "terminal"], undefined, options.bindings, { revsetHistory: options.revsetHistory });
+      app = createApp(withoutTerminalHandover(screen.renderer), repo, themes[options.theme ?? "terminal"], undefined, options.bindings, { revsetHistory: options.revsetHistory, reviewPauseMs: options.reviewPauseMs });
       await app.start();
       await screen.renderOnce();
       let disposed = false;

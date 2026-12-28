@@ -233,7 +233,7 @@ export function homePath(path: string, home = homedir()) {
 function chooserColors(colors: Theme) {
   return { ...fieldColors(colors), descriptionColor: colors.muted, selectedBackgroundColor: colors.selected, selectedTextColor: colors.selectedText, selectedDescriptionColor: colors.selectedText };
 }
-export function createApp(renderer: CliRenderer, repository: Repository, theme: Theme = themes.terminal, saveTheme: (name: ThemeName) => Promise<void> = async () => {}, keys: Keybindings | Keymap = defaultBindings, options: { refreshIntervalMs?: number; snapshotIntervalMs?: number; preset?: string; revsetHistory?: RevsetHistoryStore } = {}) {
+export function createApp(renderer: CliRenderer, repository: Repository, theme: Theme = themes.terminal, saveTheme: (name: ThemeName) => Promise<void> = async () => {}, keys: Keybindings | Keymap = defaultBindings, options: { refreshIntervalMs?: number; snapshotIntervalMs?: number; preset?: string; revsetHistory?: RevsetHistoryStore; reviewPauseMs?: number } = {}) {
   const tables = ("scopes" in keys ? keys : keymap(keys)).scopes;
   const bindings = tables.revisions;
   const actionKeys = (action: Action) => keyLabel(bindings, action);
@@ -377,6 +377,13 @@ export function createApp(renderer: CliRenderer, repository: Repository, theme: 
   let lastInput = Date.now();
   const refreshInterval = options.refreshIntervalMs ?? 2000;
   let refreshError = "";
+  // Enter applies a review only as a press of its own: not while it is held down from the step before, which most
+  // terminals send as further presses, and not before the review could be seen.
+  const reviewPause = options.reviewPauseMs ?? 0;
+  let reviewShown = -Infinity;
+  let lastEnter = -Infinity;
+  let heldEnter = false;
+  let heldBack = false;
   let replacing = false;
   let focusRefreshPending = false;
   let lastSelection = -Infinity;
@@ -1205,6 +1212,7 @@ export function createApp(renderer: CliRenderer, repository: Repository, theme: 
     showOverlay(prepared.summary, title);
     comparison.setTrees(prepared.trees, action.kind === "rebase" || action.kind === "squash" ? action.kind : undefined);
     openPrompt({ kind: "confirm", action, edit, back, extras }, `Review before applying · ${title}`);
+    reviewShown = performance.now();
     // The overlay's title names the preview, so the preview needs no box of its own inside it; a blank row keeps it
     // apart from the source lines above.
     overlayPreview.border = false;
@@ -2213,7 +2221,10 @@ export function createApp(renderer: CliRenderer, repository: Repository, theme: 
   type KeyHandlers = { [K in Prompt["kind"]]: (key: KeyEvent, state: Extract<Prompt, { kind: K }>) => void };
   const keyHandlers: KeyHandlers = {
     browse: browseKey, files: filesKey, inline: inlineKey, search: searchKey, theme: themeKey, help: helpKey,
-    form: (key, state) => { if (state.form.handleKey(key, keyAction) === "close") closeToBase(); },
+    form: (key, state) => {
+      if (key.name === "return" && heldEnter && state.form.applies) { heldBack = true; key.preventDefault(); return; }
+      if (state.form.handleKey(key, keyAction) === "close") closeToBase();
+    },
     picker: pickerKey, describe: describeKey, confirm: confirmKey, revset: completionKey, bookmark: completionKey, text: dialogKey,
   };
   function onKey(key: KeyEvent) {
@@ -2223,6 +2234,12 @@ export function createApp(renderer: CliRenderer, repository: Repository, theme: 
     list.cancelDrag();
     if (key.ctrl && key.name === "c") { key.preventDefault(); stop(); renderer.destroy(); return; }
     if (key.name === "escape" && repository.networkActive) { key.preventDefault(); repository.cancelNetwork(); report("Cancelling…"); return; }
+    if (key.name === "return") {
+      const now = performance.now();
+      heldEnter = !!key.repeated || now - reviewShown < reviewPause || now - lastEnter < reviewPause * (heldBack ? 0.3 : 1.6);
+      lastEnter = now;
+      heldBack = false;
+    }
     keyAction = undefined;
     const scope = keyScope();
     if (scope) {
@@ -2405,7 +2422,8 @@ export function createApp(renderer: CliRenderer, repository: Repository, theme: 
     else dialogKey(key);
   }
   function confirmKey(key: KeyEvent, state: Extract<Prompt, { kind: "confirm" }>) {
-    if (!isBusy() && key.name === "escape" && state.back) { key.preventDefault(); state.back(); void loadPreview(); }
+    if (key.name === "return" && heldEnter) { heldBack = true; key.preventDefault(); }
+    else if (!isBusy() && key.name === "escape" && state.back) { key.preventDefault(); state.back(); void loadPreview(); }
     else if (!isBusy() && key.name === "escape" && state.extras.cancelled) { key.preventDefault(); goBack(); report(state.extras.cancelled); }
     else if (!isBusy() && key.name === "p") { key.preventDefault(); confirm(state.action); }
     else if (!isBusy() && state.extras.option && !key.ctrl && !key.meta && key.sequence === state.extras.option.key) { key.preventDefault(); state.extras.option.choose(); }
