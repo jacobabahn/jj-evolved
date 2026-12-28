@@ -463,3 +463,264 @@ test "every sheet fits in the smallest window" {
         assert r.y + r.h <= 420.0
     }
 }
+
+/// Answers what was asked about the files of the selected revision.
+fn list_files(mut a: App, names: Vec<str>) {
+    let files: Vec<jjevolved.model.ChangedFile> = []
+    for path in names { files.push(jjevolved.model.ChangedFile { path: path.clone(), status: .Modified }) }
+    let request = a.tabs[0].files_request
+    let revision = a.tabs[0].selection() ?? sample_revision(0)
+    a.on_letter(Letter { tab: 1, news: .Reply { reply: .Filed { request, revision, files } } }, 0)
+}
+
+/// The actions the state asked to prepare.
+fn prepared_asked(mut a: App) -> Vec<jjevolved.model.Mutation> {
+    let out: Vec<jjevolved.model.Mutation> = []
+    for e in a.effects { if e is .Order { order: .Job { job: .Prepare { action, .. }, .. }, .. } { out.push(action.clone()) } }
+    a.effects = []
+    out
+}
+
+/// The window with the files of its first revision listed, and a.txt and c.txt marked.
+fn sample_marks() -> App {
+    let a = sample_app(6)
+    list_files(mut a, ["a.txt", "b.txt", "c.txt"])
+    press_key(mut a, .Right, 0)
+    press_key(mut a, .Down, 0)
+    press_key(mut a, .Space, 0)
+    a.on(.MarkFile { at: 2 }, 0)
+    assert a.tabs[0].picks.marked() == ["a.txt", "c.txt"] && a.tabs[0].file == .Some(0)
+    a.effects = []
+    a
+}
+
+test "actions in the list of files are about the marked ones, or the highlighted one" {
+    let a = sample_marks()
+    press(mut a, "A", 0)
+    let asked = prepared_asked(mut a)
+    assert asked.len() == 1 && asked[0] is .Absorb { files, .. } && files == ["a.txt", "c.txt"]
+    press_key(mut a, .Escape, 0)
+    press(mut a, "c", 0)
+    press(mut a, "r", SECOND * 2)
+    asked = prepared_asked(mut a)
+    assert asked.len() == 1 && asked[0] is .RestoreFiles { files, from: .None, .. } && files == ["a.txt"]
+    press_key(mut a, .Escape, 0)
+    // From the graph they are about the whole change.
+    press_key(mut a, .Left, 0)
+    press(mut a, "A", SECOND * 4)
+    asked = prepared_asked(mut a)
+    assert asked.len() == 1 && asked[0] is .Absorb { files, .. } && files.is_empty()
+    assert writes_asked(a) == 0
+}
+
+test "marked files are squashed where they are sent, and marks stay on the same change only" {
+    let a = sample_marks()
+    press(mut a, "S", 0)
+    assert a.tabs[0].choice.is_some()
+    a.on(.SelectRevision { at: 3 }, 0)
+    press_key(mut a, .Enter, 0)
+    let asked = prepared_asked(mut a)
+    assert asked.len() == 1 && asked[0] is .Squash { squash } && squash.files == ["a.txt", "c.txt"] && squash.destination.commit_id == sample_revision(3).commit_id
+    let b = sample_marks()
+    b.tabs[0].files_request += 1
+    list_files(mut b, ["c.txt", "d.txt"])
+    assert b.tabs[0].picks.marked() == ["c.txt"] && b.tabs[0].message.contains("1 marked file left")
+    b.on(.SelectRevision { at: 2 }, SECOND)
+    // Until the new files are listed nothing is done to the old ones.
+    b.tabs[0].pane = .Files
+    b.tabs[0].file = .Some(0)
+    b.effects = []
+    press(mut b, "r", SECOND * 3)
+    assert prepared_asked(mut b).is_empty() && b.tabs[0].is_error
+    list_files(mut b, ["c.txt"])
+    assert b.tabs[0].picks.marked().is_empty()
+}
+
+test "the file menu leaves out what needs a terminal" {
+    let a = sample_marks()
+    press(mut a, "m", 0)
+    assert a.tabs[0].sheet is .List { .. } && a.tabs[0].list.items.len() == 5
+    for item in a.tabs[0].list.items { assert !item.name.contains("editor") }
+    a.on(.Choose { at: 4 }, 0)
+    assert a.tabs[0].sheet is .List { kind: .Targets { goal: .Some(.Restore { files, .. }) }, .. } && files.len() == 2
+    // It isn't offered to itself.
+    found(mut a, [sample_revision(0), sample_revision(4)], true, 0)
+    assert a.tabs[0].list.items.len() == 1
+    field_key(mut a, .Enter, SECOND)
+    let asked = prepared_asked(mut a)
+    assert asked.len() == 1 && asked[0] is .RestoreFiles { from: .Some(r), .. } && r.commit_id == sample_revision(4).commit_id
+}
+
+fn sample_split() -> jjevolved.app.SplitChoice {
+    jjevolved.app.SplitChoice { revision: sample_revision(0), chosen: ["a.txt"], files: [
+        jjevolved.model.ChangedFile { path: "a.txt", status: .Added }, jjevolved.model.ChangedFile { path: "b.txt", status: .Modified }
+    ] }
+}
+
+test "a split asks for its files and both descriptions, and Escape goes back through them" {
+    let a = sample_app(5)
+    press(mut a, "s", 0)
+    answer(mut a, { request => .MenuAnswered { request, act: .ChooseFiles { choice: sample_split() } } }, 0)
+    assert a.tabs[0].is_ticking() && a.typing() is .Nothing
+    // Neither every file nor none can go first.
+    press_key(mut a, .Down, 0)
+    press_key(mut a, .Space, 0)
+    assert a.tabs[0].list.items[1].name.starts_with("[x]") && a.tabs[0].list.at == 1
+    press(mut a, "c", SECOND)
+    assert a.tabs[0].list.is_error && a.tabs[0].is_ticking()
+    press_key(mut a, .Up, 0)
+    press_key(mut a, .Space, 0)
+    press(mut a, "c", 3 * SECOND)
+    assert a.typing() is .Line
+    fill(mut a, "First part", 0)
+    field_key(mut a, .Escape, 4 * SECOND)
+    assert a.tabs[0].is_ticking()
+    press(mut a, "c", 5 * SECOND)
+    assert a.tabs[0].list.field.value == "First part"
+    field_key(mut a, .Enter, 6 * SECOND)
+    assert a.tabs[0].list.items.len() == 2
+    a.effects = []
+    a.on(.Choose { at: 1 }, 7 * SECOND)
+    fill(mut a, "Second part", 0)
+    field_key(mut a, .Enter, 8 * SECOND)
+    let asked = prepared_asked(mut a)
+    assert asked.len() == 1 && asked[0] is .Split { files, description, second: .Some(second), .. } && files == ["a.txt"] && description == "First part" && second == "Second part"
+    // It can't be split after all, and the text is still there.
+    answer(mut a, { request => .Failed { request, message: "No" } }, 9 * SECOND)
+    assert a.tabs[0].list.field.value == "Second part" && a.tabs[0].list.is_error && writes_asked(a) == 0
+}
+
+fn abouts_asked(a: App) -> u64 {
+    let n: u64 = 0
+    for e in a.effects { if e is .Order { order: .Job { job: .About { .. }, .. }, .. } { n += 1 } }
+    n
+}
+
+fn sample_operations() -> jjevolved.app.MenuAct {
+    let about: jjevolved.app.About = .Operation { id: "0123" }
+    let restore: jjevolved.app.MenuAct = .Confirm { action: .RestoreOperation { operation: jjevolved.model.Operation { id: jjevolved.ui.pad_to("0123", 128, .Unicode), description: "new", time: "now", is_current: false } } }
+    .Open {
+        title: "Operation history", rows: [jjevolved.ui.PickRow { id: 0, name: "One" }, jjevolved.ui.PickRow { id: 1, name: "Two" }]
+        acts: [.Details { title: "Operation", about: about.clone() }, restore], has_source: false, previews: [about.clone(), about]
+    }
+}
+
+test "a list with previews reads one for each row, and the diff behind it afterwards" {
+    let a = sample_app(5)
+    // The diff of the selected change is still on its way.
+    assert a.tabs[0].is_diff_pending
+    press(mut a, "o", 0)
+    a.effects = []
+    answer(mut a, { request => .MenuAnswered { request, act: sample_operations() } }, 0)
+    assert abouts_asked(a) == 1
+    let request = a.tabs[0].about_request
+    field_key(mut a, .Down, 0)
+    assert abouts_asked(a) == 2
+    // An answer for the row before isn't shown.
+    a.on_letter(Letter { tab: 1, news: .Reply { reply: .Diffed { request, commit_id: "", diff: jjevolved.preview.parse("old") } } }, 0)
+    assert !a.tabs[0].page.text.contains("old")
+    let now = a.tabs[0].about_request
+    a.on_letter(Letter { tab: 1, news: .Reply { reply: .Diffed { request: now, commit_id: "", diff: jjevolved.preview.parse("what it did") } } }, 0)
+    assert a.tabs[0].page.text.contains("what it did") && !a.tabs[0].diff.text.contains("what it did")
+    field_key(mut a, .Up, 0)
+    field_key(mut a, .Enter, SECOND)
+    assert a.tabs[0].sheet is .Text { .. } && a.tabs[0].has_about
+    press_key(mut a, .Escape, SECOND)
+    assert a.tabs[0].sheet is .List { .. } && a.tabs[0].has_about
+    a.effects = []
+    field_key(mut a, .Escape, 2 * SECOND)
+    assert a.tabs[0].sheet is .Nothing && diffs_asked(mut a) == 1
+}
+
+test "restoring an operation is reviewed" {
+    let a = sample_app(5)
+    press(mut a, "o", 0)
+    answer(mut a, { request => .MenuAnswered { request, act: sample_operations() } }, 0)
+    field_key(mut a, .Down, 0)
+    a.effects = []
+    field_key(mut a, .Enter, SECOND)
+    let asked = prepared_asked(mut a)
+    assert asked.len() == 1 && asked[0] is .RestoreOperation { .. } && a.tabs[0].work is .Prepare && writes_asked(a) == 0
+}
+
+fn drag(mut a: App, kind: ui.DragKind, at: u64, label: str, row: f32, is_far: bool) {
+    let y = TABS_H + BAR_H + (row + 0.5) * ROW_H
+    a.on(.Drag { kind, at, label: label.clone(), x: 60.0, y, is_far }, 0)
+}
+
+test "a change dragged onto another is reviewed, and Escape or another place cancels" {
+    let a = sample_app(8)
+    drag(mut a, .Start, 2, "", 4.0, false)
+    assert a.tabs[0].selected == 2
+    // A click moves nothing.
+    drag(mut a, .End, 2, "", 4.0, false)
+    assert prepared_asked(mut a).is_empty() && a.tabs[0].drag.is_none()
+    drag(mut a, .Start, 2, "", 4.0, false)
+    drag(mut a, .Move, 2, "", 10.0, true)
+    assert a.tabs[0].message.contains("only this change") && a.tabs[0].drag is .Some(d) && d.target == .Some(5)
+    let _ = drawn(a)
+    press_key(mut a, .Escape, 0)
+    assert a.tabs[0].message.is_empty()
+    drag(mut a, .End, 2, "", 10.0, true)
+    assert prepared_asked(mut a).is_empty()
+    // Onto itself, and outside the graph.
+    for row in [5.0f32, 500.0] {
+        drag(mut a, .Start, 2, "", 4.0, false)
+        drag(mut a, .Move, 2, "", 10.0, true)
+        drag(mut a, .End, 2, "", row, true)
+        assert prepared_asked(mut a).is_empty() && a.tabs[0].drag.is_none()
+    }
+    drag(mut a, .Start, 2, "", 4.0, false)
+    drag(mut a, .Move, 2, "", 10.0, true)
+    drag(mut a, .End, 2, "", 10.0, true)
+    let asked = prepared_asked(mut a)
+    assert asked.len() == 1 && asked[0] is .Rebase { rebase } && !rebase.descendants && rebase.target is .Onto
+        && rebase.revision.commit_id == sample_revision(2).commit_id && rebase.destination.commit_id == sample_revision(5).commit_id
+    assert writes_asked(a) == 0
+}
+
+test "a bookmark is dragged by its label, and a drag ends when the history changes" {
+    let a = sample_app(8)
+    let bookmark = jjevolved.model.Bookmark { name: "main", remote: "", targets: [sample_revision(2).commit_id.clone()], is_tracked: false, has_conflict: false }
+    a.tabs[0].labels = .Some(jjevolved.revisions.bookmark_labels([bookmark]))
+    drag(mut a, .Start, 2, "main", 4.0, false)
+    drag(mut a, .Move, 2, "main", 10.0, true)
+    drag(mut a, .End, 2, "main", 10.0, true)
+    let asked = prepared_asked(mut a)
+    assert asked.len() == 1 && asked[0] is .BookmarkMove { name, revision } && name == "main" && revision.commit_id == sample_revision(5).commit_id
+    press_key(mut a, .Escape, 0)
+    let b = sample_app(8)
+    b.on(.Tick, 5 * SECOND)
+    drag(mut b, .Start, 2, "", 4.0, false)
+    drag(mut b, .Move, 2, "", 10.0, true)
+    b.on_letter(sample_loaded(b.tabs[0].request, 9, "op2"), 5 * SECOND)
+    drag(mut b, .End, 2, "", 10.0, true)
+    assert prepared_asked(mut b).is_empty()
+}
+
+test "a list with previews fits in the smallest window" {
+    let a = sample_app(5)
+    a.on(.Resized { info: ui.WindowInfo { w: 720.0, h: 420.0, focused: true } }, 0)
+    press(mut a, "s", 0)
+    answer(mut a, { request => .MenuAnswered { request, act: .ChooseFiles { choice: sample_split() } } }, 0)
+    let w = drawn(a)
+    let .Some(r) = w.rect_of(ui.key("root").child("sheet").child("panel")) else { assert false; return }
+    assert r.x >= 0.0 && r.x + r.w <= 720.0 && r.y + r.h <= 420.0
+}
+
+test "the details are read again when the working copy moves to the same commit" {
+    let a = sample_app(5)
+    a.on(.SelectRevision { at: 1 }, 5 * SECOND)
+    a.on(.Tick, 10 * SECOND)
+    a.tabs[0].diff_state = .Shown
+    a.effects = []
+    // Read again as it was, nothing is asked.
+    a.tabs[0].refresh(10 * SECOND)
+    a.on_letter(sample_loaded(a.tabs[0].request, 5, "op1"), 20 * SECOND)
+    assert diffs_asked(mut a) == 0
+    a.tabs[0].refresh(20 * SECOND)
+    let snapshot = sample_snapshot(5)
+    snapshot.revisions[1].is_working_copy = true
+    a.on_letter(Letter { tab: 1, news: .Reply { reply: .Loaded { request: a.tabs[0].request, revset: "all()", limit: 200, operation: "op2", snapshot, bookmarks: .Some([]) } } }, 30 * SECOND)
+    assert a.tabs[0].selected == 1 && diffs_asked(mut a) == 1
+}

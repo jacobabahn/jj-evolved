@@ -1,0 +1,76 @@
+/// Dragging a change or a local bookmark onto another change, which previews the rebase or the move. What can be dropped where, and
+/// what it does, is the terminal client's.
+namespace jjdesktop
+
+/// The revision under the mouse that what is dragged can be dropped on.
+priv fn App.drop_target(a: App, held: jjevolved.app.Drag, x: f32, y: f32) -> Option<u64> {
+    let l = a.layout()
+    let t = a.tabs[a.at]
+    let top = TABS_H + BAR_H + (if t.notices.is_empty() { 0.0 } else { NOTICE_H })
+    if x < 0.0 || x >= l.graph_w || y < top || y >= top + l.body_h { return .None }
+    let row = ((y - top + t.scroll) / ROW_H).to_u64()
+    if row >= t.snapshot.graph.len() { return .None }
+    let at: u64 = match t.snapshot.graph[row] { .Revision { rev, .. } | .Description { rev, .. } => rev, .Edge { .. } => return .None }
+    let r = t.snapshot.revisions.get_view(at) ?? return .None
+    if r.commit_id == held.revision.commit_id { .None } else { .Some(at) }
+}
+
+/// Follows the mouse from a press on revision `at`, which also selects it. `is_far` is for a mouse that left the place of the press.
+fn App.on_drag(mut a: App, kind: ui.DragKind, at: u64, label: str, x: f32, y: f32, is_far: bool, now: u64) {
+    if !a.has_tab() { return }
+    let tab = a.at
+    if kind is .Start {
+        let _ = a.tabs[tab].cancel_drag()
+        a.wants_focus = true
+        a.tabs[tab].pane = .History
+        a.tabs[tab].select(at, now)
+        if a.tabs[tab].is_busy || a.tabs[tab].is_occupied() || a.tabs[tab].operation.is_empty() { return }
+        let revision = a.tabs[tab].selection() ?? return
+        let bookmark: Option<jjevolved.revisions.Label> = .None
+        if !label.is_empty() && a.tabs[tab].labels is .Some(all) && all.get_view(revision.commit_id) is .Some(own) {
+            for i in 0..own.len() { if own[i].name == label { bookmark = .Some(own[i].clone()) } }
+        }
+        a.tabs[tab].drag = .Some(Drag { held: jjevolved.app.Drag { revision, bookmark } })
+        return
+    }
+    let drag = a.tabs[tab].drag.clone() ?? return
+    if kind is .Cancel || a.tabs[tab].is_busy || a.tabs[tab].is_occupied() {
+        let _ = a.tabs[tab].cancel_drag()
+        return
+    }
+    let target = a.drop_target(drag.held, x, y)
+    if kind is .Move {
+        if !drag.held.is_moving {
+            if !is_far { return }
+            drag.held.is_moving = true
+            drag.held.message = a.tabs[tab].message.clone()
+            drag.held.is_error = a.tabs[tab].is_error
+        }
+        drag.target = target
+        drag.x = x
+        drag.y = y
+        let onto: Option<jjevolved.model.Revision> = if target is .Some(i) { .Some(a.tabs[tab].snapshot.revisions[i].clone()) } else { .None }
+        a.tabs[tab].say(jjevolved.app.drag_text(drag.held, onto), false)
+        a.tabs[tab].drag = .Some(drag)
+        return
+    }
+    let _ = a.tabs[tab].cancel_drag()
+    if !drag.held.is_moving { return }
+    let i = target ?? return
+    let destination = a.tabs[tab].snapshot.revisions[i].clone()
+    a.tabs[tab].prepare(jjevolved.app.drop_action(drag.held, destination))
+}
+
+/// Lets go of what is dragged where it was. False when nothing had been moved.
+fn Tab.cancel_drag(mut t: Tab) -> bool {
+    let drag = std.mem.replace(mut t.drag, .None) ?? return false
+    if !drag.held.is_moving { return false }
+    t.say(drag.held.message, drag.held.is_error)
+    true
+}
+
+/// Whether the graph marks `r` as what is dragged.
+pub fn Tab.is_dragged(t: Tab, r: jjevolved.model.Revision) -> bool { match t.drag { .Some(d) => d.held.is_moving && d.held.bookmark.is_none() && d.held.revision.commit_id == r.commit_id, .None => false } }
+
+/// Whether something is being moved over the graph.
+pub fn Tab.is_dragging(t: Tab) -> bool { match t.drag { .Some(d) => d.held.is_moving, .None => false } }

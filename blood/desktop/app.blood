@@ -14,7 +14,12 @@ pub fn App.new(prefs: PrefsFile, paths: Vec<str>, now: u64) -> App {
 const ENTER_NS: u64 = 700_000_000
 
 /// How many rows of a list are shown at a time.
-pub fn App.list_rows(a: App) -> u64 { std.num.clamp(((a.height - 236.0) / ITEM_H).to_u64(), 3, LIST_ROWS) }
+pub fn App.list_rows(a: App) -> u64 {
+    let room = a.height - 236.0
+    // What is shown about a row has the larger part.
+    if a.has_tab() && !a.is_opening && a.tabs[a.at].has_abouts() { return std.num.clamp((room * 0.42 / ITEM_H).to_u64(), 2, 9) }
+    std.num.clamp((room / ITEM_H).to_u64(), 3, LIST_ROWS)
+}
 
 /// Whether there is a tab to show.
 pub fn App.has_tab(a: App) -> bool { a.at < a.tabs.len() }
@@ -114,7 +119,7 @@ pub fn App.layout(a: App) -> Layout {
 }
 
 /// Whether the tab may refresh by itself.
-fn App.is_live(a: App) -> bool { a.has_tab() && !a.is_opening && !a.tabs[a.at].is_occupied() && !a.tabs[a.at].is_busy && !a.tabs[a.at].is_checking && !a.tabs[a.at].operation.is_empty() }
+fn App.is_live(a: App) -> bool { a.has_tab() && !a.is_opening && !a.tabs[a.at].is_occupied() && a.tabs[a.at].drag.is_none() && !a.tabs[a.at].is_busy && !a.tabs[a.at].is_checking && !a.tabs[a.at].operation.is_empty() }
 
 /// Looks for changes made elsewhere. Only the tab on screen of a window in use does.
 pub fn App.on_tick(mut a: App, now: u64) {
@@ -217,6 +222,12 @@ pub fn App.on(mut a: App, move msg: Msg, now: u64) {
             a.tabs[a.at].pane = .Files
             a.tabs[a.at].select_file(at)
         }
+        .MarkFile { at } => if a.has_tab() {
+            a.wants_focus = true
+            a.tabs[a.at].pane = .Files
+            a.tabs[a.at].mark_file(.Some(at))
+        }
+        .Drag { kind, at, label, x, y, is_far } => a.on_drag(kind, at, label, x, y, is_far, now)
         .Divide { x } => {
             a.prefs.split = std.num.clamp((x / std.num.max(1.0, a.width)).to_f64(), 0.2, 0.8)
         }
@@ -268,6 +279,7 @@ pub fn App.on(mut a: App, move msg: Msg, now: u64) {
 }
 
 fn App.on_resized(mut a: App, info: ui.WindowInfo, now: u64) {
+    if a.has_tab() && (info.w != a.width || info.h != a.height || !info.focused) { let _ = a.tabs[a.at].cancel_drag() }
     if info.w > 0.0 && info.h > 0.0 {
         a.width = info.w
         a.height = info.h
@@ -289,7 +301,8 @@ fn App.show_tab(mut a: App, at: u64) {
 
 fn App.on_wheel(mut a: App, pane: Pane, dx: f32, dy: f32, now: u64) {
     if a.is_opening { a.list.scroll = clamp_scroll(a.list.scroll + dy, a.list.items.len().to_f32() * ITEM_H, a.list_rows().to_f32() * ITEM_H) }
-    if a.is_opening || !a.has_tab() { return }
+    // The row that is dragged must stay on screen, or the toolkit lets go of it.
+    if a.is_opening || !a.has_tab() || a.tabs[a.at].drag.is_some() { return }
     match pane {
         .History => {
             a.tabs[a.at].scroll += dy
@@ -301,13 +314,16 @@ fn App.on_wheel(mut a: App, pane: Pane, dx: f32, dy: f32, now: u64) {
             a.tabs[a.at].diff_scroll += dy
             if !a.prefs.is_wrapped { a.tabs[a.at].diff_x = std.num.max(0.0, a.tabs[a.at].diff_x + dx) }
         }
-        .Sheet => if a.tabs[a.at].sheet is .List { .. } { a.tabs[a.at].list.scroll = clamp_scroll(a.tabs[a.at].list.scroll + dy, a.tabs[a.at].list.items.len().to_f32() * ITEM_H, a.list_rows().to_f32() * ITEM_H) } else if a.tabs[a.at].sheet is .Describe { .. } { a.tabs[a.at].draft.scroll_by((dy / LINE_H).to_i64()) } else { a.tabs[a.at].page_scroll += dy }
+        .Sheet => if a.tabs[a.at].sheet is .List { .. } { a.tabs[a.at].list.scroll = clamp_scroll(a.tabs[a.at].list.scroll + dy, a.tabs[a.at].list.items.len().to_f32() * ITEM_H, a.list_rows().to_f32() * ITEM_H) } else if a.tabs[a.at].sheet is .Describe { .. } { a.tabs[a.at].draft.scroll_by((dy / LINE_H).to_i64()) }
+        .Page => a.tabs[a.at].page_scroll += dy
     }
 }
 
 /// The keys that arrive as a key and not as text.
 fn App.on_key(mut a: App, key: ui.KeyIn, mods: ui.Mods, is_repeat: bool, now: u64) {
     if key is .Enter && !is_repeat { a.enter_ns = .Some(now) }
+    // Any key lets go of what is dragged, and Escape does nothing more.
+    if a.has_tab() && a.tabs[a.at].cancel_drag() && key is .Escape { return }
     if a.is_opening { return if !(key is .Enter && is_repeat) { a.on_opening_key(key, now) } }
     if !a.has_tab() && !(mods.cmd && key is .Char { .. }) { return }
     if a.has_tab() && !(a.tabs[a.at].sheet is .Nothing) { return a.on_sheet_key(key, mods, is_repeat, now) }
@@ -344,7 +360,7 @@ fn App.on_key(mut a: App, key: ui.KeyIn, mods: ui.Mods, is_repeat: bool, now: u6
     match key {
         .Enter => if !is_repeat { a.act(if is_choosing { .ChooseHere } else { .Describe }, now) }
         .Tab => if !is_repeat { a.act(.ToggleScope, now) }
-        .Space => if !is_repeat { a.act(.Commands, now) }
+        .Space => if !is_repeat { a.act(if is_files && !is_choosing { .MarkFile } else { .Commands }, now) }
         .Down => if is_files { a.tabs[a.at].step_file(true) } else { a.tabs[a.at].move_by(1, now) }
         .Up => if is_files { a.tabs[a.at].step_file(false) } else { a.tabs[a.at].move_by(-1, now) }
         .Right => a.act(.ShowFiles, now)
@@ -372,6 +388,7 @@ fn App.on_opening_key(mut a: App, key: ui.KeyIn, now: u64) {
 /// The keys that type something. `is_held` is for one that was down already.
 fn App.on_text(mut a: App, text: str, is_held: bool, now: u64) {
     if a.is_opening || !a.has_tab() || text.is_empty() { return }
+    let _ = a.tabs[a.at].cancel_drag()
     if !(a.tabs[a.at].sheet is .Nothing) { return a.on_sheet_text(text, is_held, now) }
     // While a destination is chosen, only the keys that move and choose do something.
     if a.tabs[a.at].choice.is_some() && !(text == "j" || text == "k" || text == "@" || text == "[" || text == "]" || text == "m" || text == "p" || text == "/") { return }
@@ -382,10 +399,15 @@ fn App.on_text(mut a: App, text: str, is_held: bool, now: u64) {
         "@" => a.act(.GoToWorkingCopy, now)
         "[" => a.act(.GoToParent, now)
         "]" => a.act(.GoToChild, now)
-        "m" => if !is_held { a.act(.NextTarget, now) }
+        "m" => if !is_held { a.act(if is_files { .FileActions } else { .NextTarget }, now) }
+        "c" => if !is_held && is_files { a.act(.ClearMarks, now) }
+        "s" => if !is_held { a.act(.Split, now) }
+        "A" => if !is_held { a.act(.Absorb, now) }
+        "v" => if !is_held { a.act(.Evolution, now) }
+        "o" => if !is_held { a.act(.Operations, now) }
         "n" => if !is_held { a.act(.New, now) }
         "e" => if !is_held { a.act(.Edit, now) }
-        "r" => if !is_held { a.act(.Rebase, now) }
+        "r" => if !is_held { a.act(if is_files { .RestoreFiles } else { .Rebase }, now) }
         "S" => if !is_held { a.act(.Squash, now) }
         "a" => if !is_held { a.act(.Abandon, now) }
         "u" => if !is_held { a.act(.Undo, now) }
@@ -445,6 +467,7 @@ pub fn App.act(mut a: App, act: Act, now: u64) {
         }
         .ShowNotice => if a.tabs[a.at].notices.get_cloned(0) is .Some(n) && !a.tabs[a.at].is_occupied() { a.tabs[a.at].show_text(if n.is_error { "What went wrong" } else { "What happened" }, n.text) }
         .New | .Edit | .Describe | .Rebase | .RebaseDescendants | .Squash | .SquashIntoParent | .Abandon | .Undo | .LastError | .Status
+        | .Split | .Absorb | .RestoreFiles | .FileActions | .MarkFile | .ClearMarks | .Evolution | .Operations
         | .Bookmarks | .SetBookmark | .Git | .Publish | .Filter | .Themes | .Commands | .Shortcuts => {
             // One thing at a time, and never from behind a sheet.
             if !a.tabs[a.at].is_occupied() { a.change(act) }
@@ -470,9 +493,12 @@ fn App.settle(mut a: App) {
     a.follow_theme()
     // Which files there are changes the sizes, and the sizes decide what is asked for.
     if a.has_tab() {
+        a.tabs[a.at].follow_about()
         let l = a.layout()
         let page_w = std.num.min(PAGE_W, a.width - 40.0) - 34.0
-        let page_h = std.num.max(LINE_H * 4.0, a.height - 230.0)
+        let has_abouts = a.tabs[a.at].has_abouts()
+        let list_h = std.num.min(a.list_rows(), a.tabs[a.at].list.items.len()).to_f32() * ITEM_H
+        let page_h = if has_abouts { std.num.max(LINE_H * 4.0, a.height - 250.0 - list_h) } else { std.num.max(LINE_H * 4.0, a.height - 230.0) }
         let page_code = page_w - gutter_width(gutter_digits(a.tabs[a.at].page), a.char_w) - 14.0
         a.tabs[a.at].view = View {
             body_h: l.body_h, files_h: l.files_h, diff_h: l.diff_h, cols: l.cols, is_wrapped, page_w, page_h, list_rows: a.list_rows()
@@ -501,6 +527,14 @@ priv fn App.change(mut a: App, act: Act) {
         .SquashIntoParent => a.tabs[a.at].start_squash(true)
         .Abandon => a.tabs[a.at].start_abandon()
         .Undo => a.tabs[a.at].start_undo()
+        .Split => a.tabs[a.at].start_split()
+        .Absorb => a.tabs[a.at].start_absorb()
+        .RestoreFiles => a.tabs[a.at].start_restore()
+        .FileActions => a.tabs[a.at].start_file_menu()
+        .MarkFile => { let at = a.tabs[a.at].file; a.tabs[a.at].mark_file(at) }
+        .ClearMarks => a.tabs[a.at].clear_marks()
+        .Evolution => if a.tabs[a.at].selection() is .Some(revision) { a.tabs[a.at].read_menu(jjevolved.app.first_versions(revision)) }
+        .Operations => a.tabs[a.at].read_menu(jjevolved.app.first_operations())
         .Bookmarks => { let known = a.tabs[a.at].snapshot.revisions.clone(); a.tabs[a.at].read_menu(.Bookmarks { known }) }
         .Git => { let revision = a.tabs[a.at].selection(); a.tabs[a.at].read_menu(.Git { revision }) }
         .Publish => if a.tabs[a.at].selection() is .Some(revision) { a.tabs[a.at].read_menu(.Publish { revision }) }
@@ -567,7 +601,8 @@ fn App.on_sheet_text(mut a: App, text: str, is_held: bool, now: u64) {
     }
     if is_held && !(text == "j" || text == "k") { return }
     if a.tabs[a.at].sheet is .List { .. } {
-        // A menu without a field: its keys choose.
+        // A menu without a field: its keys choose. A dash stands for no key.
+        if text == "—" { return }
         if a.tabs[a.at].list.items.find_index({ i => i.key == text }) is .Some(at) { return a.choose(at, true, now) }
         if text == "j" { a.tabs[a.at].step_list(1) }
         if text == "k" { a.tabs[a.at].step_list(-1) }
@@ -590,6 +625,10 @@ priv fn App.on_list_key(mut a: App, key: ui.KeyIn, mods: ui.Mods, is_repeat: boo
         .Down => a.tabs[a.at].step_list(1)
         .Up => a.tabs[a.at].step_list(-1)
         .Tab => a.tabs[a.at].step_list(if mods.shift { -1 } else { 1 })
+        // Ticks a file. In a list with a field it is typed.
+        .Space => if !is_repeat && a.tabs[a.at].is_on_tick() { let at = a.tabs[a.at].list.at; a.choose(at, false, now) }
+        .PageDown => a.tabs[a.at].page_scroll += a.tabs[a.at].view.page_h - LINE_H * 2.0
+        .PageUp => a.tabs[a.at].page_scroll -= a.tabs[a.at].view.page_h - LINE_H * 2.0
         _ => {}
     }
 }

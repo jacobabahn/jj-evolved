@@ -25,7 +25,7 @@ pub const PAGE_W: f32 = 1040.0
 
 /// What the wheel and the keys act on.
 @derive(Copy, Eq)
-pub enum Pane { History, Files, Diff, Sheet }
+pub enum Pane { History, Files, Diff, Sheet, Page }
 
 /// What takes typed text: nothing, a field of one line, or the description's editor.
 @derive(Copy, Eq)
@@ -61,6 +61,15 @@ pub enum Act {
     SquashIntoParent
     Abandon
     Undo
+    /// These act on the marked files, or the highlighted one, while the files have the keys.
+    Split
+    Absorb
+    RestoreFiles
+    FileActions
+    MarkFile
+    ClearMarks
+    Evolution
+    Operations
     /// Enter while a destination is chosen.
     ChooseHere
     ToggleScope
@@ -102,6 +111,10 @@ pub enum Msg {
     SelectRevision { at: u64 }
     /// A changed file, by its place in the list, or all of them.
     SelectFile { at: Option<u64> }
+    /// Marks a file for the next action, or takes its mark away.
+    MarkFile { at: u64 }
+    /// The mouse went down on revision `at`, on its bookmark `label` unless that is empty, and what became of that.
+    Drag { kind: ui.DragKind, at: u64, label: str, x: f32, y: f32, is_far: bool }
     /// The divider is at `x`.
     Divide { x: f32 }
     DivideDone
@@ -162,6 +175,15 @@ pub enum Work {
     AfterFailedWrite
 }
 
+/// What is dragged over the graph, and where the mouse is.
+pub struct Drag {
+    pub held: jjevolved.app.Drag
+    /// The revision it would be dropped on.
+    pub target: Option<u64> = .None
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+}
+
 /// Reading what an action would do, before applying it.
 pub struct Review {
     pub action: jjevolved.model.Mutation
@@ -194,11 +216,11 @@ pub enum Sheet {
 
 /// What the list in `Tab.list` is for.
 pub enum ListKind {
-    /// What each row does, by its ID. With `has_keys` each has a key of its own in place of the field.
-    Menu { acts: Vec<jjevolved.app.MenuAct>, has_keys: bool }
+    /// What each row does, by its ID, and what is shown below the list about it. With `has_keys` each has a key of its own in place of the field.
+    Menu { acts: Vec<jjevolved.app.MenuAct>, has_keys: bool, abouts: Vec<jjevolved.app.About> = [] }
     Search
-    /// A destination among all revisions: for the bookmark, or for what is being chosen in the graph.
-    Targets { bookmark: Option<str> }
+    /// A revision among all: for `goal`, or for what is being chosen in the graph.
+    Targets { goal: Option<jjevolved.app.TargetGoal> }
     /// Several parents or children.
     Revisions
     Revset
@@ -273,6 +295,9 @@ pub struct Tab {
     /// The files the selected revision changes, for the commit `files_of`.
     pub files: Vec<jjevolved.model.ChangedFile> = []
     pub files_of: str = ""
+    /// The same files, with those that are marked, and the change they are of.
+    pub picks: jjevolved.revisions.FileList = jjevolved.revisions.FileList.new()
+    pub picks_of: str = ""
     /// The file whose diff is shown, or all of them.
     pub file: Option<u64> = .None
     pub files_scroll: f32 = 0.0
@@ -281,6 +306,10 @@ pub struct Tab {
     /// The commit and path the diff is of, or is being read for.
     pub diff_of: str = ""
     pub rows: DiffRows = DiffRows {}
+    /// Whether a diff was asked for that hasn't come.
+    pub is_diff_pending: bool = false
+    /// Whether to read it once the open sheet, which reads something else, is closed.
+    pub owes_diff: bool = false
     pub diff_scroll: f32 = 0.0
     pub diff_x: f32 = 0.0
     /// When to read the diff, while the selection keeps moving.
@@ -298,12 +327,21 @@ pub struct Tab {
     pub page_head: Vec<HeadRow> = []
     pub page_prefixes: Vec<jjevolved.model.ChangePrefix> = []
     pub page_scroll: f32 = 0.0
+    /// Whether that text is read on its own, for a row of a list or for a sheet, with the request for it and the row's ID.
+    pub has_about: bool = false
+    pub about_request: u64 = 0
+    pub about_row: Option<u64> = .None
     /// Counts the reviews, to tell which one was drawn.
     pub review_id: u64 = 0
     /// The description being written.
     pub draft: jjevolved.history.Editor = jjevolved.history.Editor.new("")
     /// Choosing where a rebase or squash goes, in the graph.
     pub choice: Option<jjevolved.app.Choice> = .None
+    /// The files a squash takes, or none for all.
+    pub squash_files: Vec<str> = []
+    /// The split being put together.
+    pub split: Option<jjevolved.app.SplitChoice> = .None
+    pub drag: Option<Drag> = .None
     /// What is being written, and what was written until the history is read again.
     pub writing: Option<jjevolved.model.Mutation> = .None
     pub written: Option<jjevolved.model.Mutation> = .None

@@ -119,6 +119,10 @@ fn Tab.load_details(mut t: Tab) {
 }
 
 fn Tab.load_diff(mut t: Tab) {
+    if t.has_about {
+        t.owes_diff = true
+        return
+    }
     let .Some(revision) = t.selection() else { return }
     let path: Option<str> = if t.file is .Some(i) && i < t.files.len() { .Some(t.files[i].path.clone()) } else { .None }
     let of = "${revision.commit_id} ${path.clone() ?? ""}"
@@ -128,6 +132,7 @@ fn Tab.load_diff(mut t: Tab) {
     let request = t.diff_request
     // What is shown stays until the new one is there, unless that takes long.
     if !(t.diff_state is .Shown) { t.diff_state = .Loading }
+    t.is_diff_pending = true
     t.run(.Diff { request, revision, path })
 }
 
@@ -249,6 +254,7 @@ fn Tab.on_reply(mut t: Tab, move reply: jjevolved.app.Reply, now: u64) {
             let kept: Option<str> = if t.file is .Some(i) && i < t.files.len() { .Some(t.files[i].path.clone()) } else { .None }
             t.files = move files
             t.files_of = revision.commit_id.clone()
+            t.follow_marks(revision.change_id)
             t.file = if kept is .Some(path) { t.files.find_index({ f => f.path == path }) } else { .None }
             if kept.is_some() { t.load_diff() }
         }
@@ -258,12 +264,16 @@ fn Tab.on_reply(mut t: Tab, move reply: jjevolved.app.Reply, now: u64) {
             t.say(message, true)
         }
         .Diffed { request, diff, .. } => {
+            if request == t.about_request { return if t.has_about { t.set_page(move diff) } }
             if request != t.diff_request { return }
+            t.is_diff_pending = false
             t.show_diff(move diff)
             t.diff_state = .Shown
         }
         .DiffFailed { request, message } => {
+            if request == t.about_request { return if t.has_about { t.set_page(jjevolved.preview.parse(message)) } }
             if request != t.diff_request { return }
+            t.is_diff_pending = false
             t.show_diff(jjevolved.preview.parse(message))
             t.diff_state = .Failed
         }
@@ -282,6 +292,8 @@ fn Tab.show_diff(mut t: Tab, move diff: jjevolved.preview.Diff) {
 fn Tab.on_loaded(
     mut t: Tab, revset: str, limit: u64, operation: str, move snapshot: jjevolved.model.Snapshot, bookmarks: Option<Vec<jjevolved.model.Bookmark>>, now: u64,
 ) {
+    // The rows are others now, so what is dragged stays where it was.
+    let _ = t.cancel_drag()
     let is_first = t.snapshot.revisions.is_empty()
     let work = t.work
     let was_checking = t.is_checking
@@ -332,9 +344,9 @@ fn Tab.on_loaded(
         t.follow_described()
         t.follow_listed()
     }
-    // A diff's header names the bookmarks and the parents, which can change without the commit.
+    // A diff's header names the bookmarks and the working copy, which can change without the commit.
     let now_selected = t.selection()
-    let is_same = before is .Some(x) && now_selected is .Some(y) && x.commit_id == y.commit_id && x.bookmarks == y.bookmarks
+    let is_same = before is .Some(x) && now_selected is .Some(y) && x.commit_id == y.commit_id && x.bookmarks == y.bookmarks && x.is_working_copy == y.is_working_copy
     if !is_same {
         t.diff_of = ""
         t.load_details()
@@ -345,10 +357,36 @@ fn Tab.on_loaded(
 fn Tab.select_file(mut t: Tab, at: Option<u64>) {
     if at is .Some(i) && i >= t.files.len() { return }
     t.file = at
+    if at is .Some(i) { let _ = t.picks.select(i) }
     let row = if at is .Some(i) { i + 1 } else { 0 }
     t.files_scroll = reveal(t.files_scroll, row.to_f32() * FILE_H, FILE_H, t.view.files_h)
     t.load_diff()
 }
+
+/// The files were read again: marks stay on those of the same change.
+priv fn Tab.follow_marks(mut t: Tab, change_id: str) {
+    if t.picks_of != change_id { t.picks = jjevolved.revisions.FileList.new() }
+    t.picks_of = change_id.clone()
+    let gone = t.picks.set_files(t.files.clone())
+    if gone > 0 { t.say("$gone marked file${if gone == 1 { "" } else { "s" }} left the change.", false) }
+}
+
+/// Marks file `at`, or the highlighted one, or takes its mark away.
+fn Tab.mark_file(mut t: Tab, at: Option<u64>) {
+    let .Some(i) = at else { return t.say("Highlight a file to mark it.", false) }
+    if i >= t.files.len() || t.files_of != t.picked_commit() { return }
+    let _ = t.picks.select(i)
+    t.picks.toggle_mark()
+    if t.file is .Some(own) { let _ = t.picks.select(own) }
+}
+
+fn Tab.clear_marks(mut t: Tab) {
+    let n = t.picks.clear_marks()
+    t.say(if n == 0 { "No files are marked." } else { "Unmarked $n file${if n == 1 { "" } else { "s" }}." }, false)
+}
+
+/// The commit whose files can be marked, or empty.
+priv fn Tab.picked_commit(t: Tab) -> str { match t.snapshot.revisions.get_view(t.selected) { .Some(r) => r.commit_id.clone(), .None => "" } }
 
 fn Tab.step_file(mut t: Tab, is_down: bool) {
     let to: Option<u64> = match t.file {

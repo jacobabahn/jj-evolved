@@ -7,7 +7,7 @@ const OFFERED: u64 = 200
 const NO_ROW: u64 = std.u64.MAX
 
 /// Everything the action search lists: what it does, its shortcut, its name and more words about it.
-pub const COMMANDS: [(Act, str, str, str); 38] = [
+pub const COMMANDS: [(Act, str, str, str); 44] = [
     (.New, "n", "New child", "Create an empty child of the selected change"),
     (.Edit, "e", "Edit", "Make the selected change the working copy"),
     (.Describe, "Enter", "Describe", "Write the description of the selected change"),
@@ -15,6 +15,8 @@ pub const COMMANDS: [(Act, str, str, str); 38] = [
     (.RebaseDescendants, "", "Rebase with descendants", "Move the selected change and its descendants"),
     (.Squash, "Shift+S", "Squash into another change", "Choose a destination in the graph, then review"),
     (.SquashIntoParent, "", "Squash into parent", "Review moving the selected change into its parent"),
+    (.Split, "s", "Split", "Put chosen files in a first change of their own"),
+    (.Absorb, "Shift+A", "Absorb into ancestors", "Move each edit into the change that last touched its lines"),
     (.Abandon, "a", "Abandon", "Remove the selected change after a review"),
     (.Undo, "u", "Undo", "Review undoing the latest operation"),
     (.Bookmarks, "b", "Bookmarks", "Move, rename, delete, track and push bookmarks"),
@@ -30,6 +32,10 @@ pub const COMMANDS: [(Act, str, str, str); 38] = [
     (.GoToChild, "]", "Go to a child", ""),
     (.GoBack, "Alt+←", "Go back", "Leave revisions shown from outside the revset"),
     (.ShowFiles, "→", "Inspect files", "Step through the files of the selected change"),
+    (.FileActions, "", "File actions", "Split, squash, absorb or restore the marked files"),
+    (.RestoreFiles, "", "Restore files from the parent", "Undo this change's edits to the marked files"),
+    (.Evolution, "v", "Change evolution", "Earlier versions of the selected change and what each rewrite did"),
+    (.Operations, "o", "Operation history", "Inspect an operation, or restore the repository to it"),
     (.AllFiles, "", "Show all files", "Leave the diff of a single file"),
     (.ToggleInspector, "p", "Show or hide the inspector", ""),
     (.ExpandInspector, "d", "Expand the inspector", ""),
@@ -61,6 +67,13 @@ pub fn shortcut_text() -> str {
     help_line(mut out, "Page Up / Page Down", "Scroll the diff")
     help_line(mut out, "Ctrl+U / Ctrl+D", "Scroll the diff half a page")
     help_line(mut out, "Home / End", "The start or end of the diff")
+    help_line(mut out, "Drag", "Rebase only that change, or move a local bookmark, after a review")
+    out.push("\nIn the list of files\n\n")
+    help_line(mut out, "Space", "Mark the highlighted file, or take its mark away")
+    help_line(mut out, "c", "Take every mark away")
+    help_line(mut out, "s / Shift+S / Shift+A", "Split, squash or absorb the marked files, or the highlighted one")
+    help_line(mut out, "r", "Restore them from the parent")
+    help_line(mut out, "m", "File actions, such as restoring from another revision")
     out.push("\nWhile a destination is chosen\n\n")
     help_line(mut out, "Tab", "Take the descendants along, or not")
     help_line(mut out, "m", "Onto, before, after or between")
@@ -263,8 +276,8 @@ pub fn Tab.chosen_id(t: Tab) -> Option<u64> { if t.list.at < t.list.items.len() 
 
 priv fn Tab.choose_revision(mut t: Tab, kind: ListKind, r: jjevolved.model.Revision, now: u64) {
     match kind {
-        .Targets { bookmark: .Some(name) } => t.prepare(.BookmarkMove { name: name.clone(), revision: r.clone() })
-        .Targets { bookmark: .None } => t.choose_destination(r)
+        .Targets { goal: .Some(goal) } => t.do_menu(jjevolved.app.goal_act(goal, r))
+        .Targets { goal: .None } => t.choose_destination(r)
         _ => {
             if kind is .Search { t.matches = t.found.clone() }
             if kind is .Search { t.query = t.list.field.value.clone() }
@@ -299,14 +312,15 @@ fn Tab.on_found(mut t: Tab, request: u64, move matches: Vec<jjevolved.model.Revi
     }
     if !(kind is .Search | .Targets { .. }) { return }
     let query = t.list.field.value.trim().clone()
-    let count = matches.len()
     t.found = move matches
+    // Files can't be restored from the change itself.
+    if kind is .Targets { goal: .Some(.Restore { revision, .. }) } { t.found.retain { r => r.commit_id != revision.commit_id } }
     t.list_found()
     // Why the last try failed stays until something else is typed.
     if t.list.is_error {}
     else if !error.is_empty() { t.tell(error, true) }
     else if kind is .Search { t.tell(if query.is_empty() { "Type a description, an ID, a bookmark or a tag." } else { jjevolved.revisions.search_position(query, t.found, "") }, false) }
-    else { t.tell(jjevolved.revisions.destination_count(count), count == 0 && is_last) }
+    else { t.tell(jjevolved.revisions.destination_count(t.found.len()), t.found.is_empty() && is_last) }
     if is_last { t.end_finding(now) }
 }
 
@@ -314,7 +328,10 @@ fn Tab.on_found(mut t: Tab, request: u64, move matches: Vec<jjevolved.model.Revi
 fn Tab.on_resolved(mut t: Tab, request: u64, resolution: jjevolved.model.Resolution, now: u64) {
     if request != t.find_request || !(t.sheet is .List { kind: .Targets { .. }, .. }) { return }
     let query = t.list.field.value.trim().clone()
-    let source = match t.choice { .Some(c) => c.source.commit_id.clone(), .None => "" }
+    let source: str = match t.sheet {
+        .List { kind: .Targets { goal: .Some(.Restore { revision, .. }) }, .. } => revision.commit_id.clone()
+        _ => match t.choice { .Some(c) => c.source.commit_id.clone(), .None => "" }
+    }
     let (named, text) = jjevolved.revisions.destination_text(query, resolution, t.found.len(), source)
     if named is .Some(r) {
         let rest: Vec<jjevolved.model.Revision> = [r.clone()]
@@ -358,9 +375,9 @@ fn Tab.start_search(mut t: Tab) {
 }
 
 /// `/` while a destination is chosen in the graph.
-fn Tab.start_targets(mut t: Tab, bookmark: Option<str>) {
-    let title = if bookmark is .Some(name) { "Move ${jjevolved.preview.clean(name)} to" } else { "Choose a destination" }
-    t.open_list(.Targets { bookmark: bookmark.clone() }, title, [], "")
+fn Tab.start_targets(mut t: Tab, goal: Option<jjevolved.app.TargetGoal>) {
+    let title = match goal { .Some(.Bookmark { name }) => "Move ${jjevolved.preview.clean(name)} to", .Some(other) => jjevolved.app.goal_title(other), .None => "Choose a destination" }
+    t.open_list(.Targets { goal: goal.clone() }, title, [], "")
     t.find(true)
 }
 
@@ -535,14 +552,15 @@ priv fn Tab.set_bookmark(mut t: Tab, revision: jjevolved.model.Revision) {
 
 priv fn Tab.name_it(mut t: Tab, naming: jjevolved.app.Naming) {
     let name = t.list.field.value.trim().clone()
-    if name.is_empty() { return t.tell("Type a bookmark name.", true) }
+    if name.is_empty() && naming.goal is .Publish { .. } | .Rename { .. } { return t.tell("Type a bookmark name.", true) }
     match naming.goal {
         .Publish { remote, revision } => {
             t.sync = .None
             t.apply_now(.Publish { remote: remote.clone(), name, revision: revision.clone() })
         }
         .Rename { name: old } => if name == old { t.tell("That is its name already.", true) } else { t.prepare(.BookmarkRename { name: old.clone(), new_name: name }) }
-        .SplitFirst | .SplitSecond => {}
+        .SplitFirst => t.accept_split_first(name)
+        .SplitSecond => t.accept_split_second(name)
     }
 }
 
@@ -562,18 +580,22 @@ fn Tab.on_menu(mut t: Tab, act: jjevolved.app.MenuAct) {
 }
 
 /// Does what was chosen in a menu, or what reading for one came to. Writing goes through `apply_now` or a review, like all else.
-priv fn Tab.do_menu(mut t: Tab, act: jjevolved.app.MenuAct) {
+fn Tab.do_menu(mut t: Tab, act: jjevolved.app.MenuAct) {
     match act {
         .Nothing => {}
-        .Open { title, rows, acts, .. } => {
-            let items: Vec<Item> = []
-            let has_keys = false
-            for r in rows {
-                if r.is_hotkey { has_keys = true }
-                items.push(Item { id: r.id, key: r.key.clone(), name: jjevolved.preview.clean(r.name), detail: jjevolved.preview.clean(r.description), is_header: r.is_header })
+        .Open { title, rows, acts, previews, is_longer, selected, .. } => {
+            // A longer one takes the place of the list it was asked for from.
+            if !is_longer { t.leave_list() }
+            t.open_list(.Menu { acts: acts.clone(), has_keys: rows.any({ r => r.is_hotkey }), abouts: previews.clone() }, jjevolved.preview.clean(title), menu_items(rows, acts), "")
+            if selected > 0 && selected < t.list.items.len() {
+                t.list.at = selected
+                t.reveal_item()
             }
+        }
+        .Details { title, about } => {
             t.leave_list()
-            t.open_list(.Menu { acts: acts.clone(), has_keys }, jjevolved.preview.clean(title), move items, "")
+            t.show_text(jjevolved.preview.clean(title), "")
+            t.ask_about(about)
         }
         .Notice { title, text } => {
             t.leave_list()
@@ -589,26 +611,43 @@ priv fn Tab.do_menu(mut t: Tab, act: jjevolved.app.MenuAct) {
             t.sync = .Some(jjevolved.app.Sync { remote: remote.clone(), revision: revision.clone() })
         }
         .AskPublish { remote, revision, name } => {
-            t.leave_list()
-            t.open_list(.Naming { naming: jjevolved.app.Naming { goal: .Publish { remote: remote.clone(), revision: revision.clone() } } }, "Bookmark to push to ${jjevolved.preview.clean(remote)}", [], name)
-            t.list.field.select_all()
+            t.ask_name(.Publish { remote: remote.clone(), revision: revision.clone() }, "Bookmark to push to ${jjevolved.preview.clean(remote)}", name)
         }
         .AskRename { name } => {
-            t.leave_list()
-            t.open_list(.Naming { naming: jjevolved.app.Naming { goal: .Rename { name: name.clone() } } }, "New name for ${jjevolved.preview.clean(name)}", [], name)
-            t.list.field.select_all()
+            t.ask_name(.Rename { name: name.clone() }, "New name for ${jjevolved.preview.clean(name)}", name)
         }
-        .AskTarget { goal } => if goal is .Bookmark { name } {
+        .AskTarget { goal } => {
             t.leave_list()
-            t.start_targets(.Some(name.clone()))
+            t.start_targets(.Some(goal.clone()))
+        }
+        .ChooseFiles { choice } => t.choose_split_files(choice)
+        .TickFile { at } => t.tick_file(at)
+        .FilesChosen => t.accept_split_files()
+        .AskSecond { text } => t.ask_name(.SplitSecond, "Second change description", text)
+        .SquashFiles { files } => {
+            t.close_all()
+            t.squash_of(files, false)
         }
         .Read { what } => t.read_menu(what)
         .Say { text } => {
             let sync = std.mem.replace(mut t.sync, .None)
             t.tell(if sync is .Some(done) { "Fetched from ${done.remote}. $text" } else { text.clone() }, false)
         }
-        _ => {}
+        // Themes are in a list of their own, and programs that need a terminal aren't offered.
+        .UseTheme { .. } | .Tool { .. } => {}
     }
+}
+
+/// The rows of a menu, without those that need a terminal.
+fn menu_items(rows: Vec<jjevolved.ui.PickRow>, acts: Vec<jjevolved.app.MenuAct>) -> Vec<Item> {
+    let items: Vec<Item> = []
+    for r in rows {
+        if r.id < acts.len() && acts[r.id] is .Tool { .. } | .AskTarget { goal: .SquashTool { .. } } { continue }
+        // The terminal client has a form for a squash.
+        let detail: str = if r.id < acts.len() && acts[r.id] is .SquashFiles { .. } { "Choose a destination in the graph, then review moving only these files" } else { jjevolved.preview.clean(r.description) }
+        items.push(Item { id: r.id, key: r.key.clone(), name: jjevolved.preview.clean(r.name), detail, is_header: r.is_header })
+    }
+    items
 }
 
 /// The fetch of a sync is over and the history was read again: works out the rebase. The fetch may have rewritten the change.

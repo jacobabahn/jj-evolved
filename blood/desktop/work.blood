@@ -255,8 +255,16 @@ fn serve_diffs(o: Office, d: Desk, helper: jjevolved.repository.Helper) needs { 
         match d.diffs.recv_timeout(IDLE_NS) {
             .Ok(order) => match order {
                 .Job { tab, job } => {
-                    let .Diff { request, revision, path, .. } = job else { continue }
+                    let request = jjevolved.app.request_of(job)
                     if d.newest.load(.Acquire) != request { continue }
+                    if job is .About { about, .. } {
+                        let reply: jjevolved.app.Reply = try { .Diffed { request, commit_id: "", diff: jjevolved.preview.parse(jjevolved.app.read_about(helper.root, about)?) } } catch {
+                            jjevolved.model.JjError { message } => .DiffFailed { request, message }
+                        }
+                        o.tell(tab, .Reply { reply: move reply })
+                        continue
+                    }
+                    let .Diff { revision, path, .. } = job else { continue }
                     let began = std.perf.now_ns()
                     let reply: jjevolved.app.Reply = try {
                         let paths: Vec<str> = if path is .Some(p) { [p.clone()] } else { [] }

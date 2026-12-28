@@ -55,6 +55,7 @@ fn Tab.close_sheet(mut t: Tab) {
     t.sheet = .Nothing
     t.list = ListBox {}
     t.page_scroll = 0.0
+    t.forget_about()
 }
 
 /// Shows text in full over the workspace.
@@ -100,8 +101,16 @@ fn Tab.start_rebase(mut t: Tab, descendants: bool) {
     t.run(.Scope { request, revision })
 }
 
+/// Squashes the files that are marked or highlighted while the list of them has the keys, else the whole change.
 fn Tab.start_squash(mut t: Tab, is_into_parent: bool) {
+    if !t.is_about_files() { return t.squash_of([], is_into_parent) }
+    if t.chosen_files() is .Some((_, targets)) { t.squash_of(targets.paths, is_into_parent) }
+}
+
+/// Squashes `files` of the selected change, or without any the whole change.
+fn Tab.squash_of(mut t: Tab, files: Vec<str>, is_into_parent: bool) {
     if t.is_busy || t.operation.is_empty() { return }
+    t.squash_files = files.clone()
     let .Some(source) = t.selection() else { return }
     if !is_into_parent {
         t.request += 1
@@ -113,7 +122,7 @@ fn Tab.start_squash(mut t: Tab, is_into_parent: bool) {
     if source.parents.len() != 1 { return t.say("This change has several parents. Choose a destination with Shift+S.", true) }
     let .Some(parent) = t.snapshot.revisions.find_index({ r => r.commit_id == source.parents[0] }) else { return t.say("The parent isn't in this revset.", true) }
     let destination = t.snapshot.revisions[parent].clone()
-    t.prepare(.Squash { squash: jjevolved.model.Squash { revision: source, destination } })
+    t.prepare(.Squash { squash: jjevolved.model.Squash { revision: source, destination, files: files.clone() } })
 }
 
 fn Tab.on_scoped(mut t: Tab, move scope: Vec<jjevolved.model.Revision>) {
@@ -163,7 +172,7 @@ fn Tab.choose_destination(mut t: Tab, destination: jjevolved.model.Revision) {
     if t.is_busy { return }
     if c.moves(destination) { return t.tell("That is among what moves. Choose another destination.", true) }
     let revision = c.source.clone()
-    if c.is_squash { return t.prepare(.Squash { squash: jjevolved.model.Squash { revision, destination: destination.clone() } }) }
+    if c.is_squash { return t.prepare(.Squash { squash: jjevolved.model.Squash { revision, destination: destination.clone(), files: t.squash_files.clone() } }) }
     if !(c.target is .Between) {
         return t.prepare(.Rebase { rebase: jjevolved.model.Rebase { revision, destination: destination.clone(), descendants: c.descendants, target: c.target } })
     }
@@ -327,7 +336,7 @@ fn Tab.on_written(mut t: Tab, failure: Option<jjevolved.model.ApplyError>, appli
     }
     t.written = writing
     // These are about the working copy, which another revset may lack.
-    if t.written is .Some(.Undo { .. } | .New { .. } | .Edit { .. }) && t.default_revset is .Some(revset) && revset != t.revset {
+    if t.written is .Some(.Undo { .. } | .New { .. } | .Edit { .. } | .RestoreOperation { .. }) && t.default_revset is .Some(revset) && revset != t.revset {
         t.revset = revset.clone()
         limit = PAGE
     }
@@ -346,8 +355,9 @@ fn Tab.finish_written(mut t: Tab) {
     let .Some(action) = std.mem.replace(mut t.written, .None) else { return }
     match action {
         .Rebase { rebase } => { let _ = t.select_change(rebase.revision) }
-        .Undo { .. } | .New { .. } | .Edit { .. } => if t.snapshot.revisions.find_index({ r => r.is_working_copy }) is .Some(at) { t.selected = at }
-        .Describe { revision, .. } | .BookmarkCreate { revision, .. } | .BookmarkMove { revision, .. } | .Publish { revision, .. } => { let _ = t.select_change(revision) }
+        .Undo { .. } | .New { .. } | .Edit { .. } | .RestoreOperation { .. } => if t.snapshot.revisions.find_index({ r => r.is_working_copy }) is .Some(at) { t.selected = at }
+        .Describe { revision, .. } | .BookmarkCreate { revision, .. } | .BookmarkMove { revision, .. } | .Publish { revision, .. }
+        | .Absorb { revision, .. } | .RestoreFiles { revision, .. } | .Split { revision, .. } => { let _ = t.select_change(revision) }
         .Squash { squash } => { let _ = t.select_change(squash.destination) }
         _ => {}
     }
@@ -442,6 +452,11 @@ fn Tab.go_back(mut t: Tab, now: u64) -> bool {
         }
         _ => {
             if t.is_busy { t.drop_request() }
+            // What was typed is there again on the way forward.
+            if t.sheet is .List { kind: .Naming { naming: jjevolved.app.Naming { goal: .SplitFirst } }, .. } && t.split.clone() is .Some(c) {
+                c.description = t.list.field.value.clone()
+                t.split = .Some(c)
+            }
             t.find_request += 1
             t.is_finding = false
             t.close_sheet()

@@ -128,8 +128,8 @@ priv fn send(d: Desk, move order: Order) {
             let _ = d.diffs.send(.Close)
             let _ = d.history.send(.Close)
         }
-        .Job { tab, job } => if job is .Diff { request, .. } {
-            d.want(request)
+        .Job { tab, job } => if job is .Diff { .. } | .About { .. } {
+            d.want(jjevolved.app.request_of(job))
             let _ = d.diffs.send(.Job { tab, job })
         } else { let _ = d.history.send(.Job { tab, job }) }
         .Find { tab, find } => {
