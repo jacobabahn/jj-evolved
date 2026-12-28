@@ -52,13 +52,23 @@ They are those of the [other desktop client](../../desktop/README.md#controls). 
 
 New, Edit and saving a description run at once. Everything else that rewrites history shows a review first, applied with Mod+Enter. A review is good for one use. A warning, or a result that isn't known, stays under the toolbar until it is dismissed.
 
+## Files, history and dragging
+
+In the list of files, Space or the box beside a name marks a file, and `c` takes every mark away. While that list has the keys, `s`, Shift+S, Shift+A and `r` split, squash, absorb and restore the marked files, or the highlighted one. `m` lists these actions, and can also restore from another revision. In the graph `s` and Shift+A are about the whole change.
+
+A split asks which files go into the first change, then for its description, then whether the second change keeps its description or gets another.
+
+`v` lists the earlier versions of a change and `o` the operations, each with what it did below the list. An operation can be restored from there.
+
+Drag a change onto another to rebase only that change, or a local bookmark's label to move the bookmark. Letting go shows the review. Escape, or letting go anywhere else, changes nothing.
+
 ## Preferences
 
 The theme, the divider, the window size, wrapping and the folders opened last are kept in `desktop-blood.json`, in the folder where the other client has its `desktop.json`. Set `JJ_EVOLVED_DESKTOP_CONFIG` to another folder, or to nothing to keep none.
 
 ## Not here yet
 
-Splitting, absorbing, restoring files, squashing chosen files, the evolution of a change, the operation log, external editors, resolving conflicts, marking and filtering files, jumping between hunks, dragging bookmarks, the split diff layout, custom key bindings and a theme that follows the system. Recent revsets are remembered only while the window is open.
+External editors, Hunk, resolving conflicts, filtering files, jumping between hunks, scrolling the graph while dragging, the split diff layout, custom key bindings and a theme that follows the system. Recent revsets are remembered only while the window is open.
 
 `ui` itself doesn't have these yet: on Linux a folder dialog, a screen reader, an input method under Wayland and scrolling sideways; everywhere a right click and a resize cursor for the divider.
 
@@ -70,6 +80,8 @@ Splitting, absorbing, restoring files, squashing chosen files, the evolution of 
 | `app.blood` | Tabs, keys and layout |
 | `tab.blood` | One workspace: loading, selecting, scrolling |
 | `flow.blood` | Changing the repository: choosing, reviewing, applying, describing |
+| `files.blood` | Marked files and what is done with them, and lists with previews |
+| `drag.blood` | Dragging changes and bookmarks |
 | `lists.blood` | Menus, search, revsets, bookmarks, themes, actions |
 | `draw.blood`, `rows.blood`, `theme.blood` | Drawing, and only the rows on screen |
 | `work.blood`, `run.blood` | The background tasks and the run loop |
