@@ -2,7 +2,7 @@
 namespace jjevolved.app
 
 /// A key and what it does. A section's title has no key.
-priv const HELP: [(str, str); 53] = [
+priv const HELP: [(str, str); 57] = [
     ("", "Navigate")
     ("j/k, down/up", "Move through revisions")
     ("Tab", "Switch focus between the revisions and the preview")
@@ -28,7 +28,7 @@ priv const HELP: [(str, str); 53] = [
     ("w", "Working-copy status; Esc returns to the change preview")
     ("", "Search & revsets")
     ("L", "Enter a revset; empty restores the jj log default; recent revsets are suggested on open")
-    ("Tab, ^N/^P", "While entering a revset, take the next / previous suggestion")
+    ("Tab, ^N/^P", "While entering a revset or a bookmark, take the next / previous suggestion")
     ("/", "Search descriptions, bookmarks and ID prefixes in the active revset")
     ("'/\"", "Next / previous search match, wrapping")
     ("Esc", "Clear the accepted search")
@@ -49,6 +49,10 @@ priv const HELP: [(str, str); 53] = [
     ("Space", "Action menu grouped by task, showing each item's key; / filters by name")
     ("", "History & recovery")
     ("u", "Preview undo of the latest operation")
+    ("", "Bookmarks & remotes")
+    ("B", "Set a bookmark on the selected change: type a new name to create one, or Tab to an existing one to move it here")
+    ("b", "Bookmarks with their sync state: move, rename, push, track or untrack; delete locally or also on the remote")
+    ("g", "Git menu: p pushes the selected change under its bookmark, advancing the nearest ancestor bookmark or asking for a name; n pushes it under another name; f fetches; F fetches from every remote; s fetches, then previews rebasing the selected stack onto trunk(); r browses remotes")
     ("", "Symbols")
     ("@", "Working copy")
     ("!", "Conflict")
@@ -128,7 +132,7 @@ test "help scroll maximum follows the terminal size" {
     let small = help_test_state(80u16, 24u16)
     let max_small = help_scroll_max(small)
     assert max_small > 0u64
-    let large = help_test_state(200u16, 80u16)
+    let large = help_test_state(200u16, 90u16)
     assert help_scroll_max(large) == 0u64
     let tiny = help_test_state(40u16, 10u16)
     assert help_scroll_max(tiny) > max_small
@@ -159,9 +163,9 @@ test "help overlay shows and scrolls to the end" {
 }
 
 test "help overlay fits large and small terminals" {
-    let large = help_test_state(200u16, 80u16)
+    let large = help_test_state(200u16, 90u16)
     large.help = .Some(0)
-    let big_app = tui.TestApp.new<Msg>(200u16, 80u16)
+    let big_app = tui.TestApp.new<Msg>(200u16, 90u16)
     let _ = big_app.draw { mut v => draw(large, mut v) }
     assert big_app.contains("Help · jjui keys")
     assert big_app.contains("Commands use your installed jj and its repository rules.")

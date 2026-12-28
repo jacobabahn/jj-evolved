@@ -54,6 +54,20 @@ test "a filter that hides every file leaves nothing to act on" {
     assert l.selected_path() == .Some("src/a.ts")
 }
 
+test "changed files: the selection band ends at the last column of the file name" {
+    let g = batch_graph()
+    assert g.expand("c0", batch_files(), 12)
+    assert g.files.move_by(1)
+    let theme = jjevolved.ui.Theme.terminal(jjevolved.ui.TerminalColors { background: .Some(0u32), foreground: .Some(0xffffffu32) })
+    let app = tui.TestApp.new<u64>(60, 12)
+    app.rt.set_theme(theme.to_tui(.Truecolor))
+    let _ = app.draw { mut v => g.draw(mut v, theme, 60, 12, { rev => rev }, { at => at }) }
+    assert app.row(3).ends_with("README.md")
+    let end = ui.tokens.str_width_with(app.row(3), ui.tokens.WidthMethod.Unicode)
+    assert terminal.cell_style(app.rt.grid, end - 1, 3).bg == theme.selected.to_term()
+    assert terminal.cell_style(app.rt.grid, end, 3).bg == theme.panel.to_term()
+}
+
 test "changed files show under their revision, on its lanes" {
     let g = batch_graph()
     g.select(1, 12)

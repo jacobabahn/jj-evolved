@@ -143,7 +143,7 @@ priv fn at_listing() -> State {
 /// The diffs asked for since the last call.
 priv fn at_diffs(mut s: State) -> str {
     let out: Vec<str> = []
-    for e in s.effects { if e is .Run(.Diff { revision, is_plain, .. }) { out.push("${revision.commit_id}${if is_plain { " plain" } else { "" }}") } }
+    for e in s.effects { if e is .Run(.Diff { revision, style, .. }) { out.push("${revision.commit_id}${if style == DiffStyle.Related { " plain" } else { "" }}") } }
     s.effects.clear()
     std.text.join(out, ", ")
 }

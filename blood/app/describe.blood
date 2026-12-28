@@ -3,8 +3,8 @@ namespace jjevolved.app
 
 const DESCRIBE_HEIGHT: OverlayHeight = OverlayHeight.Percent { of: 65 }
 
-/// Enter, or the `menu`'s entry: opens the description of the selected change.
-fn State.start_describe(mut s: State, menu: Option<u64> = .None) {
+/// Enter, or the menu's entry: opens the description of the selected change.
+fn State.start_describe(mut s: State) {
     let .Some(revision) = s.graph.snapshot.revisions.get_cloned(s.graph.selected) else {
         s.report("Select a revision first.", true)
         return
@@ -15,7 +15,8 @@ fn State.start_describe(mut s: State, menu: Option<u64> = .None) {
     let method = s.editor.width_method
     s.editor = jjevolved.history.Editor.new(jjevolved.model.stored_description(revision))
     s.editor.width_method = method
-    s.mode = .Describe { describe: Describe { revision, menu } }
+    s.leave_level()
+    s.mode = .Describe { describe: Describe { revision } }
     s.report(s.describe_note(), false)
     s.fit_panes()
     s.fit_editor()
@@ -36,15 +37,15 @@ fn State.on_describe_key(mut s: State, describe: Describe, code: u32, mods: u8, 
     let is_ctrl = (mods & terminal.MOD_CTRL) != 0
     if code == terminal.KEY_ESCAPE {
         if s.editor.is_changed() && !describe.is_discarding {
-            s.mode = .Describe { describe: Describe { revision: describe.revision.clone(), is_discarding: true, menu: describe.menu } }
+            s.mode = .Describe { describe: Describe { revision: describe.revision.clone(), is_discarding: true } }
             s.report("Unsaved changes. Esc again discards, ^S saves.", true)
             return
         }
-        if describe.menu is .Some(entry) { s.reopen_menu(entry) } else { s.close_editor("", now) }
+        if !s.go_back() { s.close_editor("", now) }
         return
     }
     if describe.is_discarding {
-        s.mode = .Describe { describe: Describe { revision: describe.revision.clone(), menu: describe.menu } }
+        s.mode = .Describe { describe: Describe { revision: describe.revision.clone() } }
         s.report(s.describe_note(), false)
     }
     if is_ctrl && (code == 's' || code == 'd' && (mods & terminal.MOD_SHIFT) == 0) {
@@ -64,6 +65,15 @@ pub fn State.on_paste(mut s: State, text: str, now: u64) {
         return s.wait_to_search(now)
     }
     if s.mode is .Revset { return s.paste_revset(text) }
+    if s.mode is .Naming { .. } {
+        if !s.is_busy { s.field.paste(text) }
+        return
+    }
+    if s.mode is .SetBookmark { .. } {
+        if s.is_busy { return }
+        s.graph.names.paste(text)
+        return s.edited_name()
+    }
     if s.mode.clone() is .Destinations { list } { return s.paste_destination(list, text, now) }
     if s.mode is .Pick { pick: Pick { is_filtering: true, .. } } {
         s.field.paste(text)
@@ -74,7 +84,7 @@ pub fn State.on_paste(mut s: State, text: str, now: u64) {
     if s.is_busy || !(s.mode is .Describe { .. }) { return }
     s.is_message_held = false
     if s.mode.clone() is .Describe { describe } && describe.is_discarding {
-        s.mode = .Describe { describe: Describe { revision: describe.revision.clone(), menu: describe.menu } }
+        s.mode = .Describe { describe: Describe { revision: describe.revision.clone() } }
         s.report(s.describe_note(), false)
     }
     if s.editor.paste(text) { s.report(jjevolved.history.PASTE_DROPS_NOTE, false) }
@@ -108,7 +118,7 @@ fn State.follow_described(mut s: State) {
     // Byte for byte: a difference that can't be seen is still someone else's text.
     let stored = if found.len() == 1 { jjevolved.model.stored_description(found[0]) } else { "" }
     if found.len() == 1 && stored == jjevolved.model.stored_description(describe.revision) {
-        s.mode = .Describe { describe: Describe { revision: found[0].clone(), menu: describe.menu } }
+        s.mode = .Describe { describe: Describe { revision: found[0].clone() } }
         if refused { return s.hold("Not saved: the change was rewritten since review. Check it and press ^S again to save.") }
         s.hold("Not saved: the change was updated meanwhile, for example by edited files. Press ^S again to save.")
         return
@@ -150,7 +160,8 @@ fn State.paste_field(s: State) -> PasteField {
     if s.mode is .Form { .. } && s.form.editing_commit() is .Some(destination) {
         return .Squash { id: s.form_work.id, destination }
     }
-    if s.is_typing() || s.mode is .Search | .Revset | .Destinations { .. } | .Pick { pick: Pick { is_filtering: true, .. } }
+    if s.is_typing() || s.mode is .Search | .Revset | .Naming { .. } | .SetBookmark { .. }
+        | .Destinations { list: Destinations { is_typing: true, .. } } | .Pick { pick: Pick { is_filtering: true, .. } }
         || s.mode is .Form { .. } && s.form.is_searching() { return .Closed }
     .None
 }

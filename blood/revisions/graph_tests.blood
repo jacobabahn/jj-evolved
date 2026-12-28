@@ -482,6 +482,35 @@ test "graph draws a merge as the original does" {
     }
 }
 
+test "graph: a clipped conflict label colours the ellipsis even over a bookmark" {
+    let s = graph_test_empty_snapshot()
+    graph_test_add(mut s, "wyxlrnuw", "×  ", "│  ", "", "conflict-branch")
+    s.revisions[0].has_conflict = true
+    let g = GraphView.new()
+    g.set_content(move s, 2)
+    let theme = graph_test_theme()
+    let app = tui.TestApp.new<u64>(24, 2)
+    graph_test_draw(mut app, g, theme, 24, 2)
+    assert app.row(0).ends_with("…")
+    assert terminal.cell_style(app.rt.grid, 22, 0).fg.eq(theme.bookmark.to_term())
+    assert terminal.cell_style(app.rt.grid, 23, 0).fg.eq(theme.conflict.to_term())
+}
+
+test "graph: the inline B field leaves room for the bookmark beside it" {
+    let s = graph_test_empty_snapshot()
+    graph_test_add(mut s, "wyxlrnuw", "○  ", "│  ", "", "main")
+    let g = GraphView.new()
+    g.set_content(move s, 2)
+    g.open_names("commit wyxlrnuw", "topic")
+    let app = tui.TestApp.new<u64>(31, 2)
+    graph_test_draw(mut app, g, graph_test_theme(), 31, 2)
+    assert app.row(0).contains("wyxlrnuw [main] topic")
+    g.snapshot.revisions[0].bookmarks = "fresh*"
+    let wide = tui.TestApp.new<u64>(39, 2)
+    graph_test_draw(mut wide, g, graph_test_theme(), 39, 2)
+    assert wide.row(0).contains("wyxlrnuw [fresh*] topic")
+}
+
 test "graph puts the … in the last column, whatever it covers" {
     let s = graph_test_empty_snapshot()
     graph_test_add(mut s, "wyxlrnuw", "○  ", "│  ", "ab cd 日本", "main")

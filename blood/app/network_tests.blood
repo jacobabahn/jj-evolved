@@ -92,3 +92,85 @@ test "network: an edit kept in another commit is selected, shown in full and sta
     mt_ctrl(mut s, 'e', 62 * SECOND)
     assert s.preview.diff.text.contains("Run jj edit ca.")
 }
+
+test "network: a stopped fetch that kept an edit names its commit, also when the history can't be read again" {
+    let message = "An edit made during the fetch was kept. Run jj edit ca.\nThe result is unknown: Cancelled."
+    for is_read in [true, false] {
+        let s = nt_running(.Fetch { remote: "origin" })
+        s.on_reply(.Written { failure: .Some(.KeptEdit { message: message.clone(), kept_edit: "ca" }) }, SECOND)
+        if is_read { mt_loaded(mut s, "a b w", "op-2", SECOND) } else {
+            let request = s.request
+            s.on_reply(.Failed { request, message: "gone" }, SECOND)
+        }
+        assert mt_mode(s) == "browse" && s.is_message_held && s.message.starts_with("An edit made during the fetch was kept. Run jj edit ca.")
+        assert s.aside == Aside.Report && s.preview.diff.text.contains("Cancelled.") && s.preview.diff.text.contains("Refreshing failed too.") == !is_read
+        assert mt_selected(s) == "ca"
+    }
+}
+
+test "network: what a fetch did is said when the history can't be read after it" {
+    let s = nt_running(.Fetch { remote: "origin" })
+    s.on_reply(.Written { failure: .None, applied: jjevolved.model.Applied { report: "Fetched origin\n2 bookmarks changed" } }, SECOND)
+    let request = s.request
+    s.on_reply(.Failed { request, message: "gone" }, SECOND)
+    assert s.is_message_held && s.message.starts_with("Fetched origin, 2 bookmarks changed") && s.message.contains("do not repeat the action")
+}
+
+test "network: an Esc right after a stopped fetch ended leaves its message, and a later one doesn't" {
+    let s = nt_running(.Fetch { remote: "origin" })
+    mt_key(mut s, terminal.KEY_ESCAPE, SECOND)
+    s.on_reply(.Written { failure: .Some(.Unknown { message: "Cancelled." }) }, 2 * SECOND)
+    mt_loaded(mut s, "a b w", "op-2", 2 * SECOND)
+    mt_key(mut s, terminal.KEY_ESCAPE, 2 * SECOND + SECOND / 2)
+    assert s.is_message_held && s.message == "The result is unknown: Cancelled."
+    let next = s.clone()
+    mt_key(mut next, 'u', 2 * SECOND + SECOND / 2)
+    assert next.escape_off_until == 0
+    mt_key(mut s, terminal.KEY_ESCAPE, 4 * SECOND)
+    assert !s.is_message_held
+}
+
+priv fn nt_warning(action: jjevolved.model.Mutation) {
+    let text = "Another jj command changed the repository.\nRun jj bookmark list to see both targets and jj op log to inspect both operations."
+    let s = nt_running(action)
+    s.on_reply(.Written { failure: .None, applied: jjevolved.model.Applied { report: text.clone(), warning: true } }, SECOND)
+    assert s.is_error && s.is_message_held && s.last_error == text
+    mt_loaded(mut s, "a b w", "op2", SECOND)
+    mt_focus(mut s, 2 * SECOND)
+    mt_loaded(mut s, "a b w", "op3", 2 * SECOND)
+    s.on_tick(60 * SECOND)
+    mt_failed(mut s, "refresh unavailable", 60 * SECOND)
+    assert s.is_error && s.is_message_held && s.last_error == text && s.message == sentences(text)
+    assert screen_app(s).contains("^E full error")
+    mt_ctrl(mut s, 'e', 61 * SECOND)
+    assert !s.is_message_held && s.preview.diff.text.contains(text)
+}
+
+test "network: bookmark conflict keeps both recovery commands" {
+    nt_warning(.BookmarkMove { name: "x", revision: mt_revision("b") })
+}
+
+test "network: publish warning survives refresh" {
+    nt_warning(.Publish { name: "x", remote: "origin", revision: mt_revision("b") })
+}
+
+test "network: remote deletion warning survives refresh" {
+    nt_warning(.BookmarkDelete { name: "x", remotes: ["origin"], push: true })
+}
+
+test "network: fetch warning survives refresh" {
+    nt_warning(.Fetch { remote: "origin" })
+}
+
+test "network: push warning survives refresh" {
+    nt_warning(.Push { name: "x", remote: "origin" })
+}
+
+test "network: a fetch warning stops sync before rebase and retains the reason" {
+    let s = nt_running(.Fetch { remote: "origin" })
+    s.sync = .Some(Sync { remote: "origin", revision: mt_revision("b") })
+    s.on_reply(.Written { failure: .None, applied: jjevolved.model.Applied { report: "Fetched origin\nCheck jj op log.", warning: true } }, SECOND)
+    mt_loaded(mut s, "a b w", "op2", SECOND)
+    assert s.sync.is_none() && !s.is_busy && s.is_message_held && mt_mode(s) == "browse"
+    assert s.last_error.contains("Check jj op log.") && s.last_error.contains("not rebased")
+}

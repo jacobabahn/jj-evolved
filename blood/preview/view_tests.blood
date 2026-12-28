@@ -112,16 +112,16 @@ test "PreviewView.draw colours code by its syntax" {
     assert view_fg(app, 10, 5) == t.text
 }
 
-test "PreviewView.draw emphasises conflict edges only" {
+test "PreviewView.draw colours conflict markers like the rest of the file" {
     let text = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1,1 +1,6 @@\n+<<<<<<< side one\n+%%%%%%% diff\n+>>>>>>>\n+<<<<<<<x\n+<<<<<< six\n keep\n"
     let p = view_open(text, 40, 20)
     let app = view_paint(p)
     let t = view_theme()
     assert app.row(4) == " 1 + <<<<<<< side one"
-    assert view_fg(app, 5, 4) == t.conflict && view_bold(app, 5, 4)
-    assert view_fg(app, 13, 4) == t.conflict && view_bg(app, 13, 4) == t.added_bg
+    assert view_fg(app, 5, 4) == t.text && !view_bold(app, 5, 4)
+    assert view_fg(app, 13, 4) == t.text && view_bg(app, 13, 4) == t.added_bg
     assert view_fg(app, 5, 5) != t.conflict && !view_bold(app, 5, 5)
-    assert view_fg(app, 5, 6) == t.conflict
+    assert view_fg(app, 5, 6) == t.text
     assert view_fg(app, 5, 7) != t.conflict
     assert view_fg(app, 5, 8) != t.conflict
 }

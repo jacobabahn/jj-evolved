@@ -380,6 +380,48 @@ priv fn se_listing() -> State {
     s
 }
 
+test "destinations: only the latest selection gets a diff, including after clearing or leaving the search" {
+    let s = se_listing()
+    assert s.effects.len() == 1 && s.effects[0] is .Run(.Diff { style: .Destination, revision, .. }) && revision.commit_id == "ca"
+    let old = s.diff_request
+    let behind = s.preview.diff.text.clone()
+    se_key(mut s, terminal.KEY_DOWN)
+    se_key(mut s, terminal.KEY_DOWN)
+    assert !s.is_busy && s.picker.selection() == .Some(2) && s.diff_request == old + 2
+    s.on_reply(.DiffFailed { request: old, message: "stale" }, 0)
+    assert s.pick_view.diff.text.contains("About w")
+    let text = std.text.repeat("more\n", 60)
+    s.on_reply(.Diffed { request: s.diff_request, commit_id: "cw", diff: jjevolved.preview.parse(text.clone()) }, 0)
+    se_key(mut s, terminal.KEY_PAGE_DOWN)
+    assert s.pick_view.top.line > 0 && s.preview.diff.text == behind && s.diffs.all({ c => c.diff.text != text })
+    let previous = s.diff_request
+    se_type(mut s, "zz")
+    s.on_reply(.Diffed { request: previous, commit_id: "cw", diff: jjevolved.preview.parse("late") }, 0)
+    assert s.pick_title == "Destinations" && s.pick_view.diff.text == s.message && s.listed.is_empty()
+    se_key(mut s, terminal.KEY_ESCAPE)
+    assert s.pick_view.diff.text.contains("About a") && screen_app(s).contains("Esc back")
+    se_key(mut s, 'j')
+    let pending = s.diff_request
+    se_key(mut s, terminal.KEY_ESCAPE)
+    s.on_reply(.DiffFailed { request: pending, message: "late" }, 0)
+    assert s.mode is .Choose { .. } && s.preview.diff.text != "late" && s.diff_request > pending
+    assert se_asked(mut s) == ""
+}
+
+test "destinations: rebase previews the revision named by the revset" {
+    let s = se_ready("a b w")
+    se_key(mut s, 'r')
+    s.on_reply(.Scoped { request: s.request, scope: [se_revision("w")] }, 0)
+    se_key(mut s, '/')
+    se_candidates(mut s, "a b w")
+    se_type(mut s, "root()")
+    let _ = s.on_search_due(SECOND)
+    s.effects.clear()
+    s.on_reply(.Resolved { request: s.request, resolution: .One { revision: se_revision("x") } }, 0)
+    assert s.effects.len() == 1 && s.effects[0] is .Run(.Diff { style: .Destination, revision, .. }) && revision.commit_id == "cx"
+    assert screen_app(s).contains("Selection preview")
+}
+
 test "destinations: what is typed is searched for at once and looked up in jj" {
     let s = se_listing()
     se_type(mut s, "about c")

@@ -20,6 +20,10 @@ pub enum Msg {
 @derive(Copy, Eq)
 pub enum Pane { Revisions, Preview }
 
+/// The main pane, a related revision with its description, or just the destination's diff.
+@derive(Copy, Eq)
+pub enum DiffStyle { Main, Related, Destination }
+
 /// Work for the background tasks. Every job's reply carries its `request` back; an older reply is dropped.
 pub enum Job {
     /// Snapshots the working copy and reads `limit` revisions of `revset`, or of the configured revset when none.
@@ -36,14 +40,16 @@ pub enum Job {
     Symbols
     /// Makes sure `revision` is still current before its description is edited.
     Confirm { request: u64, revision: jjevolved.model.Revision }
-    /// Reads and parses a diff, of one file when there is a `path`. A plain one has only the description above it.
-    Diff { request: u64, revision: jjevolved.model.Revision, path: Option<str>, is_plain: bool = false }
+    /// Reads and parses a diff, of one file when there is a `path`.
+    Diff { request: u64, revision: jjevolved.model.Revision, path: Option<str>, style: DiffStyle = DiffStyle.Main }
     /// Reads which files `revision` changes.
     Files { request: u64, revision: jjevolved.model.Revision }
     /// Reads what `jj status` prints.
     Status { request: u64 }
     /// Reads the revisions of `expression`, and which of them `revset` has.
     Navigate { request: u64, expression: str, revset: str }
+    /// Reads what a menu needs to go on.
+    Menu { request: u64, what: MenuRead }
     /// Reads what the squash form `form` asked for. Answered by `FormAnswered`, whatever happens.
     Form { form: u64, ask: jjevolved.history.FormAction }
     /// Reads which revisions move along when `revision` is rebased with its descendants.
@@ -60,6 +66,7 @@ pub enum Reply {
     Bookmarked { request: u64, bookmarks: Vec<jjevolved.model.Bookmark> }
     StatusRead { request: u64, text: str, is_error: bool }
     Navigated { request: u64, targets: Vec<jjevolved.model.Revision>, included: Vec<str> }
+    MenuAnswered { request: u64, act: MenuAct }
     CandidatesRead { request: u64, revisions: Vec<jjevolved.model.Revision> }
     Revealed { request: u64, around: Around }
     Resolved { request: u64, resolution: jjevolved.model.Resolution }
@@ -121,9 +128,10 @@ pub struct BeforeSearch {
     pub revset_view: Option<SavedView>
 }
 
-/// Choosing a destination from a list of all revisions, for the rebase or squash `choice`.
+/// Choosing from a list of all revisions: a destination for the rebase or squash `choice`, or else where to move `bookmark`.
 pub struct Destinations {
-    pub choice: Choice
+    pub choice: Option<Choice> = .None
+    pub bookmark: str = ""
     /// Whether the search in `State.field` has the keys.
     pub is_typing: bool = true
     /// Whether jj is still to say what the search names. An Enter that comes before is kept until it has.
@@ -168,8 +176,6 @@ pub struct Review {
     pub is_drawn: bool = false
     /// Where Escape goes back to; none closes the review.
     pub back: Option<Choice> = .None
-    /// The entry of the action menu it was started from, which Escape opens again.
-    pub menu: Option<u64> = .None
     /// Shown in the overlay in place of the message line.
     pub message: str = ""
     pub is_error: bool = false
@@ -180,8 +186,6 @@ pub struct Describe {
     pub revision: jjevolved.model.Revision
     /// Escape was pressed on changed text, and presses again to drop it.
     pub is_discarding: bool = false
-    /// The entry of the action menu it was started from, which Escape opens again.
-    pub menu: Option<u64> = .None
 }
 
 /// Looking through the files `revision` changes, listed under it in the graph.
@@ -207,6 +211,46 @@ pub enum PickKind {
     Actions
     /// Which of several `targets` to go to.
     Revisions { targets: Vec<jjevolved.model.Revision> }
+    /// The list in `State.menu`.
+    Menu
+}
+
+/// A list whose rows each do something, or a notice.
+pub struct Menu {
+    pub title: str
+    pub rows: Vec<jjevolved.ui.PickRow> = []
+    /// What each row does, by its id.
+    pub acts: Vec<MenuAct> = []
+    /// Shown in place of rows.
+    pub notice: str = ""
+    /// Whether it is about the selected change, which is then named above the rows.
+    pub has_source: bool = true
+}
+
+/// Typing the name of a bookmark in `State.field`.
+pub struct Naming { pub goal: NamingGoal }
+
+pub enum NamingGoal {
+    /// The bookmark to publish `revision` under.
+    Publish { remote: str, revision: jjevolved.model.Revision }
+    /// The new name of the bookmark `name`.
+    Rename { name: str }
+}
+
+/// A box that Escape goes back to, as it was left.
+pub enum Level {
+    Actions { entry: u64 }
+    Menu { menu: Menu, entry: u64 }
+    Naming { naming: Naming, text: str }
+    SetBookmark { revision: jjevolved.model.Revision, text: str }
+    /// Where to move the bookmark `name`, with `commit_id` selected.
+    Targets { name: str, revisions: Vec<jjevolved.model.Revision>, commit_id: str }
+}
+
+/// Fetching from `remote` and then reviewing the rebase of the stack of `revision` onto trunk.
+pub struct Sync {
+    pub remote: str
+    pub revision: jjevolved.model.Revision
 }
 
 /// Choosing from `State.picker`.
@@ -229,6 +273,9 @@ pub enum Mode {
     Search
     /// A revset is typed in `State.field`.
     Revset
+    Naming { naming: Naming }
+    /// The name of a bookmark for `revision` is typed in its row, in `State.graph`.
+    SetBookmark { revision: jjevolved.model.Revision }
 }
 
 pub struct State {
@@ -247,12 +294,19 @@ pub struct State {
     pub applied: jjevolved.model.Applied = jjevolved.model.Applied {}
     /// Whether the running fetch or push was asked to stop.
     pub is_cancelling: bool = false
+    /// Until when Esc does nothing, since it may have been meant for a fetch or push that was already ending.
+    pub escape_off_until: u64 = 0
     /// The last error in full, for ^E.
     pub last_error: str = ""
     /// The bookmarks as last read, and the load they belong to.
     pub bookmarks: Vec<jjevolved.model.Bookmark> = []
     pub loaded_request: u64 = 0
     pub picker: jjevolved.ui.Picker
+    pub menu: Menu = Menu { title: "" }
+    /// The boxes below the open one, the first opened first. Empty while browsing.
+    pub trail: Vec<Level> = []
+    /// The sync under way, up to the end of its review.
+    pub sync: Option<Sync> = .None
     /// The change selected in a list of revisions, below the list.
     pub pick_view: jjevolved.preview.PreviewView
     pub pick_title: str = ""
@@ -379,7 +433,7 @@ pub fn State.new(root: str, cols: u16, rows: u16, now: u64) -> State {
 }
 
 /// The rows that say what is being chosen, between the header and the panes.
-pub fn State.hint_rows(s: State) -> u16 { if s.mode is .Choose { .. } | .Destinations { .. } && s.rows > 7 { 2 } else { 0 } }
+pub fn State.hint_rows(s: State) -> u16 { if s.mode is .Choose { .. } | .Destinations { list: Destinations { choice: .Some(_), .. } } && s.rows > 7 { 2 } else { 0 } }
 
 /// The row that names a temporary view, above what is being chosen.
 pub fn State.view_rows(s: State) -> u16 { if s.revset_view.is_some() && s.rows > 9 { 1 } else { 0 } }
@@ -391,7 +445,7 @@ pub fn State.footer_rows(s: State) -> u16 { if s.help.is_none() && s.is_live() {
 pub fn State.panes(s: State) -> jjevolved.ui.Panes {
     let p = jjevolved.ui.Panes {
         width: s.cols, height: if s.rows > 5 { s.rows - 2 - s.view_rows() - s.hint_rows() - s.footer_rows() } else { s.rows }
-        left_title: s.graph_title(), is_choosing: s.choice().is_some()
+        left_title: s.graph_title(), is_choosing: s.choice().is_some() || s.mode is .SetBookmark { .. }
         right_title: ""
         is_right_shown: s.is_preview_shown, is_right_focused: s.focus == Pane.Preview
     }
@@ -402,6 +456,11 @@ pub fn State.panes(s: State) -> jjevolved.ui.Panes {
         let room = p.right_width().to_u64().saturating_sub(5 + focused.len())
         "${ui.tokens.fit(jjevolved.repository.shown_path(s.preview_title), room, ui.tokens.Cut.Left)}$focused"
     } else { "${s.preview_title}$focused" }
-    if p.is_choosing || s.mode is .Files { .. } { p.left_title = ui.tokens.fit(p.left_title, p.left_width().to_u64().saturating_sub(4), ui.tokens.Cut.Right) }
+    if p.is_choosing || s.mode is .Files { .. } {
+        // The original fits the title before the layout rounds the divider to the nearest column.
+        let total = s.cols.to_u64()
+        let span = if s.is_preview_shown { std.num.max(26, total * 42 / 100) } else { total }
+        p.left_title = ui.tokens.fit(p.left_title, span.saturating_sub(6), ui.tokens.Cut.Right)
+    }
     p
 }

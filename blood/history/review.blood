@@ -51,13 +51,20 @@ const SIDE_BY_SIDE: u16 = 60
 pub fn ReviewView.new() -> ReviewView {
     let summary = jjevolved.preview.PreviewView.new()
     summary.draws_bar = false
+    summary.hangs = true
     ReviewView { summary: move summary }
 }
 
 /// Names the revisions in the graph pane, whose unique prefixes are emphasised in the summary. The trees bring their own.
 pub fn ReviewView.set_prefixes(mut r: ReviewView, revisions: Vec<jjevolved.model.Revision>) {
     r.summary.prefixes.clear()
-    for revision in revisions {
+    // The form also supplies the source and destination. A second copy in the graph is the same ID.
+    let seen: Set<str> = Set.new()
+    let i = revisions.len()
+    while i > 0 {
+        i -= 1
+        let revision = revisions[i]
+        if !seen.insert(revision.change_id.clone()) { continue }
         r.summary.prefixes.push(jjevolved.model.ChangePrefix { change_id: revision.change_id.clone(), prefix: revision.change_prefix.clone() })
     }
 }
@@ -360,15 +367,13 @@ priv fn Tree.draw_row<Msg>(t: Tree, mut v: tui.View<Msg>, theme: jjevolved.ui.Th
 /// The thumb goes by rows, as in the original, or by lines in a summary too long to count.
 priv fn ReviewView.draw_bar<Msg>(r: ReviewView, mut v: tui.View<Msg>, theme: jjevolved.ui.Theme) {
     let height = r.height.to_u64()
+    let at_top = r.head_top == 0 && r.summary.top == (jjevolved.preview.Top {})
     if !r.summary_starts.is_empty() {
         let rows = r.summary_starts[r.summary_starts.len() - 1]
         let above = r.summary_starts[r.summary.top.line] + r.summary.rows_into_line()
-        jjevolved.ui.draw_scrollbar(mut v, theme, r.height, r.head_rows() + rows, r.head_top + above)
+        jjevolved.preview.draw_text_bar(mut v, theme, r.height, r.head_rows() + rows, r.head_top + above, at_top, r.is_at_end())
         return
     }
     let total = std.num.max(r.head_rows() + r.summary.diff.lines.len(), height + 1)
-    let end = total - height
-    // Only the end puts the thumb at the bottom.
-    let offset = if r.is_at_end() { end } else { std.num.min(r.head_top + r.summary.top.line, end - 1) }
-    jjevolved.ui.draw_scrollbar(mut v, theme, r.height, total, offset)
+    jjevolved.preview.draw_text_bar(mut v, theme, r.height, total, r.head_top + r.summary.top.line, at_top, r.is_at_end())
 }

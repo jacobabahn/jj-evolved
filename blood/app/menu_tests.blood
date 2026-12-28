@@ -1,0 +1,280 @@
+namespace jjevolved.app
+
+priv fn nu_remotes(names: str) -> Vec<jjevolved.model.Remote> {
+    let out: Vec<jjevolved.model.Remote> = []
+    for name in names.split(" ") { out.push(jjevolved.model.Remote { name: name.clone(), url: "/r/$name" }) }
+    out
+}
+
+priv fn nu_found(names: str) -> jjevolved.model.PublishBookmarks {
+    let all: Vec<str> = []
+    for n in names.split(" ") { if !n.is_empty() { all.push(n.clone()) } }
+    jjevolved.model.PublishBookmarks { names: all, is_advance: false }
+}
+
+priv fn nu_answer(mut s: State, act: MenuAct) {
+    let request = s.request
+    s.on_reply(.MenuAnswered { request, act: act.clone() }, 0)
+}
+
+/// Answers the preparation asked for. What it is for.
+priv fn nu_prepared(mut s: State) -> str {
+    let asked = ""
+    for e in s.effects { if e is .Run(.Prepare { action, .. }) { asked = done_text(action) } }
+    mt_prepared(mut s)
+    asked
+}
+
+/// The Git menu for b, with one remote.
+priv fn nu_git(names: str = "x") -> State {
+    let s = mt_ready("a b w")
+    mt_pick(mut s, "b")
+    s.effects.clear()
+    mt_key(mut s, 'g')
+    assert mt_asked(mut s) == "read git" && s.message == "Loading remotes…" && s.is_busy
+    let remotes = nu_remotes("origin")
+    nu_answer(mut s, git_menu(remotes, .Some(remotes[0].clone()), .Some(mt_revision("b")), nu_found(names)))
+    s
+}
+
+/// The review of a sync's rebase, after its fetch.
+priv fn nu_syncing(applied: jjevolved.model.Applied = jjevolved.model.Applied { report: "Fetched from origin; nothing new." }) -> State {
+    let s = nu_git()
+    mt_key(mut s, 's')
+    assert mt_asked(mut s) == "read stack"
+    nu_answer(mut s, .Sync { remote: "origin", revision: mt_revision("b") })
+    assert s.message == "Fetching from origin…" && nu_prepared(mut s) == "Fetch completed."
+    assert mt_asked(mut s) == "write Fetch completed."
+    s.on_reply(.Written { failure: .None, applied: applied.clone() }, 0)
+    s.effects.clear()
+    mt_loaded(mut s, "a b w", "op2")
+    s
+}
+
+priv fn nu_rebase() -> MenuAct {
+    .Confirm { action: .Rebase { rebase: jjevolved.model.Rebase { revision: mt_revision("a"), destination: mt_revision("w"), descendants: true } } }
+}
+
+test "menu: g reads the remotes and opens the menu, whose keys choose" {
+    let s = nu_git()
+    assert mt_mode(s) == "pick" && s.picker.title == "Git" && !s.is_busy && s.message == ""
+    let app = screen_app(s)
+    assert app.contains("Source ") && app.contains("p  Push x") && app.contains("Esc close")
+    mt_key(mut s, 'f')
+    assert s.work == Work.PrepareNow && mt_mode(s) == "pick" && nu_prepared(mut s) == "Fetch completed."
+    assert mt_asked(mut s) == "write Fetch completed." && s.is_network_busy()
+    // Nothing else starts meanwhile.
+    mt_key(mut s, 'p')
+    mt_enter(mut s, 10 * SECOND)
+    assert mt_asked(mut s) == ""
+    mt_key(mut s, terminal.KEY_ESCAPE)
+    assert mt_asked(mut s) == "cancel" && mt_mode(s) == "pick"
+}
+
+test "menu: a held key or Enter chooses nothing" {
+    let s = nu_git()
+    s.on_event(.Key { code: 'f', mods: 0, kind: terminal.KEY_REPEAT }, 0)
+    s.on_event(.Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_REPEAT }, 0)
+    assert mt_asked(mut s) == "" && !s.is_busy
+}
+
+test "menu: Enter chooses again right after another key, but not right after itself" {
+    let s = nu_git()
+    mt_enter(mut s, 10 * SECOND)
+    mt_prepared(mut s)
+    s.on_reply(.Written { failure: .Some(.Failed { message: "No route to host" }) }, 10 * SECOND)
+    mt_loaded(mut s, "a b w", "op")
+    s.effects.clear()
+    mt_enter(mut s, 10 * SECOND + 300_000_000)
+    assert mt_asked(mut s) == ""
+    s.on_event(.Key { code: 'j', mods: 0, kind: terminal.KEY_PRESS }, 10 * SECOND + 400_000_000)
+    s.on_event(.Key { code: 'k', mods: 0, kind: terminal.KEY_PRESS }, 10 * SECOND + 500_000_000)
+    mt_enter(mut s, 10 * SECOND + 600_000_000)
+    assert mt_asked(mut s) == "prepare Push completed."
+}
+
+test "menu: a push that fails is explained in the menu, and only a new press tries again" {
+    let s = nu_git()
+    mt_enter(mut s, 10 * SECOND)
+    mt_prepared(mut s)
+    assert mt_asked(mut s).ends_with("write Push completed.")
+    s.on_reply(.Written { failure: .Some(.Failed { message: "No route to host" }) }, 11 * SECOND)
+    s.effects.clear()
+    mt_loaded(mut s, "a b w", "op")
+    assert mt_mode(s) == "pick" && s.message == "No route to host" && s.is_error && screen_app(s).contains("No route to host")
+    s.on_event(.Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_REPEAT }, 11 * SECOND)
+    assert mt_asked(mut s) == ""
+    mt_enter(mut s, 20 * SECOND)
+    assert mt_asked(mut s) == "prepare Push completed."
+}
+
+test "menu: Escape goes back one list at a time, to the entry chosen" {
+    let s = mt_ready("a b w")
+    mt_pick(mut s, "b")
+    mt_key(mut s, ' ')
+    s.picker.select(13)
+    s.effects.clear()
+    mt_enter(mut s, 10 * SECOND)
+    assert mt_asked(mut s) == "read git" && mt_mode(s) == "pick" && s.picker.title == "Actions"
+    let remotes = nu_remotes("one two")
+    nu_answer(mut s, git_menu(remotes, .None, .Some(mt_revision("b")), nu_found("x")))
+    mt_key(mut s, 'r')
+    assert mt_asked(mut s) == "read remotes"
+    nu_answer(mut s, remotes_menu(remotes))
+    assert s.picker.title == "Git remotes" && !screen_app(s).contains("Source ")
+    mt_key(mut s, 'j')
+    mt_key(mut s, 'j')
+    mt_enter(mut s, 20 * SECOND)
+    assert s.picker.title == "Remote two" && screen_app(s).contains("Esc back") && !screen_app(s).contains("Source ")
+    mt_key(mut s, terminal.KEY_ESCAPE)
+    assert s.picker.title == "Git remotes" && s.picker.selection() == .Some(2)
+    mt_key(mut s, terminal.KEY_ESCAPE)
+    assert s.picker.title == "Git" && screen_app(s).contains("Source ")
+    mt_key(mut s, terminal.KEY_ESCAPE)
+    assert s.picker.title == "Actions" && s.picker.selection() == .Some(13)
+    mt_key(mut s, terminal.KEY_ESCAPE)
+    assert mt_mode(s) == "browse" && s.trail.is_empty() && mt_asked(mut s) == ""
+}
+
+test "menu: without a remote it says so, and Enter closes that" {
+    let s = mt_ready("a b w")
+    s.effects.clear()
+    mt_key(mut s, 'g')
+    nu_answer(mut s, .Notice { title: "Git", text: "No Git remotes are configured." })
+    let app = screen_app(s)
+    assert app.contains("No Git remotes are configured.") && app.contains("Enter dismiss") && !app.contains("Source ")
+    mt_enter(mut s, 10 * SECOND)
+    assert mt_mode(s) == "browse"
+}
+
+test "menu: remotes that can't be read are said, and what was said before returns after they were" {
+    let s = mt_ready("a b w")
+    mt_key(mut s, 'g')
+    mt_failed(mut s, "jj failed")
+    assert mt_mode(s) == "browse" && s.message == "jj failed" && s.is_error
+}
+
+test "menu: a bookmark is named, and Escape in its review goes back to the name typed" {
+    let s = nu_git("")
+    mt_key(mut s, 'p')
+    assert mt_asked(mut s) == "read name"
+    nu_answer(mut s, .AskPublish { remote: "origin", revision: mt_revision("b"), name: "push-b" })
+    assert mt_mode(s) == "naming" && s.field.text() == "push-b" && screen_app(s).contains("Bookmark to push to origin")
+    s.on_paste("-2", 0)
+    mt_key(mut s, 'q')
+    assert s.field.text() == "push-b-2q" && mt_asked(mut s) == ""
+    mt_enter(mut s, 10 * SECOND)
+    assert s.effects.any({ e => e is .Run(.Prepare { action: .Publish { name, remote, revision }, .. }) && name == "push-b-2q" && remote == "origin" && revision.commit_id == "cb" })
+    s.effects.clear()
+    let prepared = mt_plan(.Publish { remote: "origin", name: "push-b-2q", revision: mt_revision("b") })
+    prepared.caution = .Some("Moves backward")
+    let request = s.request
+    s.on_reply(.Prepared { request, prepared }, 10 * SECOND)
+    assert mt_mode(s) == "review" && mt_asked(mut s) == ""
+    mt_key(mut s, terminal.KEY_ESCAPE)
+    assert mt_mode(s) == "naming" && s.field.text() == "push-b-2q"
+    mt_key(mut s, terminal.KEY_ESCAPE)
+    assert mt_mode(s) == "pick" && s.picker.title == "Git" && mt_asked(mut s) == ""
+}
+
+test "menu: an empty name is refused, and an Enter still down doesn't accept the suggested one" {
+    let s = nu_git("")
+    mt_enter(mut s, 10 * SECOND)
+    nu_answer(mut s, .AskPublish { remote: "origin", revision: mt_revision("b"), name: "p" })
+    s.effects.clear()
+    s.on_event(.Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_REPEAT }, 10 * SECOND)
+    mt_enter(mut s, 10 * SECOND + 1)
+    assert mt_asked(mut s) == "" && !s.is_busy
+    mt_key(mut s, terminal.KEY_BACKSPACE, 20 * SECOND)
+    mt_enter(mut s, 20 * SECOND)
+    assert mt_asked(mut s) == "" && s.message == "Type a bookmark name." && s.is_error
+}
+
+test "sync: the rebase is reviewed after the fetch, and applied only from there" {
+    let s = nu_syncing()
+    assert mt_mode(s) == "browse" && mt_asked(mut s) == "read trunk" && s.message == "Fetched from origin. Checking the stack…"
+    nu_answer(mut s, nu_rebase())
+    mt_prepared(mut s)
+    let app = screen_app(s)
+    assert mt_mode(s) == "review" && app.contains("Fetched from origin. Rebase the stack of ") && app.contains("Skipping the rebase keeps the fetch.")
+    assert app.contains("Enter apply rebase") && app.contains("Esc skip rebase")
+    s.effects.clear()
+    mt_enter(mut s, 10 * SECOND)
+    assert mt_asked(mut s).starts_with("write Rebased ")
+    s.on_reply(.Written { failure: .None }, 11 * SECOND)
+    s.effects.clear()
+    mt_loaded(mut s, "a b w", "op3")
+    assert mt_asked(mut s) == "" && s.sync.is_none() && s.message.starts_with("Rebased ")
+}
+
+test "sync: skipping the rebase writes nothing and says the fetch stays" {
+    let s = nu_syncing()
+    nu_answer(mut s, nu_rebase())
+    mt_prepared(mut s)
+    s.effects.clear()
+    mt_key(mut s, terminal.KEY_ESCAPE)
+    assert mt_mode(s) == "browse" && s.message == "Fetched from origin. Skipped the rebase onto trunk()." && mt_asked(mut s) == "" && s.sync.is_none()
+    // A rebase chosen later is an ordinary one.
+    mt_key(mut s, 'a')
+    mt_prepared(mut s)
+    assert !screen_app(s).contains("skip rebase")
+}
+
+test "sync: nothing to rebase, or a rebase that can't be previewed, is said with the fetch" {
+    let none = nu_syncing()
+    nu_answer(mut none, .Say { text: "Already part of trunk; nothing to rebase." })
+    assert none.message == "Fetched from origin. Already part of trunk; nothing to rebase." && !none.is_error && none.sync.is_none()
+    let unread = nu_syncing()
+    mt_failed(mut unread, "jj failed")
+    assert unread.message == "Fetched from origin. The rebase onto trunk could not be previewed: jj failed" && unread.is_error
+    let unplanned = nu_syncing()
+    nu_answer(mut unplanned, nu_rebase())
+    mt_failed(mut unplanned, "jj failed")
+    assert unplanned.message.contains("could not be previewed") && unplanned.sync.is_none() && mt_mode(unplanned) == "browse"
+}
+
+test "sync: a fetch that failed or was cancelled never reaches the rebase" {
+    let errors: Vec<jjevolved.model.ApplyError> = [.Failed("no"), .Unknown("cancelled")]
+    for error in errors {
+        let s = nu_git()
+        mt_key(mut s, 's')
+        nu_answer(mut s, .Sync { remote: "origin", revision: mt_revision("b") })
+        mt_prepared(mut s)
+        s.on_reply(.Written { failure: .Some(error.clone()) }, 0)
+        s.effects.clear()
+        mt_loaded(mut s, "a b w", "op2")
+        assert mt_asked(mut s) == "" && s.sync.is_none() && mt_mode(s) == "pick" && s.is_error
+    }
+}
+
+test "sync: an edit kept in another commit comes before the rebase" {
+    let s = nu_syncing(jjevolved.model.Applied { report: "Fetched.\nYour edit is in ca.", kept_edit: .Some("ca") })
+    assert mt_asked(mut s) == "" && s.sync.is_none() && mt_selected(s) == "ca" && s.is_message_held
+    assert s.message.contains("The stack was not rebased onto trunk().") && s.preview.diff.text.contains("The stack was not rebased onto trunk().")
+}
+
+test "sync: a focus that returns before the review says the rebase wasn't previewed" {
+    let s = nu_syncing()
+    nu_answer(mut s, nu_rebase())
+    mt_focus(mut s)
+    assert s.sync.is_none() && s.message.starts_with("Fetched from origin. The rebase onto trunk() wasn't previewed")
+    mt_loaded(mut s, "a b w", "op2")
+    assert s.message.starts_with("Fetched from origin. The rebase onto trunk() wasn't previewed")
+}
+
+test "menu: every box is drawn at every size" {
+    for (cols, rows, _) in at_sizes() {
+        for kind in 0..3u64 {
+            let s = nu_git()
+            if kind == 1 { nu_open(mut s, .Notice { title: "Git", text: "No Git remotes are configured. Add one in your terminal." }) }
+            if kind == 2 { nu_open(mut s, .AskPublish { remote: "origin", revision: mt_revision("b"), name: "push-b" }) }
+            s.on_event(.Resize { cols, rows, width: 0, height: 0, inband: false }, 0)
+            let _ = screen_app(s)
+        }
+    }
+}
+
+priv fn nu_open(mut s: State, act: MenuAct) {
+    mt_key(mut s, 'r')
+    nu_answer(mut s, act)
+}

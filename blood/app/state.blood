@@ -25,6 +25,8 @@ pub enum Work {
     Files
     /// Finding the revisions to go to.
     Navigate
+    /// Reading what a menu needs to go on.
+    Menu
     /// Reading what a search looks through.
     Search
     /// Reading the destinations to choose from.
@@ -68,7 +70,7 @@ pub fn State.start(mut s: State) {
 pub fn State.on_msg(mut s: State, msg: Msg, now: u64) {
     let is_back = s.note_input(now)
     match msg {
-        .SelectRevision { at } => if s.help.is_none() && !s.is_covered() && !(s.mode is .Files { .. } | .Search) {
+        .SelectRevision { at } => if s.help.is_none() && !s.is_covered() && !(s.mode is .Files { .. } | .Search | .SetBookmark { .. }) {
             let before = s.graph.selected
             let height = s.rows_inside()
             s.graph.select(at, height)
@@ -132,11 +134,13 @@ pub fn State.on_reply(mut s: State, move r: Reply, now: u64) {
             s.bookmarks = bookmarks.clone()
             s.graph.set_bookmarks(bookmarks.clone())
             s.suggest_bookmarks()
+            s.offer_names()
         }
         .StatusRead { request, text, is_error } => if request == s.diff_request && s.aside == Aside.Status {
             s.show(if is_error { "Status error" } else { "Working-copy status" }, jjevolved.preview.parse(text.clone()), true)
         }
         .Navigated { request, targets, included } => if request == s.request { s.on_navigated(targets.clone(), included.clone(), now) }
+        .MenuAnswered { request, act } => if request == s.request { s.on_menu_answer(act, now) }
         .CandidatesRead { request, revisions } => if request == s.request { s.on_candidates(move revisions, now) }
         .Revealed { request, around } => if request == s.request { s.on_revealed(move around, now) }
         .Resolved { request, resolution } => if request == s.request { s.on_resolved(resolution, now) }
@@ -223,13 +227,16 @@ fn State.on_loaded(mut s: State, move revset: str, limit: u64, move operation: s
         s.hold(failure)
     } else if s.work == Work.AfterWrite {
         s.finish_written()
+        if s.sync.is_some() { s.review_sync() }
     } else if s.work == Work.AfterUnknownDescribe {
         // Even identical visible text cannot tell us which command wrote it.
         // Keep the original revision and the readback warning in the editor.
     } else if s.work == Work.AfterFailedWrite {
         // The failure stays on screen. What was chosen may not exist anymore if anything changed.
         if s.operation != s.reviewed_operation && s.mode is .Choose { .. } { s.browse() }
+        let _ = s.show_kept("")
         s.follow_described()
+        s.follow_set_bookmark()
         s.follow_form()
     } else if s.lost_source() {
         s.browse()
@@ -255,23 +262,19 @@ fn State.on_failed(mut s: State, message: str, now: u64) {
         return
     }
     s.is_busy = false
+    if s.fail_sync(message) { return s.refresh_if_wanted(now) }
     if s.work == Work.AfterEdit {
         let warning = std.mem.replace(mut s.edit_error, "")
         let prefix = if warning.is_empty() { "" } else { "$warning\n" }
         s.hold("${prefix}Refreshing after JJ's description editor failed. Press ^R to reload before repeating the action. $message")
     } else if s.work == Work.AfterWrite {
         s.written = .None
-        let applied = std.mem.replace(mut s.applied, jjevolved.model.Applied {})
-        if !applied.report.is_empty() {
-            s.hold("${applied.report}\nRefresh failed. Press ^R; do not repeat the action. $message")
-        } else {
-            s.report("Operation succeeded, but refresh failed. Press ^R; do not repeat the action. $message", true)
-        }
+        s.fail_refresh(message)
     } else if s.work == Work.AfterFailedWrite || s.work == Work.AfterUnknownDescribe {
         let failure = s.message_shown()
         if s.mode is .Choose { .. } { s.browse() }
-        s.hold("$failure Refreshing failed too.")
-    } else if s.work == Work.PrepareNow && s.mode is .Describe { .. } {
+        if !s.show_kept("\nRefreshing failed too. $message") { s.hold("$failure Refreshing failed too.") }
+    } else if s.work == Work.PrepareNow && s.mode is .Describe { .. } || s.mode is .SetBookmark { .. } {
         // Perhaps the change was only updated. Reading the history again tells.
         s.hold(message)
         let limit = s.limit
@@ -287,9 +290,12 @@ fn State.on_failed(mut s: State, message: str, now: u64) {
 }
 
 fn State.on_key(mut s: State, typed: u32, mods: u8, is_held: bool, now: u64) {
+    if typed == terminal.KEY_ESCAPE && now < s.escape_off_until && s.is_message_held { return }
+    s.escape_off_until = 0
     if !s.is_busy { s.is_message_held = false }
     let is_repeat = is_held || (s.last_enter_ns is .Some(last) && now < last + ENTER_UP_NS)
-    if typed == terminal.KEY_ENTER { s.last_enter_ns = .Some(now) }
+    // Another key in between means that Enter was let go.
+    s.last_enter_ns = if typed == terminal.KEY_ENTER { .Some(now) } else { .None }
     // Whatever is on screen: a fetch or push can take minutes.
     if typed == terminal.KEY_ESCAPE && s.is_network_busy() {
         if !s.is_cancelling {
@@ -304,7 +310,15 @@ fn State.on_key(mut s: State, typed: u32, mods: u8, is_held: bool, now: u64) {
         return
     }
     if s.mode.clone() is .Pick { pick } && !(typed == 'c' && mods == terminal.MOD_CTRL) {
-        s.on_pick_key(pick, typed, mods, is_held, now)
+        s.on_pick_key(pick, typed, mods, is_held, is_repeat, now)
+        return
+    }
+    if s.mode.clone() is .Naming { naming } && !(typed == 'c' && mods == terminal.MOD_CTRL) {
+        s.on_naming_key(naming, typed, mods, is_repeat, now)
+        return
+    }
+    if s.mode.clone() is .SetBookmark { revision } && !(typed == 'c' && mods == terminal.MOD_CTRL) {
+        s.on_set_bookmark_key(revision, typed, mods, is_repeat, now)
         return
     }
     if s.mode is .Form { .. } {
@@ -342,7 +356,7 @@ fn State.on_key(mut s: State, typed: u32, mods: u8, is_held: bool, now: u64) {
             let limit = s.limit
             s.load(.Silent, limit, now)
         }
-        if typed == 'l' && !s.operation.is_empty() { s.load_more(now) }
+        if typed == 'l' && !(s.mode is .Files { .. }) && !s.operation.is_empty() { s.load_more(now) }
         if typed == 'o' && s.is_browsing() { s.leave_reveal(now) }
         return
     }
@@ -370,10 +384,10 @@ fn State.on_key(mut s: State, typed: u32, mods: u8, is_held: bool, now: u64) {
         return
     }
     match s.mode.clone() {
-        .Browse | .Describe { .. } | .Pick { .. } | .Form { .. } | .Search | .Revset | .Destinations { .. } => {}
+        .Browse | .Describe { .. } | .Pick { .. } | .Form { .. } | .Search | .Revset | .Naming { .. } | .SetBookmark { .. } | .Destinations { .. } => {}
         .Files { files } => return s.on_files_key(files, code, now)
         .Choose { choice } => return s.on_choose_key(choice, code, now)
-        .Review { review } => return s.on_review_key(review, code, is_repeat, now)
+        .Review { review } => return s.on_review_key(review, code, is_held, is_repeat, now)
     }
     match code {
         'q' => s.effects.push(.Quit)
@@ -413,6 +427,9 @@ fn State.on_key(mut s: State, typed: u32, mods: u8, is_held: bool, now: u64) {
         '"' => s.go_to_match(false, now)
         'L' => if !s.is_busy { s.open_revset() }
         ' ' => if !s.is_busy && !s.operation.is_empty() { s.open_actions() }
+        'g' => if !is_held && !s.is_busy && !s.operation.is_empty() { s.read_menu(.Git { revision: s.graph.snapshot.revisions.get_cloned(s.graph.selected) }) }
+        'b' => if !is_held && !s.is_busy && !s.operation.is_empty() { s.read_menu(.Bookmarks { known: s.graph.snapshot.revisions.clone() }) }
+        'B' => if !is_held && !s.is_busy && !s.operation.is_empty() { s.start_set_bookmark() }
         'D' => if !s.is_busy { s.edit_description() }
         'r' => if !s.is_busy { s.start_rebase() }
         'u' => if !s.is_busy && !s.operation.is_empty() { s.start_undo() }
@@ -762,6 +779,7 @@ priv fn st_asked(mut s: State) -> str {
                 .Prepare { action, .. } => "prepare ${done_text(action)}"
                 .PrepareUndo { .. } => "undo"
                 .Form { .. } => "form"
+                .Menu { .. } => "menu"
             }
             .Write { prepared } => "write ${done_text(prepared.action)}"
         })
@@ -1037,7 +1055,7 @@ test "@ selects the working copy, or says it isn't there" {
 
 test "keys with other modifiers, releases and unbound keys do nothing" {
     let s = st_ready("a b", true)
-    st_keys(mut s, ['g', 'G', 'x', 'c', 'h', 'd', terminal.KEY_ESCAPE])
+    st_keys(mut s, ['G', 'x', 'c', 'h', 'd', terminal.KEY_ESCAPE])
     st_keys(mut s, ['j', 'q', 'p', 'd', '?'], terminal.MOD_CTRL)
     st_keys(mut s, ['c', 'q', 'j', 'D', '?'], terminal.MOD_ALT)
     st_keys(mut s, ['c', 'q', 'j', 'D', '?'], terminal.MOD_SUPER | terminal.MOD_CTRL)

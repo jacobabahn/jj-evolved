@@ -136,7 +136,9 @@ fn draw_review(s: State, mut v: tui.View<Msg>, review: Review) {
     let width = if outer > 2 { outer - 2 } else { 1 }
     let theme = s.theme
     draw_overlay(s, mut v, "review", review_title(review.action)) { mut v =>
-        if review.action is .Rebase { rebase } { draw_source_lines(mut v, rebase.revision, rebase.descendants, theme, width) }
+        if review.action is .Rebase { .. } && s.sync is .Some(sync) {
+            for line in sync_lines(sync) { v.text(ui.tokens.fit(line, width.to_u64(), ui.tokens.Cut.Right), width: .fixed(width), height: .fixed(1), foreground: theme.text) }
+        } else if review.action is .Rebase { rebase } { draw_source_lines(mut v, rebase.revision, rebase.descendants, theme, width) }
         if review.action is .Squash { squash } { draw_source_lines(mut v, squash.revision, false, theme, width) }
         if review.action is .Edit { revision } { draw_source_lines(mut v, revision, false, theme, width) }
         if review.action is .Abandon { revision } { draw_source_lines(mut v, revision, false, theme, width) }

@@ -56,6 +56,7 @@ priv fn mt_asked(mut s: State) -> str {
                 .Reveal { revision, .. } => "reveal ${revision.commit_id}"
                 .Resolve { query, .. } => "resolve $query"
                 .Symbols => "symbols"
+                .Menu { what, .. } => "read ${match what { .Git { .. } => "git", .Publish { .. } => "publish", .Remotes => "remotes", .Bookmarks { .. } => "bookmarks", .PushTo { .. } => "push", .PublishName { .. } => "name", .Stack { .. } => "stack", .Trunk { .. } => "trunk" }}"
             }
         })
     }
@@ -170,6 +171,8 @@ priv fn mt_mode(s: State) -> str {
         .Destinations { .. } => "destinations"
         .Search => "search"
         .Revset => "revset"
+        .Naming { .. } => "naming"
+        .SetBookmark { .. } => "set bookmark"
     }
 }
 
@@ -1167,8 +1170,15 @@ priv struct World {
     /// Steps in a temporary view.
     reveals: u64 = 0
     menu_returns: u64 = 0
+    /// Bookmarks made in the graph, moves of one reviewed, and reviews of a deletion that took the remotes along.
+    created: u64 = 0
+    moves: u64 = 0
+    remote_deletions: u64 = 0
     /// The form that was open after the last step.
     form: u64 = 0
+    network_writes: u64 = 0
+    /// Rebases onto trunk reviewed after a fetch.
+    synced: u64 = 0
     bad_writes: u64 = 0
 }
 
@@ -1219,6 +1229,7 @@ priv fn mt_job_request(job: Job) -> u64 {
         .Reveal { request, .. } => request
         .Resolve { request, .. } => request
         .Symbols => 0
+        .Menu { request, .. } => request
     }
 }
 
@@ -1264,7 +1275,7 @@ priv fn mt_answer(mut w: World, job: Job) -> Reply {
     }
     match job {
         .Load { limit, keep, revset, .. } => .Loaded {
-            request, revset: revset.clone() ?? "log", limit, operation, snapshot: mt_graph(w.revisions.clone(), mt_chance(mut w, 50)), found: mt_found(mut w, keep)
+            request, revset: revset.clone() ?? "log", limit, operation, snapshot: mt_graph(w.revisions.clone(), mt_chance(mut w, 50)), bookmarks: .Some(mt_bookmarks(mut w)), found: mt_found(mut w, keep)
         }
         .Check { limit, seen, keep, revset, .. } => if seen == operation { .Unchanged { request } } else {
             .Loaded { request, revset: revset.clone(), limit, operation, snapshot: mt_graph(w.revisions.clone(), true), found: mt_found(mut w, keep) }
@@ -1294,6 +1305,49 @@ priv fn mt_answer(mut w: World, job: Job) -> Reply {
         }
         .Files { revision, .. } => .Filed { request, revision: revision.clone(), files: mt_files(mut w) }
         .Form { .. } => .Failed { request, message: "answered above" }
+        .Menu { what, .. } => .MenuAnswered { request, act: mt_menu(mut w, what) }
+    }
+}
+
+/// Local, remote, tracked, deleted and conflicted ones, on whatever there is.
+priv fn mt_bookmarks(mut w: World) -> Vec<jjevolved.model.Bookmark> {
+    let out: Vec<jjevolved.model.Bookmark> = []
+    for name in ["x", "y", "z"] {
+        for remote in ["", "origin", "other"] {
+            if mt_chance(mut w, 25) { continue }
+            let targets: Vec<str> = []
+            for r in w.revisions { if targets.len() < 2 && mt_chance(mut w, 30) { targets.push(r.commit_id.clone()) } }
+            let has_conflict = targets.len() > 1
+            out.push(jjevolved.model.Bookmark { name: name.clone(), remote: remote.clone(), targets, has_conflict, is_tracked: !remote.is_empty() && mt_chance(mut w, 80), ahead: mt_pick_below(mut w, 3), is_local_only: remote.is_empty() && mt_chance(mut w, 30) })
+        }
+    }
+    out
+}
+
+/// What reading for a menu comes to, with one remote or two and with or without a default one.
+priv fn mt_menu(mut w: World, what: MenuRead) -> MenuAct {
+    let remotes: Vec<jjevolved.model.Remote> = [jjevolved.model.Remote { name: "origin", url: "/o" }]
+    if mt_chance(mut w, 50) { remotes.push(jjevolved.model.Remote { name: "other", url: "/x" }) }
+    let preferred: Option<jjevolved.model.Remote> = if mt_chance(mut w, 60) { .Some(remotes[0].clone()) } else { .None }
+    let all: Vec<str> = ["x", "y"]
+    let names: Vec<str> = []
+    for i in 0..mt_pick_below(mut w, 3) { names.push(all[i].clone()) }
+    let found = jjevolved.model.PublishBookmarks { names, is_advance: mt_chance(mut w, 50) }
+    match what {
+        .Git { revision } => git_menu(remotes, preferred, revision, found)
+        .Publish { revision } => publish_entry(remotes, preferred, revision, found)
+        .Remotes => remotes_menu(remotes)
+        .Bookmarks { known } => {
+            let on: Map<str, jjevolved.model.Revision> = Map.new()
+            for r in known { on.insert(r.commit_id.clone(), r.clone()) }
+            bookmarks_menu(mt_bookmarks(mut w), remotes, preferred, on)
+        }
+        .PushTo { remote } => .Apply { action: .Push { remote: remote.clone(), name: "x" } }
+        .PublishName { remote, revision } => .AskPublish { remote: remote.clone(), revision: revision.clone(), name: "push-x" }
+        .Stack { revision } => .Sync { remote: "origin", revision: revision.clone() }
+        .Trunk { revision } => if mt_chance(mut w, 70) {
+            .Confirm { action: .Rebase { rebase: jjevolved.model.Rebase { revision: revision.clone(), destination: mt_revision("trunk"), descendants: true } } }
+        } else { .Say { text: "Already part of trunk; nothing to rebase." } }
     }
 }
 
@@ -1405,8 +1459,10 @@ priv fn mt_watch(mut w: World, mut s: State) {
                 let id = prepared.summary.clone()
                 mt_expect(mut w, w.write.is_none(), "one write at a time")
                 mt_expect(mut w, !w.applied.contains(id), "a preview is applied once")
-                if !(s.mode is .Review { .. }) && prepared.action is .New { .. } | .Edit { .. } | .Describe { .. } {
-                    mt_expect(mut w, w.asked_now > 0, "n, e and ^S write once for each press")
+                if !(s.mode is .Review { .. }) && (jjevolved.model.is_network(prepared.action) || prepared.action is .New { .. } | .Edit { .. } | .Describe { .. } | .BookmarkCreate { .. }) {
+                    if prepared.action is .BookmarkCreate { .. } { w.created += 1 }
+                    mt_expect(mut w, w.asked_now > 0, "n, e, ^S, B and the menus write once for each press")
+                    if jjevolved.model.is_network(prepared.action) { w.network_writes += 1 }
                     w.asked_now = 0
                     w.now_writes += 1
                 } else {
@@ -1449,7 +1505,7 @@ priv fn mt_watch(mut w: World, mut s: State) {
         w.shown_ns = w.now
     }
     if w.write.is_some() {
-        mt_expect(mut w, s.is_busy && s.work is .Write && (s.mode is .Review { .. } || s.mode is .Form { .. } || s.writing is .Some(.New { .. } | .Edit { .. }) || s.writing is .Some(.Describe { .. }) && s.mode is .Describe { .. }), "a write keeps its review on screen")
+        mt_expect(mut w, s.is_busy && s.work is .Write && (s.mode is .Review { .. } || s.mode is .Form { .. } || s.writing is .Some(.New { .. } | .Edit { .. }) || s.is_network_busy() || s.writing is .Some(.Describe { .. }) && s.mode is .Describe { .. } || s.writing is .Some(.BookmarkCreate { .. }) && s.mode is .SetBookmark { .. }), "a write keeps its review on screen")
         w.shown = ""
     }
 
@@ -1468,7 +1524,15 @@ priv fn mt_watch(mut w: World, mut s: State) {
     if s.is_checking { mt_expect(mut w, !s.is_busy && w.jobs.any({ j => mt_job_request(j) == request && !(j is .Files { .. }) }), "checking only with something that will end") }
     if !s.is_busy && s.form_work.asked.is_empty() { mt_expect(mut w, !mt_message(s).ends_with("…") || s.mode is .Destinations { .. }, "nothing is announced that isn't going on") }
 
-    mt_expect(mut w, (s.graph.marks.len() == 0) == !(s.mode is .Choose { .. } | .Destinations { .. }) || s.mode is .Review { .. }, "marks while choosing, none while browsing")
+    mt_expect(mut w, (s.graph.marks.len() == 0) == !(s.mode is .Choose { .. } | .Destinations { list: Destinations { choice: .Some(_), .. } }) || s.mode is .Review { .. }, "marks while choosing, none while browsing")
+    mt_expect(mut w, s.trail.is_empty() || s.is_covered(), "nothing is left to go back to while browsing")
+    if s.mode is .Review { review } && s.sync.is_some() {
+        w.synced += 1
+        mt_expect(mut w, review.action is .Rebase { .. }, "a sync reviews only its rebase")
+    }
+    if s.mode is .SetBookmark { revision } { mt_expect(mut w, s.graph.named == .Some(revision.commit_id.clone()) && s.graph.files_at.is_some() && s.graph.selection() is .Some(at) && at.commit_id == revision.commit_id, "the name is typed in the row of the change it is for") }
+    else { mt_expect(mut w, s.graph.named.is_none(), "the field goes with its mode") }
+    if s.sync.is_some() && !s.is_busy { mt_expect(mut w, s.is_covered(), "a sync ends with its review") }
     mt_expect(mut w, s.before_search.is_some() == (s.mode is .Search), "a search can be cancelled while it is typed")
     mt_expect(mut w, (s.graph.snapshot.root == "around") == s.revset_view.is_some(), "a temporary view is one that can be left")
     if s.revset_view is .Some(view) {
@@ -1487,7 +1551,7 @@ priv fn mt_watch(mut w: World, mut s: State) {
 }
 
 priv fn mt_press(mut w: World, mut s: State, code: u32, mods: u8, kind: u8, is_held: bool) {
-    if code == terminal.KEY_ENTER && kind == terminal.KEY_RELEASE { w.last_enter_ns = .None }
+    if (code == terminal.KEY_ENTER) == (kind == terminal.KEY_RELEASE) { w.last_enter_ns = .None }
     w.last_input = "key $code mods $mods kind $kind in ${mt_mode(s)}"
     if code == terminal.KEY_ENTER && kind != terminal.KEY_RELEASE {
         let is_apart = w.last_enter_ns is .Some(last) && w.now >= last + 800 * MT_MS || w.last_enter_ns.is_none()
@@ -1498,11 +1562,17 @@ priv fn mt_press(mut w: World, mut s: State, code: u32, mods: u8, kind: u8, is_h
     if (code == 'n' || code == 'e') && kind == terminal.KEY_PRESS && mods == 0 && s.is_browsing() && !s.is_busy && s.help.is_none() { w.asked_now = 1 }
     // New in the action menu.
     if code == terminal.KEY_ENTER && kind == terminal.KEY_PRESS && !s.is_busy && s.mode is .Pick { pick: Pick { kind: .Actions, .. } } && s.picker.selection() == .Some(4) { w.asked_now = 1 }
+    if (s.mode is .Pick { pick: Pick { kind: .Menu, .. } } | .Naming { .. } || s.mode is .Pick { pick: Pick { kind: .Actions, .. } } && s.picker.selection() == .Some(12)) && !s.is_busy && kind != terminal.KEY_RELEASE {
+        w.asked_now = if code == terminal.KEY_ENTER { if w.is_new_enter { 1 } else { 0 } } else if kind == terminal.KEY_PRESS { 1 } else { 0 }
+    }
+    if s.mode is .SetBookmark { .. } && !s.is_busy && w.is_new_enter { w.asked_now = 1 }
+    let is_switched = code == 'r' && kind == terminal.KEY_PRESS && mods == 0 && !s.is_busy && s.mode is .Review { review: Review { action: .BookmarkDelete { push: false, .. }, .. } }
     let is_editing = s.mode is .Describe { .. } && !s.is_busy && kind != terminal.KEY_RELEASE
     if is_editing && code == 's' && mods == terminal.MOD_CTRL { w.asked_now = 1 }
     w.may_close = is_editing && (code == terminal.KEY_ESCAPE || code == 's' && mods == terminal.MOD_CTRL && !s.editor.is_changed())
-    let entry: Option<u64> = if s.mode is .Review { review } && !s.is_busy && code == terminal.KEY_ESCAPE && kind != terminal.KEY_RELEASE && mods == 0 { review.menu } else { .None }
+    let entry: Option<u64> = if s.mode is .Review { .. } && !s.is_busy && code == terminal.KEY_ESCAPE && kind != terminal.KEY_RELEASE && mods == 0 && !s.trail.is_empty() && s.trail[s.trail.len() - 1] is .Actions { entry } { .Some(entry) } else { .None }
     s.on_event(.Key { code, mods, kind }, w.now)
+    if is_switched && s.is_busy { w.remote_deletions += 1 }
     if entry is .Some(id) {
         w.menu_returns += 1
         let is_back = s.mode is .Pick { pick: Pick { kind: .Actions, .. } } && s.picker.selection() == .Some(id)
@@ -1517,7 +1587,7 @@ priv fn mt_press(mut w: World, mut s: State, code: u32, mods: u8, kind: u8, is_h
 
 priv fn mt_random_key(mut w: World, mut s: State) {
     let keys: Vec<u32> = [
-        'j', 'j', 'j', 'k', 'k', 'm', 'm', 'r', 'r', 'r', 'u', 'u', 'p', 'D', '?', 'q', '@', 'd', '/', 'x', 'n', 'e', 'a', 'S', 'S', 'l', 'l', 'h', ' ', ' ', 'c', 'w', '[', ']', '/', '/', '\'', '"', 'L'
+        'j', 'j', 'j', 'k', 'k', 'm', 'm', 'r', 'r', 'r', 'u', 'u', 'p', 'D', '?', 'q', '@', 'd', '/', 'x', 'n', 'e', 'a', 'S', 'S', 'l', 'l', 'h', ' ', ' ', 'g', 'g', 'b', 'b', 'B', 'B', 'c', 'w', '[', ']', '/', '/', '\'', '"', 'L'
         terminal.KEY_ENTER, terminal.KEY_ENTER, terminal.KEY_ENTER, terminal.KEY_ENTER, terminal.KEY_ENTER, terminal.KEY_ENTER
         terminal.KEY_ESCAPE, terminal.KEY_ESCAPE, terminal.KEY_TAB, terminal.KEY_TAB, terminal.KEY_DOWN, terminal.KEY_UP
         terminal.KEY_PAGE_DOWN, terminal.KEY_PAGE_UP, terminal.KEY_HOME, terminal.KEY_END
@@ -1533,7 +1603,16 @@ priv fn mt_random_key(mut w: World, mut s: State) {
         let useful: Vec<u32> = ['j', 'k', 'k', 'k', 'p', terminal.KEY_ENTER, terminal.KEY_ENTER, terminal.KEY_ENTER, terminal.KEY_ENTER]
         return mt_press(mut w, mut s, useful[mt_pick_below(mut w, useful.len())], 0, terminal.KEY_PRESS, false)
     }
-    if s.mode is .Review { review: Review { menu: .Some(_), .. } } && mt_chance(mut w, 20) { return mt_press(mut w, mut s, terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, false) }
+    if s.mode is .Pick { pick: Pick { kind: .Menu, .. } } | .Naming { .. } && mt_chance(mut w, 40) {
+        let useful: Vec<u32> = ['p', 'n', 'f', 's', 's', 's', 'r', 'j', 'j', 'j', terminal.KEY_ENTER, terminal.KEY_ENTER, terminal.KEY_ESCAPE]
+        return mt_press(mut w, mut s, useful[mt_pick_below(mut w, useful.len())], 0, terminal.KEY_PRESS, false)
+    }
+    if s.mode is .Review { review: Review { action: .BookmarkDelete { .. }, .. } } && mt_chance(mut w, 40) { return mt_press(mut w, mut s, 'r', 0, terminal.KEY_PRESS, false) }
+    if s.mode is .SetBookmark { .. } && mt_chance(mut w, 60) {
+        let useful: Vec<u32> = ['q', terminal.KEY_TAB, terminal.KEY_ENTER, terminal.KEY_ENTER, terminal.KEY_ESCAPE]
+        return mt_press(mut w, mut s, useful[mt_pick_below(mut w, useful.len())], 0, terminal.KEY_PRESS, false)
+    }
+    if s.mode is .Review { .. } && !s.trail.is_empty() && mt_chance(mut w, 20) { return mt_press(mut w, mut s, terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, false) }
     if s.mode is .Search | .Revset | .Destinations { .. } && mt_chance(mut w, 50) {
         return mt_press(mut w, mut s, if mt_chance(mut w, 50) { terminal.KEY_ENTER } else { terminal.KEY_ESCAPE }, 0, terminal.KEY_PRESS, false)
     }
@@ -1583,17 +1662,67 @@ priv fn mt_fill_form(mut w: World, mut s: State) {
 /// Starts an entry that is reviewed from the menu, which chance alone would seldom do.
 priv fn mt_use_menu(mut w: World, mut s: State) {
     mt_press(mut w, mut s, ' ', 0, terminal.KEY_PRESS, false)
-    let entries: [u64; 3] = [3, 9, 14]
+    let entries: [u64; 3] = [3, 9, 18]
     let entry = entries[mt_pick_below(mut w, 3)]
-    for _ in 0..12 {
+    for _ in 0..16 {
         if !(s.mode is .Pick { .. }) || s.picker.selection() == .Some(entry) { break }
         mt_press(mut w, mut s, 'j', 0, terminal.KEY_PRESS, false)
     }
     if s.mode is .Pick { .. } { mt_press(mut w, mut s, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, false) }
 }
 
+/// Goes a good part of the way through a sync, whose steps chance alone would seldom take in a row.
+priv fn mt_use_sync(mut w: World, mut s: State) {
+    mt_press(mut w, mut s, 'g', 0, terminal.KEY_PRESS, false)
+    mt_answer_all(mut w, mut s)
+    if s.mode is .Pick { pick: Pick { kind: .Menu, .. } } { mt_press(mut w, mut s, 's', 0, terminal.KEY_PRESS, false) }
+    mt_answer_all(mut w, mut s)
+    mt_end_write(mut w, mut s)
+    mt_answer_all(mut w, mut s)
+}
+
+/// Sets a bookmark on the selected change, or goes to one in the browser and starts moving, renaming or deleting it.
+priv fn mt_use_bookmarks(mut w: World, mut s: State) {
+    if mt_chance(mut w, 40) {
+        mt_press(mut w, mut s, 'B', 0, terminal.KEY_PRESS, false)
+        mt_press(mut w, mut s, if mt_chance(mut w, 50) { 'q' } else { terminal.KEY_TAB }, 0, terminal.KEY_PRESS, false)
+        w.now += SECOND
+        mt_press(mut w, mut s, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, false)
+        return mt_answer_all(mut w, mut s)
+    }
+    mt_press(mut w, mut s, 'b', 0, terminal.KEY_PRESS, false)
+    mt_answer_all(mut w, mut s)
+    for down in [1 + mt_pick_below(mut w, 3), mt_pick_below(mut w, 4), mt_pick_below(mut w, 4)] {
+        for _ in 0..down { mt_press(mut w, mut s, 'j', 0, terminal.KEY_PRESS, false) }
+        if s.is_browsing() || s.is_busy { return }
+        // Deleting and moving are two entries of many.
+        let is_move = mt_chance(mut w, 35)
+        let wanted = s.menu.acts.find_index({ a => if is_move { a is .AskTarget { .. } } else { a is .Confirm { action: .BookmarkDelete { .. } } } })
+        if wanted is .Some(at) && mt_chance(mut w, 70) { s.picker.select(at) }
+        w.now += SECOND
+        mt_press(mut w, mut s, terminal.KEY_ENTER, 0, terminal.KEY_PRESS, false)
+        mt_answer_all(mut w, mut s)
+        if s.mode is .Destinations { .. } { w.moves += 1 }
+        if s.mode is .Review { review: Review { action: .BookmarkDelete { .. }, .. } } { mt_press(mut w, mut s, 'r', 0, terminal.KEY_PRESS, false) }
+        if s.is_browsing() || s.is_busy || s.mode is .Review { .. } { return }
+    }
+}
+
+priv fn mt_answer_all(mut w: World, mut s: State) {
+    for _ in 0..6 {
+        if w.jobs.is_empty() { return }
+        mt_answer_job(mut w, mut s)
+    }
+}
+
 priv fn mt_step(mut w: World, mut s: State) {
     if s.is_browsing() && !s.is_busy && s.help.is_none() && mt_chance(mut w, 3) { return mt_use_menu(mut w, mut s) }
+    if s.is_browsing() && !s.is_busy && s.help.is_none() && mt_chance(mut w, 3) { return mt_use_sync(mut w, mut s) }
+    if s.is_browsing() && !s.is_busy && s.help.is_none() && mt_chance(mut w, 6) { return mt_use_bookmarks(mut w, mut s) }
+    if s.is_browsing() && !s.is_busy && s.help.is_none() && mt_chance(mut w, 1) {
+        mt_press(mut w, mut s, if mt_chance(mut w, 50) { '[' } else { ']' }, 0, terminal.KEY_PRESS, false)
+        return mt_answer_all(mut w, mut s)
+    }
     if s.mode is .Form { .. } && mt_chance(mut w, 12) { return mt_fill_form(mut w, mut s) }
     let gaps: [u64; 8] = [1, 1, 30, 100, 310, 510, 600, 2100]
     w.now += gaps[mt_pick_below(mut w, 8)] * MT_MS
@@ -1660,7 +1789,8 @@ priv fn mt_settle(mut w: World, mut s: State) {
         mt_expect(mut w, left > 0, "the work ends")
         mt_expect(mut w, !s.is_busy && !s.is_checking, "nothing is under way once all is answered")
         if round < 7 {
-            w.now += MT_MS
+            // Right after a stopped fetch or push Esc does nothing.
+            w.now += SECOND
             mt_press(mut w, mut s, terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS, false)
         }
     }
@@ -1670,7 +1800,8 @@ priv fn mt_settle(mut w: World, mut s: State) {
 priv const MT_STEPS: u64 = 6400
 
 priv fn mt_has_seen_all(w: World) -> bool {
-    w.reviews > 10 && w.good_writes > 0 && w.bad_writes > 0 && w.now_writes > 0 && w.saves > 0 && w.form_writes > 0 && w.reveals > 0 && w.menu_returns > 0
+    w.reviews > 10 && w.good_writes > 0 && w.bad_writes > 0 && w.now_writes > 0 && w.saves > 0 && w.form_writes > 0 && w.reveals > 0 && w.menu_returns > 0 && w.network_writes > 0 && w.synced > 0
+        && w.created > 0 && w.moves > 0 && w.remote_deletions > 0
 }
 
 test "modes: random input and answers never break a rule" (seed: u64) {
@@ -1680,7 +1811,7 @@ test "modes: random input and answers never break a rule" (seed: u64) {
     s.start()
     mt_watch(mut w, mut s)
     // A run that missed something goes on until it has seen all of it.
-    while w.step < MT_STEPS || !mt_has_seen_all(w) && w.step < 4 * MT_STEPS {
+    while w.step < MT_STEPS || !mt_has_seen_all(w) && w.step < 10 * MT_STEPS {
         w.step += 1
         mt_step(mut w, mut s)
         if w.step % 500 == 0 { mt_settle(mut w, mut s) }

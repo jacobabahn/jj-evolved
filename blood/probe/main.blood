@@ -103,6 +103,10 @@ priv struct Symbols { tags: Vec<str>, aliases: Vec<ShownAlias> }
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
+priv struct KeptResult { error: str, kept_edit: str }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
 priv struct Done { ok: bool, report: str, kept_edit: Option<str> }
 
 @derive(std.Json)
@@ -255,6 +259,7 @@ priv fn answer(
                 .Refused { message } => fail jjevolved.model.JjError { message: message.clone() }
                 .Failed { message } => fail jjevolved.model.JjError { message: message.clone() }
                 .Unknown { message } => return std.json.encode<UnknownResult>(UnknownResult { error: message.clone(), unknown: true })
+                .KeptEdit { message, kept_edit } => return std.json.encode<KeptResult>(KeptResult { error: message.clone(), kept_edit: kept_edit.clone() })
             }
         }
         return std.json.encode<Done>(Done { ok: true, report: done.report.clone(), kept_edit: done.kept_edit.clone() })

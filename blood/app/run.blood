@@ -376,6 +376,7 @@ priv fn history_task(root: str, helper: jjevolved.repository.Helper, tasks: Task
             .Symbols => 0
             .Status { request } => request
             .Navigate { request, .. } => request
+            .Menu { request, .. } => request
             .Form { .. } => 0
         }
         let reply: Reply = try { answer(root, helper, job)? } catch {
@@ -438,6 +439,7 @@ priv fn answer(root: str, helper: jjevolved.repository.Helper, job: Job) -> Repl
             .Navigated { request, targets, included }
         }
         .Files { request, revision } => .Filed { request, revision: revision.clone(), files: helper.files(revision.commit_id)? }
+        .Menu { request, what } => .MenuAnswered { request, act: answer_menu(root, helper, what)? }
         .Form { form, ask } => answer_form(helper, form, ask)
         .Diff { .. } => fail jjevolved.model.JjError { message: "A diff isn't a history job." }
     }
@@ -489,7 +491,7 @@ priv fn write_task(root: str, tasks: Tasks, waker: terminal.Waker) needs { std.s
 /// Reads the newest diff asked for, and skips the older ones still waiting.
 priv fn diff_task(helper: jjevolved.repository.Helper, tasks: Tasks, waker: terminal.Waker) needs { std.sys.Process, std.sys.Env, terminal.TermWakeSys } {
     while (try tasks.diffs.recv()).ok() is .Some(job) {
-        let .Diff { request, revision, path, is_plain } = job else { continue }
+        let .Diff { request, revision, path, style } = job else { continue }
         if tasks.newest.load(.Acquire) != request { continue }
         let _ = tasks.reading.fetch_add(1, .AcqRel)
         let began = std.perf.now_ns()
@@ -498,7 +500,11 @@ priv fn diff_task(helper: jjevolved.repository.Helper, tasks: Tasks, waker: term
             let text = helper.diff_files(revision.commit_id, paths, { =>
                 tasks.is_quitting.load(.Acquire) || tasks.newest.load(.Acquire) != request && std.perf.now_ns() - began >= STALE_NS
             })?
-            .Diffed { request, commit_id: revision.commit_id.clone(), diff: if is_plain { jjevolved.preview.parse("${revision.description}\n\n$text") } else { diff_of(revision, path, move text) } }
+            .Diffed { request, commit_id: revision.commit_id.clone(), diff: match style {
+                .Main => diff_of(revision, path, move text)
+                .Related => jjevolved.preview.parse("${revision.description}\n\n$text")
+                .Destination => jjevolved.preview.parse(move text)
+            } }
         } catch { jjevolved.model.JjError { message } => .DiffFailed { request, message } }
         let _ = tasks.reading.fetch_sub(1, .AcqRel)
         let _ = tasks.inbox.send(move reply)

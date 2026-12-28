@@ -451,7 +451,13 @@ priv fn Scan.header_line(mut s: Scan, b: [u8], start: u64, end: u64) {
     if len >= 4 && std.bytes.eq(b[start..start + 4], b"+++ ") {
         let vs = start + 4
         let ve = strip_tab(b, vs, end)
-        if ve - vs == 9 && std.bytes.eq(b[vs..ve], b"/dev/null") {
+        if ve - vs >= 4 && std.bytes.eq(b[vs..vs + 3], b"\"b/") {
+            // Quoted for a control character in it. Its end, which tells the language, is as good as unquoted.
+            s.has_plus = true
+            s.plus_null = false
+            s.plus_start = vs + 3
+            s.plus_end = ve - 1
+        } else if ve - vs == 9 && std.bytes.eq(b[vs..ve], b"/dev/null") {
             s.plus_null = true
             s.has_plus = false
         } else if ve - vs >= 2 && b[vs] == 'b' && b[vs + 1] == '/' {
@@ -465,7 +471,11 @@ priv fn Scan.header_line(mut s: Scan, b: [u8], start: u64, end: u64) {
     if len >= 4 && std.bytes.eq(b[start..start + 4], b"--- ") {
         let vs = start + 4
         let ve = strip_tab(b, vs, end)
-        if ve - vs >= 2 && b[vs] == 'a' && b[vs + 1] == '/' {
+        if ve - vs >= 4 && std.bytes.eq(b[vs..vs + 3], b"\"a/") {
+            s.has_minus = true
+            s.minus_start = vs + 3
+            s.minus_end = ve - 1
+        } else if ve - vs >= 2 && b[vs] == 'a' && b[vs + 1] == '/' {
             s.has_minus = true
             s.minus_start = vs + 2
             s.minus_end = ve

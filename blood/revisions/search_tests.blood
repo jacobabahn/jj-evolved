@@ -12,6 +12,16 @@ fn batch_bookmark(name: str, remote: str, target: str) -> jjevolved.model.Bookma
     jjevolved.model.Bookmark { name: name.clone(), remote: remote.clone(), targets, has_conflict: false, is_tracked: false }
 }
 
+test "no suggestions uses the text colour" {
+    let c = Completions.new("zzzzq", [])
+    let theme = jjevolved.ui.Theme.terminal()
+    let app = tui.TestApp.new<u64>(30, 5)
+    app.rt.set_theme(theme.to_tui(.Truecolor))
+    let _ = app.draw { mut v => c.draw(mut v, theme, 30) }
+    assert app.row(0) == "No suggestions"
+    assert terminal.cell_style(app.rt.grid, 0, 0).fg.eq(theme.text.to_term())
+}
+
 test "a search matches text, IDs and bookmarks, in the graph's order" {
     let a = batch_revision("aaa1", "kkkk", "Fix the Parser")
     let b = batch_revision("bbb2", "llll", "parser tests")

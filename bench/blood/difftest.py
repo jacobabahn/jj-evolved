@@ -37,13 +37,15 @@ Differences that are allowed, each only where it is expected:
   - the port calls a squash failed when jj had nothing to move, which is when the same command adds no operation to the third copy.
   - jj's refusal of an abandon or undo comes when the port prepares it, and when the original applies it.
   - a conflicted file in which only the names behind the conflict markers change may be in the port's list or not, as it may be in jj's own diff.
-  - in a summary, the port trims a description after taking control characters out, the original before.
+  - in a summary, the port names a revision by the first line of its description and counts the rest, trimmed after taking control characters out. It marks
+    every line of a description under review and the later lines of a command, and quotes odd file names. See summary_labels() and as_shown().
   - The original rejects ambiguous change IDs. The port can act on one exact visible version, checked against plain jj.
   - Every warning fails a local comparison. Count each even if the resulting operation and files agree.
     User descriptions, paths and diff bodies are never a place to strip a marker or a revision guard.
   - jj stops counting at 10 how far a bookmark is ahead or behind, the helper doesn't, whichever program uses it.
   - a description that imitates jj's announcement of a preview misleads the original (not the port), so its trees are then not compared.
-  - a control character in a path is spelled \\x09 by one and \\t by the other, and the port's summary quotes such a path.
+  - a control character in a path is spelled \\x09 by one and \\t by the other, and the port's summaries and diffs quote such a path.
+  - the port's list may name a conflicted file that reads the same before and after, if jj has another conflict for it.
 At the end all three are read through jj and through Git's objects, and a last `jj status` must find nothing to do.
 """
 import argparse, collections, hashlib, json, multiprocessing, os, random, re, select, shutil, signal, subprocess, sys, time, tomllib
@@ -194,6 +196,9 @@ class Normal:
         return v
 
     def command(self, args):
+        if "--at-op" in args[:-1]:  # a command from outside, on an operation of this copy
+            i = args.index("--at-op") + 1
+            args = [*args[:i], self.text(args[i]), *args[i + 1:]]
         if args[:2] == ["op", "revert"] and len(args) > 2:
             return [*args[:2], self.text(args[2]), *args[3:]]
         return args
@@ -286,7 +291,7 @@ class Copy:
     port, kept = True, None  # writes a message as the port does
 
     def __init__(self, top, spec):
-        self.top, self.spec, self.ops, self.graphs, self.spelled, self.odd = Path(top), spec, {}, {}, {}, {}
+        self.top, self.spec, self.ops, self.graphs, self.spelled = Path(top), spec, {}, {}, {}
         self.recorded = {}  # raw jj argument strings, outside the normalised comparison
         self.cwd = genrepo.workdir(spec, top)
         self.repo = self.top / spec["name"]
@@ -325,12 +330,12 @@ class Copy:
                 # The read that triggered an automatic operation can contain a multiline template.
                 # Only its complete, recorded args may differ. Never consume any of the following diff.
                 if args:
-                    self.spelled[raw] = visible_text(args), "<ANY>"
+                    self.spelled[raw] = self.as_shown(visible_text(args)), "<ANY>"
                 args = ""
             elif args.startswith(("jj --no-pager '--color=never' ", "jj --no-pager --color=never ")):
                 shown, argv = recorded_args(args, self.port, self.kept)
                 args = json.dumps([*argv[:3], *self.normal.command(argv[3:])])
-                self.spelled[raw] = shown, args
+                self.spelled[raw] = self.as_shown(shown), args
             else:
                 args = self.normal.text(args)
             rest = [(n, v.hex() if isinstance(v, bytes) else v) for n, v in fields if n not in (1, 2, 3)]
@@ -339,6 +344,10 @@ class Copy:
                         metadata=other, attributes=attributes, rest=rest)
             self.ops[raw] = {**body, "raw_parents": parents, "workspace": m.get(8, b"").decode(), "id": hashlib.sha512(json.dumps(body, sort_keys=True).encode()).hexdigest()}
         return self.ops[raw]
+
+    def as_shown(self, args):
+        """A recorded command in an undo's summary. The port marks its later lines and shortens operation IDs."""
+        return OPERATION.sub(lambda m: m[0][:12], marked(args)[2:]) if self.port else args
 
     def check_recorded(self, previous, writes):
         """A failed or no-op write may leave no operation. Any operation it creates must record that exact invocation."""
@@ -388,10 +397,6 @@ class Copy:
                                      "'[' ++ " + " ++ ',' ++ ".join(f"json({f})" for f in fields) + " ++ ']\n'")
             if code:
                 raise Fail("repo", f"jj cannot read the repository at {op[:12]}: {err}")
-            for c in rows(out):
-                raw, cleaned = (visible_text(js_trim(c[3])), js_trim(visible_text(c[3])))
-                if raw != cleaned:
-                    self.odd[f"{c[0][:12]} {raw}" if js_trim(c[3]) else c[0][:12] + " (no description)"] = f"{c[0][:12]} {cleaned or '(no description)'}"
             names = "id change prefix desc parents conflict divergent immutable wc root author email authored committed bookmarks tags spaces".split()
             self.graphs[op] = {c["id"]: c for c in (dict(zip(names, c)) for c in rows(out))}
         return self.graphs[op]
@@ -925,6 +930,37 @@ def visible_text(s):
     return re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", "", s)
 
 
+def plain_title(desc):
+    """How the original names a revision: its whole description."""
+    return visible_text(js_trim(desc) or "(no description)")
+
+
+def port_title(desc):
+    """How the port does: the first line, and how many more there are."""
+    first, *more = js_trim(visible_text(desc)).split("\n")
+    return (js_trim(first) or "(no description)") + (f" (+{len(more)} more line{'s' * (len(more) != 1)})" if more else "")
+
+
+def marked(text):
+    return "\n".join("> " + line if line else ">" for line in text.split("\n"))
+
+
+def port_body(desc):
+    """A description under review in the port, every line marked."""
+    text = js_trim("." + desc)[1:]
+    return visible_text(marked(text)) if js_trim(desc) else "(no description)"
+
+
+ODD_NAMES = [p for p in genrepo.TEXT if re.search(r"[\x00-\x1f\x7f-\x9f]", p)]
+ODD_HEADER = re.compile(r"(?m)^(diff --git |--- |\+\+\+ |(?:rename|copy) (?:from|to) |Binary files )([^\n]*(?:" + "|".join(map(re.escape, ODD_NAMES)) + r")[^\n]*)$")
+
+
+def quoted_names(diff):
+    """A Git diff as jj prints it, with the generated odd names quoted where they stand in a file's header."""
+    name = re.compile(r"(?:(?<= )|\A)(?:[ab]/)?(?:moved/\d+-)?(?:" + "|".join(map(re.escape, ODD_NAMES)) + r")(?= |\Z)")
+    return ODD_HEADER.sub(lambda m: m[1] + name.sub(lambda n: shown_path(n[0]), m[2]), diff)
+
+
 def first_difference(a, b, path=""):
     if type(a) is not type(b):
         return f"{path}: {short(a)} != {short(b)}"
@@ -1003,35 +1039,61 @@ class Case:
             failures.append((check, f"{self.did[-1] if self.did else 'start'}: {why}"))
 
     def summary_labels(self, req, text, port):
-        """Reconcile label trimming and path display at their structural positions only."""
+        """Turn the original's summary into the port's: the port shows a revision by the first line of its description, marks every line
+        of a description under review, and quotes odd file names. Only at the places where those stand; the rest must be equal."""
         kind = req.get("kind")
-        if kind not in LOCAL_WRITES:
-            return text
-        if kind in ("abandon", "rebase"):
-            if not port:
-                for told, meant in self.t.odd.items():
-                    label = r"(?m)^((?:Abandon |Rebase |Onto |Target: insert (?:before|after) |After  |Before |● )?[k-z]{8,} / )"
-                    text = re.sub(label + re.escape(told) + r"(?=\n|\Z)", lambda m: m[1] + meant, text)
-            return text
+        if port or kind not in LOCAL_WRITES:
+            return text if port else quoted_names(text)
+
+        self.t.graph(self.t.chain()[0])
+        seen = {oid: row for graph in self.t.graphs.values() for oid, row in graph.items()}  # also those of an outside change
 
         def label(oid, blood):
-            row = self.held[oid]
-            desc = row["desc"]
-            title = js_trim(visible_text(desc)) if blood else js_trim(desc)
+            row = seen[oid]
             change = row["change"][:max(8, len(row["prefix"]))]
-            return f"{change} / {oid[:12]} " + visible_text(title or "(no description)")
+            return f"{change} / {oid[:12]} " + (port_title if blood else plain_title)(row["desc"])
+
+        if kind in ("abandon", "rebase"):
+            for oid, row in seen.items():
+                was, now = plain_title(row["desc"]), port_title(row["desc"])
+                if was != now:
+                    start = r"(?m)^((?:Abandon |Rebase |Onto |Target: insert (?:before|after) |After  |Before |[●↳] )?[k-z]{8,} / " + oid[:12] + " )"
+                    text = re.sub(start + re.escape(was) + r"(?=\n|\Z)", lambda m: m[1] + now, text)
+            return text
 
         def header(blood):
             start = {"new": "Create an empty child of ", "edit": "Make this change the working copy:\n",
                      "describe": "Describe ", "squash": "Squash from "}[kind]
             start += label(req["revision"], blood)
+            if kind == "describe":
+                start += "\n\n" + (port_body if blood else visible_text)(req["description"])
             if kind == "squash":
                 names = ", ".join(map(shown_path if blood else visible_text, req["files"])) or "all"
+                message = req.get("description")
+                if message is None:
+                    message = seen[req["destination"]]["desc"]
                 start += "\nInto " + label(req["destination"], blood) + "\nFiles: " + names + "\n"
+                start += "The source is abandoned if emptied.\nDestination description:\n" + (port_body if blood else visible_text)(message)
             return start
 
-        was = header(port)
-        return header(False) + text[len(was):] if text.startswith(was) else text
+        was = header(False)
+        return header(True) + quoted_names(text[len(was):]) if text.startswith(was) else text
+
+    def port_status(self, text):
+        """What jj status prints, as the port shows it: files with a control character in their names have a list of their own."""
+        odd = lambda p: re.search(r"[\x00-\x1f\x7f-\x9f]", p)
+        now = ["--ignore-working-copy", "--at-op", self.t.chain()[0]]
+        files = [f for f in rows(self.t.jj(*now, "diff", "-r", "@", "-T", "'[' ++ json(status) ++ ',' ++ json(source.path()) ++ ',' ++ json(path) ++ ']\n'")[1]) if odd(f[1]) or odd(f[2])]
+        conflicts = [p for p in json.loads(self.t.jj(*now, "log", "--no-graph", "-r", "@", "-T", "json(self.conflicted_files().map(|f| f.path()))")[1]) if odd(p)]
+        if not files and not conflicts:
+            return text
+        listed = [f"{dict(added='A', removed='D', renamed='R', copied='C').get(k, 'M')} " + (f"{shown_path(old)} => " if old != p else "") + shown_path(p) for k, old, p in files]
+        listed += [shown_path(p) + "    conflict" for p in conflicts]
+        names = "|".join(re.escape(p) for p in {*(n for f in files for n in f[1:] if odd(n)), *conflicts})
+        text = re.sub(rf"(?m)^(?:[AMDRC] [^\n]*(?:{names})[^\n]*|(?:{names}) +\d+-sided conflict[^\n]*)\n", "", text)
+        text = re.sub(r"(?m)^Working copy changes:\n(?![AMDRC] )", "", text)
+        self.stats["statuses with odd names"] += 1
+        return text.rstrip() + "\n\nFiles with line breaks or other control characters in their names:\n" + "\n".join(listed) + "\n"
 
     def check_display(self, side, req, reply, original):
         """Check raw visible fields before reply comparison. Metadata can differ; user text cannot."""
@@ -1042,7 +1104,7 @@ class Case:
             other = original.get(field, "")
             if field == "summary" and req.get("kind") in ("describe", "squash"):
                 message = req.get("description") or ""
-                if genrepo.GUARD_LITERAL in message and message not in text:
+                if genrepo.GUARD_LITERAL in message and port_body(message) not in text:
                     self.fail("review", f"{side.name}: changed literal description {message!r}")
                 if genrepo.GUARD_LITERAL in req.get("files", []) and "\nFiles: " + genrepo.GUARD_LITERAL + "\n" not in text:
                     self.fail("review", f"{side.name}: changed literal path")
@@ -1124,10 +1186,13 @@ class Case:
                     x["args"] = unguard(x["args"])
                     self.stats["guarded operands prepared"] += len(revision_positions(x["args"]))
                 x["args"] = one_form(x["args"], s.port, s.kept)
-            if "summary" in x:
-                x["summary"] = self.summary_labels(req, x["summary"], s.port)
         self.replies = replies
         expected = truth()
+        for s, x in zip(self.sides, replies):
+            if "summary" in x:
+                x["summary"] = self.summary_labels(req, x["summary"], s.port)
+            elif "text" in x and not s.port:
+                x["text"] = self.port_status(x["text"]) if req["op"] == "status" else quoted_names(x["text"])
         apart = {i: due for i, s in enumerate(self.sides) if own and s not in skip and (due := own(s))}
         for s, variant in variants.items():
             if "ok" in replies[self.sides.index(s)] and expected is None:
@@ -1801,6 +1866,15 @@ class Case:
             if not {("reverted", "b.txt"), ("restored", "run.sh")} <= set(listed) or ("deleted", "a.txt") in listed:
                 self.fail("listed", "2065: retained a.txt, reverted b.txt and restored run.sh required")
 
+    def sides_only(self, path, before, after):
+        """Prove that jj has another conflict for a file that reads the same."""
+        if before != after:
+            return False
+        records = [self.t.jj("--ignore-working-copy", "--at-op", op, "debug", "tree", "-r", "@", literal(path)) for op in (self.prepared, self.t.chain()[0])]
+        same = not any(code for code, _, _ in records) and all(": Ok(Conflicted([" in out for _, out, _ in records) and records[0][1] != records[1][1]
+        self.stats["conflicts with other sides that read the same"] += same
+        return same
+
     def labels_only(self, path, before, after):
         """Prove a label-only difference using both the file and jj's conflict records."""
         if before == after or before[0] == "120000" or unlabelled(before) != unlabelled(after):
@@ -1830,6 +1904,8 @@ class Case:
             self.stats["conflicted files with nothing new but the labels on their markers"] += len(only_labels)
             # jj does list some of these, when the conflict's sides changed too; the file's bytes changed, so naming it is right as well
             labels = {("reverted", shown_path(p)) for p in only_labels}
+            # It also lists a conflict whose sides changed although the file reads the same. That names a file too many, never one too few.
+            labels |= {x for x in self.listed[i] if x not in true for p in before.keys() & after.keys() if x == ("reverted", shown_path(p)) and self.sides_only(p, before[p], after[p])}
             if [x for x in self.listed[i] if x not in labels] != true or len(set(self.listed[i])) != len(self.listed[i]):
                 told, true = set(self.listed[i]) - labels, set(true)
                 self.fail("listed", f"{s.name}: not named: {short(sorted(true - told))}, named wrongly: {short(sorted(told - true))}")
@@ -1875,7 +1951,7 @@ class Case:
             elif op.startswith("diff"):
                 files = [f[2] for f in self.changed(commit)] if op != "diff" else []
                 files = [f for f in files if r.random() < .6] or files[:1]
-                self.read("diff", ["diff", "-r", commit, "--git", "--", *map(literal, files)], wrap("text"), revision=commit, files=files)
+                self.read("diff", ["diff", "-r", commit, "--git", "--", *map(literal, files)], lambda out, s: {"text": quoted_names(visible_text(out))}, revision=commit, files=files)
             elif op == "revisions":
                 revset = r.choice(["all()", "@", "parents(@)", f"children({commit})", f"parents({commit})", "wip", "f(all())", "bookmarks()", "none()", "nobody", "x ||", "@ |", "tags()", "conflicts()"])
                 self.read(op, ["log", "--no-graph", "-r", revset, "-T", "commit_id ++ '\n'"], lambda out, s: {"commitIds": out.split()}, revset=revset)
@@ -1887,7 +1963,7 @@ class Case:
                     return {"tags": rows(out), "aliases": [{"name": k, "definition": v} for k, v in aliases.items() if not k.startswith("builtin_")]}
                 self.read(op, ["tag", "list", "-T", "json(name) ++ '\n'"], symbols)
             elif op == "status":
-                self.read(op, ["status"], wrap("text"), snapshots=True)
+                self.read(op, ["status"], lambda out, s: {"text": self.port_status(visible_text(out))}, snapshots=True)
             else:
                 many = [f"all() ~ {i}" for i in range(60)]
                 kind, make = r.choice([("missing", None), ("other repository", lambda root: {"repositories": {"/elsewhere": ["mine()"]}}), ("kept", lambda root: {"repositories": {"/x": ["a"], root: ["@", "ünï | 'q'", "a\tb"]}, "more": 1}),

@@ -102,7 +102,7 @@ priv fn files_shortcuts(s: State, files: Files) -> Vec<jjevolved.ui.ShortcutLine
         ]
     }
     let bottom: Vec<jjevolved.ui.Shortcut> = [
-        draw_shortcut("Esc/h/l", if s.graph.files.filter().is_empty() { "collapse" } else { "clear filter" }), draw_shortcut("Space", "select"), draw_shortcut("S", "squash")
+        draw_shortcut("Esc/h/l", if s.graph.files.filter().is_empty() { "collapse" } else { "clear filter" }), draw_shortcut("Space", "select")
     ]
     if !s.graph.files.marked().is_empty() { bottom.push(draw_shortcut("c", "clear")) }
     [
@@ -137,10 +137,15 @@ priv fn mode_shortcut_lines(s: State) -> Vec<jjevolved.ui.ShortcutLine> {
         .Browse => {}
         .Files { files } => return files_shortcuts(s, files)
         .Pick { pick } => {
+            let close: str = if s.trail.is_empty() { "close" } else { "back" }
+            if pick.kind is .Menu && !s.menu.notice.is_empty() {
+                out.push(jjevolved.ui.ShortcutLine { left: [draw_shortcut("Enter", "dismiss")], right: [draw_shortcut("Esc", close)] })
+                return out
+            }
             let left: Vec<jjevolved.ui.Shortcut> = [draw_shortcut(if pick.is_filtering { "^N/^P" } else { "j/k" }, "choose"), draw_shortcut("Enter", "select")]
             if pick.kind is .Actions && !pick.is_filtering { left.push(draw_shortcut("/", "filter")) }
             if pick.kind is .Revisions { .. } { left.push(draw_shortcut("PgDn/PgUp", "scroll preview")) }
-            out.push(jjevolved.ui.ShortcutLine { left, right: [draw_shortcut("Esc", if pick.is_filtering { "clear" } else { "close" })] })
+            out.push(jjevolved.ui.ShortcutLine { left, right: [draw_shortcut("Esc", if pick.is_filtering { "clear" } else { close })] })
             return out
         }
         .Search => {
@@ -155,13 +160,24 @@ priv fn mode_shortcut_lines(s: State) -> Vec<jjevolved.ui.ShortcutLine> {
         }
         .Destinations { list } => {
             let left: Vec<jjevolved.ui.Shortcut> = [draw_shortcut(if list.is_typing { "^N/^P" } else { "j/k" }, "choose"), draw_shortcut("Enter", "select")]
-            if !list.is_typing { left.push(draw_shortcut("/", "search all destinations")) }
-            out.push(jjevolved.ui.ShortcutLine { left, right: [draw_shortcut("Esc", if list.is_typing { "clear" } else { "close" })] })
+            if !list.is_typing {
+                left.push(draw_shortcut("/", "search all destinations"))
+                left.push(draw_shortcut("PgDn/PgUp", "scroll preview"))
+            }
+            out.push(jjevolved.ui.ShortcutLine { left, right: [draw_shortcut("Esc", if list.is_typing { "clear" } else { "back" })] })
             return out
         }
-        .Describe { describe } => {
+        .SetBookmark { .. } => {
+            out.push(jjevolved.ui.ShortcutLine { left: [draw_shortcut("Enter", "set"), draw_shortcut("Tab/Shift-Tab", "complete")], right: [draw_shortcut("Esc", "cancel")] })
+            return out
+        }
+        .Naming { .. } => {
+            out.push(jjevolved.ui.ShortcutLine { left: [draw_shortcut("Enter", "apply")], right: [draw_shortcut("Esc", if s.trail.is_empty() { "cancel" } else { "back" })] })
+            return out
+        }
+        .Describe { .. } => {
             out.push(jjevolved.ui.ShortcutLine {
-                left: [draw_shortcut("^S", "save"), draw_shortcut("Enter", "newline")], right: [draw_shortcut("Esc", if describe.menu.is_some() { "back" } else { "cancel" })]
+                left: [draw_shortcut("^S", "save"), draw_shortcut("Enter", "newline")], right: [draw_shortcut("Esc", if !s.trail.is_empty() { "back" } else { "cancel" })]
             })
             return out
         }
@@ -174,9 +190,13 @@ priv fn mode_shortcut_lines(s: State) -> Vec<jjevolved.ui.ShortcutLine> {
             return out
         }
         .Review { review } => {
+            let left: Vec<jjevolved.ui.Shortcut> = [draw_shortcut("Enter", if s.sync.is_some() { "apply rebase" } else { "apply" })]
+            if deletion_hint(review.action) is .Some(hint) { left.push(draw_shortcut("r", hint)) }
+            left.push(draw_shortcut("p", "refresh preview"))
+            left.push(draw_shortcut("PgDn/PgUp", "scroll preview"))
             out.push(jjevolved.ui.ShortcutLine {
-                left: [draw_shortcut("Enter", "apply"), draw_shortcut("p", "refresh preview"), draw_shortcut("PgDn/PgUp", "scroll preview")]
-                right: [draw_shortcut("Esc", if review.back.is_some() { "choose destination" } else if review.menu.is_some() { "back" } else { "cancel" })]
+                left
+                right: [draw_shortcut("Esc", if review.back.is_some() { "choose destination" } else if s.sync.is_some() { "skip rebase" } else if !s.trail.is_empty() { "back" } else { "cancel" })]
             })
             return out
         }
@@ -224,12 +244,7 @@ priv fn mode_shortcut_lines(s: State) -> Vec<jjevolved.ui.ShortcutLine> {
         draw_shortcut("e", "edit"),
         draw_shortcut("r", "rebase"),
         draw_shortcut("S", "squash"),
-        draw_shortcut("l", "files"),
-        draw_shortcut("u", "undo"),
-        draw_shortcut("^R", "refresh"),
     ]
-    if s.graph.snapshot.has_more && s.revset_view.is_none() { bottom.push(draw_shortcut("^L", "load more")) }
-    if s.is_preview_shown { bottom.push(draw_shortcut("p", "hide preview")) }
     out.push(jjevolved.ui.ShortcutLine { left: top })
     out.push(jjevolved.ui.ShortcutLine { left: bottom, right })
     out
@@ -250,25 +265,30 @@ priv fn draw_status(s: State, mut v: tui.View<Msg>) {
     let cols = s.cols.to_u64()
     if is_typing {
         let placeholder: str = if is_searching { "Search active revset" } else { "Filter changed files" }
-        // The placeholder is shown whole where that leaves some of the revset.
-        let wanted = if s.field.text().is_empty() { 3 + placeholder.len() + position.len() + 2 } else { 0 }
-        let left = ui.tokens.fit(revset_text(s), if cols > wanted + 8 { std.num.min(cols / 2, cols - wanted) } else { cols / 2 }, ui.tokens.Cut.Right)
-        let used = ui.tokens.str_width_with(left, v.width_method) + 3 + position.len() + 2
-        let room = if cols > used + 8 { cols - used } else { std.num.max(1, cols.saturating_sub(3 + left.len())) }
+        // Reserve the prefix, count and at least one input column. An empty input also measures its placeholder.
+        let fixed = 3 + ui.tokens.str_width_with(position, v.width_method) + 2
+        let typed = s.field.text()
+        let input = if typed.is_empty() { placeholder.len() } else { std.num.max(1, ui.tokens.str_width_with(typed, v.width_method)) }
+        let has_count = cols > fixed
+        let available = if has_count { cols - fixed } else { std.num.max(1, cols.saturating_sub(3)) }
+        let left = ui.tokens.fit(revset_text(s), available.saturating_sub(input), ui.tokens.Cut.Right)
+        let room = available.saturating_sub(ui.tokens.str_width_with(left, v.width_method))
         v.row(width: .fixed(s.cols), height: .fixed(1), gap: 0) { mut v =>
             v.text(left, height: .fixed(1), foreground: s.theme.muted)
             v.spacer(.fixed(2), .fixed(1))
             v.text("/", width: .fixed(1), height: .fixed(1), foreground: accent)
             s.field.draw(mut v, "status-field", s.theme, room.to_u16(), 1, placeholder)
-            if cols > used + 8 { v.text("  $position", height: .fixed(1), foreground: accent) }
+            if has_count { v.text("  $position", height: .fixed(1), foreground: accent) }
         }
         return
     }
-    let shown = ui.tokens.fit("/${jjevolved.ui.clean(filter)}  $position", cols / 2, ui.tokens.Cut.Right)
-    let taken = (ui.tokens.str_width_with(shown, v.width_method) + 2).to_u16()
+    // Even an empty message has a column and its two-column margin before a kept filter.
+    let gap: u16 = if s.message.is_empty() { 5 } else { 2 }
+    let shown = ui.tokens.fit("/${jjevolved.ui.clean(filter)}  $position", cols.saturating_sub(gap.to_u64() + 1), ui.tokens.Cut.Right)
+    let taken = (ui.tokens.str_width_with(shown, v.width_method) + gap.to_u64()).to_u16()
     v.row(width: .fixed(s.cols), height: .fixed(1), gap: 0) { mut v =>
         draw_revset(s, mut v, if s.cols > taken { s.cols - taken } else { 1 })
-        v.spacer(.fixed(2), .fixed(1))
+        v.spacer(.fixed(gap), .fixed(1))
         v.text(shown, height: .fixed(1), foreground: accent)
     }
 }
@@ -284,7 +304,7 @@ priv fn draw_revset(s: State, mut v: tui.View<Msg>, width: u16) {
     let room = width.to_u64()
     let left_full = revset_text(s)
     // Those boxes show it themselves.
-    let msg_full = if s.mode is .Describe { .. } | .Pick { .. } | .Revset | .Destinations { .. } { "" } else { draw_first_line(s.message) }
+    let msg_full = if s.mode is .Describe { .. } | .Pick { .. } | .Revset | .Naming { .. } | .Destinations { .. } { "" } else { draw_first_line(s.message) }
     let lw_full = ui.tokens.str_width_with(left_full, ui.tokens.WidthMethod.Unicode)
     let mw_full = ui.tokens.str_width_with(msg_full, ui.tokens.WidthMethod.Unicode)
     let msg_cap: u64 = 0
@@ -372,6 +392,7 @@ pub fn draw(s: State, mut v: tui.View<Msg>) {
         if s.mode is .Describe { describe } { draw_describe(s, mut v, describe) }
         if s.mode is .Form { .. } { draw_form(s, mut v) }
         if s.mode is .Revset { draw_revset_prompt(s, mut v) }
+        if s.mode is .Naming { naming } { draw_naming(s, mut v, naming) }
         if s.mode is .Destinations { list } { draw_destinations(s, mut v, list) }
         if s.help is .Some(first) {
             draw_help(s, mut v, first)
@@ -456,7 +477,8 @@ test "draw names d in the footer, after describe" {
     let s = draw_test_state(150u16, 24u16)
     let app = tui.TestApp.new<Msg>(150u16, 24u16)
     let _ = app.draw { mut v => draw(s, mut v) }
-    assert app.row(23u64).starts_with("Enter describe  d diff  n new  e edit")
+    assert app.row(23u64).starts_with("Enter describe  d diff  n new  e edit  r rebase  S squash")
+    assert draw_shortcut_lines(s)[1].left.len() == 6
 }
 
 test "draw shortcuts change with preview visibility and focus" {
@@ -488,7 +510,7 @@ test "draw shortcuts change with preview visibility and focus" {
             if item.label == "hide preview" && item.keys == "p" { found_hide = true }
         }
     }
-    assert found_tab && found_hide
+    assert found_tab && !found_hide
 
     shown.focus = Pane.Preview
     let preview_lines = draw_shortcut_lines(shown)

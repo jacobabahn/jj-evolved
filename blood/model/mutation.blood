@@ -95,7 +95,9 @@ pub struct PreparedMutation {
 
 /// A mutation that was applied.
 pub struct Applied {
-    /// What a fetch or push did, ready to show. Empty for a local change.
+    /// A warning stays visible until dismissed. Never infer this from user-controlled text.
+    pub warning: bool = false
+    /// What the command did, ready to show.
     pub report: str = ""
     /// The full ID of the commit that has an edit made while a fetch ran, when that isn't in the folder now.
     pub kept_edit: Option<str> = .None
@@ -137,6 +139,19 @@ pub enum ApplyError {
     Failed { message: str }
     /// jj was started and didn't say how it ended, so the change may have been made. Refresh, and never repeat it.
     Unknown { message: str }
+    /// A fetch that failed or whose result is unknown, but that moved an edit made while it ran out of the folder. The commit with
+    /// the ID `kept_edit` has it. `message` says both.
+    KeptEdit { message: str, kept_edit: str }
+}
+
+/// What to tell the user about it.
+pub fn failure_text(e: ApplyError) -> str {
+    match e {
+        .Refused { message } => message.clone()
+        .Failed { message } => message.clone()
+        .Unknown { message } => "The result is unknown: $message"
+        .KeptEdit { message, .. } => message.clone()
+    }
 }
 
 /// The rebase's target in words, such as "onto abc" or "between abc and def".
@@ -160,8 +175,12 @@ pub fn rebase_target_name(t: RebaseTarget) -> str {
     }
 }
 
-/// A revision in a review: both IDs and the whole description.
+/// A revision in a review: both IDs and the first line of the description. More lines are only counted, because they could
+/// look like the review's own.
 pub fn label(r: Revision) -> str {
-    let description = r.description.trim()
-    "${short_change_id(r)} / ${r.commit_id[0..std.num.min(12, r.commit_id.len())]} ${if description.is_empty() { "(no description)" } else { description }}"
+    let lines = r.description.trim().split("\n")
+    let first = lines[0].trim_end()
+    let more = lines.len() - 1
+    let rest = if more == 0 { "" } else { " (+$more more line${if more == 1 { "" } else { "s" }})" }
+    "${short_change_id(r)} / ${r.commit_id[0..std.num.min(12, r.commit_id.len())]} ${if first.is_empty() { "(no description)" } else { first }}$rest"
 }

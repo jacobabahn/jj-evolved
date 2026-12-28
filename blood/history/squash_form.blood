@@ -614,7 +614,7 @@ pub fn SquashForm.draw<Msg>(f: SquashForm, mut v: tui.View<Msg>, theme: jjevolve
                 f.review.draw(mut v, theme)
             } else {
                 let text = if f.state is .Preparing { "Preparing tree comparison…" } else if f.destination.is_some() { "" } else { "Choose a destination to preview the result." }
-                form_line(mut v, ui.tokens.fit(text, f.width.to_u64(), ui.tokens.Cut.Right), theme.muted, theme.panel, f.width)
+                form_line(mut v, ui.tokens.fit(text, f.width.to_u64(), ui.tokens.Cut.Right), if f.state is .Preparing { theme.muted } else { theme.text }, theme.panel, f.width)
             }
             return
         }

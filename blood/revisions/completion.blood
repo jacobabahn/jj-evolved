@@ -54,9 +54,9 @@ priv const FUNCTIONS: [(str, str); 48] = [
 ]
 
 /// How many suggestions show at a time.
-priv const SHOWN: u64 = 4
+const SHOWN: u64 = 4
 /// The widest a suggestion's name gets.
-priv const LABEL_COLS: u64 = 36
+const LABEL_COLS: u64 = 36
 priv const HISTORY_LIMIT: u64 = 50
 
 @derive(Copy, Eq)
@@ -135,7 +135,7 @@ pub fn Completions.next(mut c: Completions, is_backwards: bool) -> Option<(str, 
 pub fn Completions.draw<Msg>(c: Completions, mut v: tui.View<Msg>, theme: jjevolved.ui.Theme, width: u16) {
     let n = c.items.len()
     if n == 0 {
-        v.text("No suggestions", width: .fixed(width), height: .fixed(1), foreground: theme.muted)
+        v.text("No suggestions", width: .fixed(width), height: .fixed(1), foreground: theme.text)
         return
     }
     let method = v.width_method
@@ -312,7 +312,7 @@ priv fn add_suggestion(
 
 /// Text that sorts names as the original does: punctuation, digits, then letters whatever their case, lower case first
 /// between equals.
-priv fn sort_key(label: str) -> str {
+fn sort_key(label: str) -> str {
     let marks = " _-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$"
     let out: str = ""
     for c: u32 in jjevolved.ui.lower(label).chars() {
