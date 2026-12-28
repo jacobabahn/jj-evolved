@@ -305,6 +305,9 @@ export class HistoryForm extends ActionOverlay {
     }
   }
 
+  /** True when Enter would apply the prepared review. */
+  get applies() { return this.mode.kind === "fields" && this.review.ready && this.fieldList()[this.controls.getSelectedIndex()] === "apply"; }
+
   /** True while keys go to text: the destination search or the squash description. */
   get typing() { return !!this.destinationSearch?.active || this.mode.kind === "description"; }
 
@@ -326,7 +329,8 @@ export class HistoryForm extends ActionOverlay {
     if (this.mode.kind === "description") {
       if (this.draft.kind === "squash" && (key.name === "return" || key.ctrl && key.name === "d")) {
         key.preventDefault();
-        this.draft.keepDescription = key.ctrl;
+        // The field opens empty on the destination's own text, so an empty one left as it was keeps that text.
+        this.draft.keepDescription = key.ctrl || this.draft.keepDescription && !this.input.value;
         this.draft.description = this.input.value;
         this.returnToFields();
         void this.updatePreview();

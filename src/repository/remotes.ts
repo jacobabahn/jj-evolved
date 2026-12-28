@@ -3,6 +3,7 @@ import { CancelledError, NETWORK_TIMEOUT_MS, run } from "./jj-process";
 import { read } from "./jj-helper";
 import { logRevisions } from "./log-snapshot";
 import { exactName, mutationArgs, newBookmarkName } from "./mutation";
+import { guardedWrite } from "./write";
 
 // jj prints a bookmark or remote name bare, or as a quoted string literal when it is not a plain symbol, such as `"é"`,
 // `"a b"` or `"my|origin"`.
@@ -239,7 +240,8 @@ async function applyDeletion(root: string, action: DeleteAction, remotes: string
  * ignores the working copy so that a snapshot of file edits cannot slip in as an operation of its own.
  */
 async function localStep(root: string, args: string[], parent: string, interrupted: string): Promise<string> {
-  await run(root, ["--ignore-working-copy", ...args]);
+  // Pinned, so a move of the same bookmark in between becomes a conflict jj reports instead of being overwritten.
+  await run(root, ["--ignore-working-copy", "--at-op", parent, ...args]);
   return await nextOperation(root, parent, interrupted);
 }
 
@@ -247,7 +249,8 @@ async function localStep(root: string, args: string[], parent: string, interrupt
 async function nextOperation(root: string, parent: string, interrupted: string): Promise<string> {
   const output = await run(root, ["--ignore-working-copy", "op", "log", "--no-graph", "--limit", "1", "-T", 'id ++ " " ++ parents.map(|p| p.id()).join(",")']);
   const [id = "", parents = ""] = output.trim().split(" ");
-  if (parents !== parent) throw new Error(interrupted);
+  // jj makes no operation when there was nothing to change, such as deleting a bookmark that is already deleted.
+  if (id !== parent && parents !== parent) throw new Error(interrupted);
   return id;
 }
 
@@ -335,7 +338,7 @@ function pushReport(verb: string, action: { remote: string; name: string }, outp
 
 /** Reads the bookmark lines `jj git fetch` prints, such as `bookmark: main@origin [updated] tracked`. */
 function fetchedBookmarks(output: string): { name: string; state: string }[] {
-  return [...output.matchAll(new RegExp(String.raw`^bookmark: ${bookmarkName}@(?:${quotedOrBare}) \[(\w+)\]`, "gm"))].map(match => ({ name: unquote(match[1] ?? ""), state: match[2] ?? "" }));
+  return [...output.matchAll(new RegExp(String.raw`^bookmark: ${bookmarkName}@(?:${quotedOrBare}) +\[(\w+)\]`, "gm"))].map(match => ({ name: unquote(match[1] ?? ""), state: match[2] ?? "" }));
 }
 
 function changedReport(fetched: string, changes: string[]): string {
@@ -407,7 +410,8 @@ export async function applyFetchAll(root: string, action: FetchAllAction, operat
     for (const remote of action.remotes) {
       // Only the first fetch is pinned to the reviewed operation; each later one builds on the operation the previous
       // fetch created, since pinning them all to the same operation would fork the operation log.
-      const pin = results.length ? [] : ["--at-op", operationId];
+      // Those skip the working copy, which the first may have left stale; Repository.apply updates it at the end.
+      const pin = results.length ? ["--ignore-working-copy"] : ["--at-op", operationId];
       try { results.push({ remote: remote.name, output: await network(root, [...pin, ...mutationArgs({ kind: "git-fetch", remote: remote.name })], signal) }); }
       catch (error) {
         if (error instanceof CancelledError) throw new Error(`Fetch cancelled. ${progress(`Cancelled during ${remote.name}`)}`);
@@ -483,6 +487,6 @@ export async function applyRemote(root: string, prepared: PreparedMutation, book
       throw error;
     }
   }
-  await run(root, args);
+  await guardedWrite(root, prepared.operationId, mutationArgs(action), args => run(root, args), { pinned: true });
   return null;
 }

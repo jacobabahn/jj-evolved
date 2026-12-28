@@ -9,6 +9,8 @@ import { projectedRestore } from "./projected-restore";
 import { projectedTree } from "./projected-tree";
 import { runInteractive, openHunk, editDescription } from "./external-tools";
 import { runSplit, splitRefusal } from "./split";
+import { projectOperation } from "./projected-operation";
+import { diskChanges, guardedWrite, readableOperation } from "./write";
 import { terminalText } from "../terminal-text";
 
 function string(value: unknown): string {
@@ -227,7 +229,7 @@ export class Repository {
   }
 
   async operationDiff(operation: Operation): Promise<string> {
-    return shortOperationIds(terminalText(await run(this.root, ["--ignore-working-copy", "--at-op=@", "op", "show", operation.id, "--no-graph", "--git", "-p"])));
+    return shortOperationIds(terminalText(readableOperation(await run(this.root, ["--ignore-working-copy", "--at-op=@", "op", "show", operation.id, "--no-graph", "--git", "-p"]))));
   }
 
   async evolution(revision: Revision, options: { limit?: number; operationId?: string } = {}): Promise<EvolutionPage> {
@@ -342,15 +344,17 @@ export class Repository {
 
   async interactive(action: InteractiveAction): Promise<void> {
     await this.status();
-    await this.assertCurrent(action.kind === "squash" ? [action.revision, action.destination] : [action.revision]);
+    const operationId = await this.operationId();
+    await this.assertCurrent(action.kind === "squash" ? [action.revision, action.destination] : [action.revision], operationId);
     await runInteractive(this.root, (action.kind === "split" || action.kind === "squash") && action.files?.length
-      ? { ...action, files: await this.withRenameSources(action.revision, action.files) } : action);
+      ? { ...action, files: await this.withRenameSources(action.revision, action.files) } : action, operationId);
   }
 
   async editDescription(revision: Revision): Promise<void> {
     await this.status();
-    await this.assertCurrent([revision]);
-    await editDescription(this.root, revision);
+    const operationId = await this.operationId();
+    await this.assertCurrent([revision], operationId);
+    await editDescription(this.root, revision, operationId);
   }
 
   async openHunk(revision: Revision): Promise<void> {
@@ -493,6 +497,11 @@ export class Repository {
     // never absorbs a rename's new path, but given the old path too it moves the old path's deletion into the ancestor
     // and leaves the new file added in the source, splitting the rename. With only the new path the rename stays whole.
     if ((action.kind === "split" || action.kind === "squash") && action.files.length) prepared = { ...action, files: await this.withRenameSources(action.revision, action.files) };
+    // Undo, abandon and squash can take edits out of the files on disk, so the review starts with which.
+    if (prepared.kind === "undo" || prepared.kind === "abandon" || prepared.kind === "squash") {
+      const projected = await projectOperation(this.root, operationId, mutationArgs(prepared));
+      summary = await diskChanges(this.root, operationId, projected.operationId) + summary;
+    }
     const trees = prepared.kind === "rebase" || prepared.kind === "squash"
       ? await projectedTree(this.root, prepared, operationId, rebasing, following, revisionTrees) : null;
     if (trees?.revisions) {
@@ -509,17 +518,35 @@ export class Repository {
     if (await this.operationId() !== prepared.operationId) throw new Error("Repository changed since this preview. Review the action again before applying.");
     if (prepared.action.kind === "git-fetch-all" || prepared.action.kind === "git-fetch") {
       const before = await this.bookmarks();
-      const report = prepared.action.kind === "git-fetch-all"
-        ? await applyFetchAll(this.root, prepared.action, prepared.operationId, this.withNetwork)
-        : await applyRemote(this.root, prepared, before, this.withNetwork);
+      let report: string | null;
+      try {
+        report = prepared.action.kind === "git-fetch-all"
+          ? await applyFetchAll(this.root, prepared.action, prepared.operationId, this.withNetwork)
+          : await applyRemote(this.root, prepared, before, this.withNetwork);
+      } finally { await this.updateAfterFetch(); }
       // The fetch already happened, so failing to read the bookmarks again only leaves its conflicts unreported.
       const after = await this.bookmarks().catch(() => before);
       return report === null ? null : withConflicts(report, newConflicts(before, after));
     }
     if (prepared.remoteUrl !== undefined) return await applyRemote(this.root, prepared, await this.bookmarks(), this.withNetwork);
-    if (prepared.action.kind === "split") await runSplit(this.root, prepared.action);
-    else await run(this.root, mutationArgs(prepared.action));
-    return null;
+    const { action, operationId } = prepared;
+    // Bookmark changes leave the files alone, so they can run on exactly the reviewed state.
+    const pinned = action.kind.startsWith("bookmark-");
+    const result = action.kind === "split" ? await runSplit(this.root, action, operationId)
+      : await guardedWrite(this.root, operationId, mutationArgs(action), args => run(this.root, args), { pinned });
+    return result === "unchanged" ? "Nothing changed" : null;
+  }
+
+  /**
+   * A fetch runs pinned to the reviewed operation, where jj leaves the files on disk alone. One that rewrites the working
+   * copy's change therefore leaves it stale, and every later jj command would fail. apply() read the status just before,
+   * so it was not stale already.
+   */
+  private async updateAfterFetch() {
+    try { await this.status(); }
+    catch (error) {
+      if (/working copy is stale/i.test(error instanceof Error ? error.message : "")) await run(this.root, ["workspace", "update-stale"]);
+    }
   }
 
   /** True while a fetch or push can be stopped with cancelNetwork(). */

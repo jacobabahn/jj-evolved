@@ -1,5 +1,6 @@
 import type { InteractiveAction, Revision } from "./model";
 import { literalPath } from "./mutation";
+import { editorWrite } from "./write";
 
 async function foreground(root: string, args: string[], env: NodeJS.ProcessEnv, failure: (code: number) => string) {
   const child = Bun.spawn(args, { cwd: root, stdin: "inherit", stdout: "inherit", stderr: "inherit", env });
@@ -15,7 +16,7 @@ async function foreground(root: string, args: string[], env: NodeJS.ProcessEnv, 
 // Repository.interactive still validates both commits and expands renamed paths.
 export type EditorAction = InteractiveAction & { launch?: (args: string[]) => Promise<void> };
 
-export async function runInteractive(root: string, action: EditorAction): Promise<void> {
+export async function runInteractive(root: string, action: EditorAction, reviewed: string): Promise<void> {
   // Paths are passed as literal filesets, so spaces and wildcard characters name exactly one file.
   const paths = (action.kind === "squash" || action.kind === "split") && action.files?.length ? ["--", ...action.files.map(literalPath)] : [];
   const args = action.kind === "squash"
@@ -25,9 +26,9 @@ export async function runInteractive(root: string, action: EditorAction): Promis
       : action.kind === "describe"
         ? ["describe", "--editor", action.revision.commitId]
         : ["resolve", "--revision", action.revision.commitId];
-  if (action.launch) return action.launch(args);
-  await foreground(root, ["jj", "--no-pager", ...args], { ...process.env, JJ_INTERACTIVE: "1" },
-    code => `Interactive ${action.kind} did not complete (exit code ${code}).`);
+  await editorWrite(root, reviewed, args, args => action.launch ? action.launch(args)
+    : foreground(root, ["jj", "--no-pager", ...args], { ...process.env, JJ_INTERACTIVE: "1" },
+      code => `Interactive ${action.kind} did not complete (exit code ${code}).`));
 }
 
 export function hunkCommand(revision: Revision): [string, string, string] {
@@ -43,8 +44,8 @@ export async function openHunk(root: string, revision: Revision): Promise<void> 
   await foreground(root, hunkCommand(revision), process.env, code => `Hunk exited with code ${code}.`);
 }
 
-export async function editDescription(root: string, revision: Revision): Promise<void> {
-  await foreground(root, ["jj", "--no-pager", "describe", "--editor", revision.commitId],
+export async function editDescription(root: string, revision: Revision, reviewed: string): Promise<void> {
+  await editorWrite(root, reviewed, ["describe", "--editor", revision.commitId], args => foreground(root, ["jj", "--no-pager", ...args],
     { ...process.env, JJ_INTERACTIVE: "1" },
-    code => `Description editor did not complete (exit code ${code}).`);
+    code => `Description editor did not complete (exit code ${code}).`));
 }

@@ -23,7 +23,7 @@ if (args.includes("--help") || args.includes("-h")) {
     const renderer = await createCliRenderer({ exitOnCtrlC: false });
     try {
       const app = createApp(renderer, repository, theme, saveThemePreference, keys, {
-        preset: keys.custom ? "custom" : keys.preset, revsetHistory: fileRevsetHistory(repository.root),
+        preset: keys.custom ? "custom" : keys.preset, revsetHistory: fileRevsetHistory(repository.root), reviewPauseMs: 500,
       });
       // Closing the terminal hangs up the app but not jj, which runs detached; stopping the app cancels a running fetch or push.
       process.once("SIGHUP", () => { app.stop(); process.exit(129); });

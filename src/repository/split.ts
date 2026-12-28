@@ -5,6 +5,7 @@ import { join } from "node:path";
 import type { Mutation } from "./model";
 import { mutationArgs } from "./mutation";
 import { run } from "./jj-process";
+import { guardedWrite } from "./write";
 
 type Split = Extract<Mutation, { kind: "split" }>;
 
@@ -43,13 +44,12 @@ if ((import.meta.main || Bun.isStandaloneExecutable) && process.argv[2] === EDIT
   process.exit(0);
 }
 
-export async function runSplit(root: string, action: Split) {
+export async function runSplit(root: string, action: Split, reviewed: string) {
   const refusal = splitRefusal(action);
   if (refusal) throw new Error(refusal);
   // With --message and no --editor, jj sets the first description and the second keeps the original one.
   if (action.secondDescription === action.revision.description) {
-    await run(root, mutationArgs(action));
-    return;
+    return await guardedWrite(root, reviewed, mutationArgs(action), args => run(root, args));
   }
   const directory = await mkdtemp(join(tmpdir(), "jj-evolved-split-"));
   try {
@@ -59,7 +59,7 @@ export async function runSplit(root: string, action: Split) {
     const editor = [process.execPath, ...(Bun.isStandaloneExecutable ? [] : [import.meta.path]), EDITOR, descriptions];
     const args = mutationArgs(action);
     args.splice(args.indexOf("--"), 0, "--editor");
-    await run(root, ["--config", `ui.editor=${JSON.stringify(editor)}`, ...args]);
+    return await guardedWrite(root, reviewed, args, args => run(root, ["--config", `ui.editor=${JSON.stringify(editor)}`, ...args]));
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

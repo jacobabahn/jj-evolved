@@ -1,4 +1,4 @@
-import type { Mutation, PreparedMutation } from "../repository/model";
+import { CompletedWithWarning, type Mutation, type PreparedMutation } from "../repository/model";
 import type { Repository } from "../repository/repository";
 import { terminalText } from "../terminal-text";
 
@@ -10,7 +10,7 @@ type ReviewState =
 // the message, since only it knows which key refreshes.
 type ApplyResult =
   | { kind: "not-ready" | "disposed" }
-  | { kind: "applied"; action: Mutation; refreshError: string | null; report?: string };
+  | { kind: "applied"; action: Mutation; refreshError: string | null; report?: string; warning?: string };
 
 export class MutationReview {
   private state: ReviewState = { kind: "idle" };
@@ -44,13 +44,15 @@ export class MutationReview {
     const { prepared } = this.state;
     const applying: ReviewState = { kind: "applying" };
     this.state = applying;
-    let report: string | null | void;
+    let report: string | null | void = null;
+    let warning: string | undefined;
     try {
       report = await this.repository.apply(prepared);
     } catch (error) {
       if (this.state !== applying) return { kind: "disposed" };
-      this.state = { kind: "idle" };
-      throw error;
+      // The write happened, so it must not be offered again.
+      if (!(error instanceof CompletedWithWarning)) { this.state = { kind: "idle" }; throw error; }
+      warning = terminalText(error.message);
     }
     if (this.state !== applying) return { kind: "disposed" };
     let refreshError: string | null = null;
@@ -61,7 +63,7 @@ export class MutationReview {
     }
     if (this.state !== applying) return { kind: "disposed" };
     this.state = { kind: "applied" };
-    return { kind: "applied", action: prepared.action, refreshError, ...(report ? { report } : {}) };
+    return { kind: "applied", action: prepared.action, refreshError, ...(report ? { report } : {}), ...(warning ? { warning } : {}) };
   }
 
   cancel() {
