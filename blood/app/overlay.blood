@@ -81,7 +81,7 @@ fn message_lines(message: str, cols: u64) -> Vec<str> {
 }
 
 /// The rows of a message in a box: none, or as many as the longest takes, so that what is below doesn't move with it.
-fn draw_message(mut v: tui.View<Msg>, lines: Vec<str>, color: tui.Color, width: u16) {
+fn draw_message(mut v: tui.View<Msg>, lines: Vec<str>, color: ui.tokens.PackedColor, width: u16) {
     if lines.is_empty() { return }
     for i in 0..MESSAGE_ROWS {
         let line: str = if i < lines.len() { lines[i].clone() } else { "" }

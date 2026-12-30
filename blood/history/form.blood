@@ -863,6 +863,6 @@ priv fn draw_choices<Msg>(
     }
 }
 
-priv fn form_line<Msg>(mut v: tui.View<Msg>, text: str, color: tui.Color, back: tui.Color, width: u16) {
+priv fn form_line<Msg>(mut v: tui.View<Msg>, text: str, color: ui.tokens.PackedColor, back: ui.tokens.PackedColor, width: u16) {
     v.text(text, width: .fixed(width), height: .fixed(1), foreground: color, background: back)
 }

@@ -154,7 +154,7 @@ test "screen lays a rebase's review out as the original does" {
     // From 120 columns on there are margins, and the panes show beside the box.
     let wide = screen_app(screen_review(130, 24, false, .Before))
     assert wide.row(2).starts_with("┌─ Rebase:┌─ Review before applying · Rebase preview · insert before ─")
-    assert terminal.cell_style(wide.rt.grid, 0, 5).fg.eq(jjevolved.ui.Theme.terminal().mode.to_term())
+    assert terminal.cell_style(wide.rt.grid, 0, 5).fg.eq(terminal.unpack_color(jjevolved.ui.Theme.terminal().mode.raw()))
 }
 
 test "screen lays an undo's review out as the original does" {
@@ -172,12 +172,12 @@ test "screen shows a review's message in two rows above it" {
     s.report("Preview may be stale.", true)
     let app = screen_app(s)
     assert app.row(5).starts_with("│Preview may be stale. ")
-    assert terminal.cell_style(app.rt.grid, 1, 5).fg.eq(s.theme.conflict.to_term())
+    assert terminal.cell_style(app.rt.grid, 1, 5).fg.eq(terminal.unpack_color(s.theme.conflict.raw()))
     assert app.row(6).replace(" ", "") == "││" && app.row(7).replace(" ", "") == "││"
     assert app.row(8).starts_with("│┌─ Current tree ─")
     s.report("one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty twenty-one twenty-two", false)
     let long = screen_app(s)
-    assert terminal.cell_style(long.rt.grid, 1, 5).fg.eq(s.theme.muted.to_term())
+    assert terminal.cell_style(long.rt.grid, 1, 5).fg.eq(terminal.unpack_color(s.theme.muted.raw()))
     assert long.row(6).contains("…") && !long.row(7).contains("t")
     assert long.row(8).starts_with("│┌─ Current tree ─")
     s.report("one\ntwo\nthree", true)
@@ -190,12 +190,12 @@ test "screen shows a review's message in two rows above it" {
 test "screen keeps the shortcuts bright under a box" {
     let s = screen_undo(100, 24)
     let app = screen_app(s)
-    assert terminal.cell_style(app.rt.grid, 0, 23).fg.eq(s.theme.accent.to_term())
+    assert terminal.cell_style(app.rt.grid, 0, 23).fg.eq(terminal.unpack_color(s.theme.accent.raw()))
     s.browse()
     s.help = .Some(0)
     let help = screen_app(s)
     assert help.row(23).starts_with("j/k scroll") && help.row(23).ends_with("Esc/? close")
-    assert terminal.cell_style(help.rt.grid, 0, 23).fg.eq(s.theme.accent.to_term())
+    assert terminal.cell_style(help.rt.grid, 0, 23).fg.eq(terminal.unpack_color(s.theme.accent.raw()))
 }
 
 test "screen draws every mode at every small size" {

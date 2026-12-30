@@ -74,12 +74,12 @@ pub fn draw_panes<Msg>(
     panes_bottom_line(mut v, p, theme, has_right)
 }
 
-priv fn panes_left_color(p: Panes, theme: Theme, has_right: bool) -> tui.Color {
+priv fn panes_left_color(p: Panes, theme: Theme, has_right: bool) -> ui.tokens.PackedColor {
     if p.is_choosing { theme.mode } else if has_right && p.is_right_focused { theme.border } else { theme.accent }
 }
 
 /// The divider belongs to the focused pane.
-priv fn panes_shared_color(p: Panes, theme: Theme, has_right: bool) -> tui.Color {
+priv fn panes_shared_color(p: Panes, theme: Theme, has_right: bool) -> ui.tokens.PackedColor {
     if has_right && p.is_right_focused { theme.accent } else { panes_left_color(p, theme, has_right) }
 }
 

@@ -396,8 +396,8 @@ test "graph selected rows paint the band across the full width" {
     assert theme.has_band()
     let app = tui.TestApp.new<u64>(20, 4)
     graph_test_draw(mut app, g, theme, 20, 4)
-    let selected_bg = theme.selected.to_term()
-    let panel_bg = theme.panel.to_term()
+    let selected_bg = terminal.unpack_color(theme.selected.raw())
+    let panel_bg = terminal.unpack_color(theme.panel.raw())
     assert app.row(0).starts_with("▌")
     for col in 0..20u64 {
         assert terminal.cell_style(app.rt.grid, col, 0).bg == selected_bg
@@ -492,8 +492,8 @@ test "graph: a clipped conflict label colours the ellipsis even over a bookmark"
     let app = tui.TestApp.new<u64>(24, 2)
     graph_test_draw(mut app, g, theme, 24, 2)
     assert app.row(0).ends_with("…")
-    assert terminal.cell_style(app.rt.grid, 22, 0).fg.eq(theme.bookmark.to_term())
-    assert terminal.cell_style(app.rt.grid, 23, 0).fg.eq(theme.conflict.to_term())
+    assert terminal.cell_style(app.rt.grid, 22, 0).fg.eq(terminal.unpack_color(theme.bookmark.raw()))
+    assert terminal.cell_style(app.rt.grid, 23, 0).fg.eq(terminal.unpack_color(theme.conflict.raw()))
 }
 
 test "graph: the inline B field leaves room for the bookmark beside it" {
@@ -529,7 +529,7 @@ test "graph puts the … in the last column, whatever it covers" {
     graph_test_draw(mut app, g, theme, 18, 2)
     assert app.row(0) == "┃  ○  wyxlrnuw [m…"
     let dots = terminal.cell_style(app.rt.grid, 17, 0)
-    assert dots.fg.eq(theme.bookmark.to_term()) && !terminal.attr_has(dots.attr, terminal.ATTR_BOLD)
+    assert dots.fg.eq(terminal.unpack_color(theme.bookmark.raw())) && !terminal.attr_has(dots.attr, terminal.ATTR_BOLD)
     graph_test_draw(mut app, g, theme, 1, 2)
     assert app.row(0) == "…"
 }
@@ -548,7 +548,7 @@ test "graph marks what a rebase moves on heading rows, over the cursor bar" {
     assert app.row(3) == "┃  │  change number 1"
     assert app.row(4) == "   ○  rev2"
     let dot = terminal.cell_style(app.rt.grid, 0, 0)
-    assert dot.fg.eq(theme.accent.to_term()) && terminal.attr_has(dot.attr, terminal.ATTR_BOLD)
+    assert dot.fg.eq(terminal.unpack_color(theme.accent.raw())) && terminal.attr_has(dot.attr, terminal.ATTR_BOLD)
     // Without its descendants only the source moves; the cursor goes on to a destination.
     g.mark("commit1", ["commit1"])
     g.move_by(1, 6)

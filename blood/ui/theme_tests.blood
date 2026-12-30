@@ -13,7 +13,7 @@ test "terminal theme with black background and white foreground mixes a 262626 b
     }
     let t = Theme.terminal(colors)
     assert t.has_band()
-    assert t.selected == tui.Color.hex(0x262626u32)
+    assert t.selected == ui.tokens.PackedColor.hex(0x262626u32)
     assert t.cursor_bar() == "\u{258c}"
 }
 

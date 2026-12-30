@@ -2,11 +2,11 @@ namespace jjevolved.ui
 
 priv fn text_test_theme() -> Theme {
     let t = Theme.terminal()
-    t.accent = tui.Color.hex(0x6ed6bdu32)
-    t.muted = tui.Color.hex(0x91a6b7u32)
-    t.commit = tui.Color.hex(0x7dcfffu32)
-    t.change_id = tui.Color.hex(0xc4a7e7u32)
-    t.bookmark = tui.Color.hex(0xe6c384u32)
+    t.accent = ui.tokens.PackedColor.hex(0x6ed6bdu32)
+    t.muted = ui.tokens.PackedColor.hex(0x91a6b7u32)
+    t.commit = ui.tokens.PackedColor.hex(0x7dcfffu32)
+    t.change_id = ui.tokens.PackedColor.hex(0xc4a7e7u32)
+    t.bookmark = ui.tokens.PackedColor.hex(0xe6c384u32)
     t
 }
 
@@ -33,13 +33,13 @@ test "graph_spans colours graph marks and merges runs" {
         }
     }
     assert app.row(0u64) == "\u{2502}@\u{25c6}\u{25c6}\u{2500}@\u{25c6}"
-    assert text_test_style(app, 0u64, 0u64).fg.eq(theme.muted.to_term())
-    assert text_test_style(app, 1u64, 0u64).fg.eq(theme.accent.to_term())
-    assert text_test_style(app, 2u64, 0u64).fg.eq(theme.commit.to_term())
-    assert text_test_style(app, 3u64, 0u64).fg.eq(theme.commit.to_term())
-    assert text_test_style(app, 4u64, 0u64).fg.eq(theme.muted.to_term())
-    assert text_test_style(app, 5u64, 0u64).fg.eq(theme.accent.to_term())
-    assert text_test_style(app, 6u64, 0u64).fg.eq(theme.commit.to_term())
+    assert text_test_style(app, 0u64, 0u64).fg.eq(terminal.unpack_color(theme.muted.raw()))
+    assert text_test_style(app, 1u64, 0u64).fg.eq(terminal.unpack_color(theme.accent.raw()))
+    assert text_test_style(app, 2u64, 0u64).fg.eq(terminal.unpack_color(theme.commit.raw()))
+    assert text_test_style(app, 3u64, 0u64).fg.eq(terminal.unpack_color(theme.commit.raw()))
+    assert text_test_style(app, 4u64, 0u64).fg.eq(terminal.unpack_color(theme.muted.raw()))
+    assert text_test_style(app, 5u64, 0u64).fg.eq(terminal.unpack_color(theme.accent.raw()))
+    assert text_test_style(app, 6u64, 0u64).fg.eq(terminal.unpack_color(theme.commit.raw()))
 }
 
 test "graph_spans cleans terminal hazards before colouring" {
@@ -59,10 +59,10 @@ test "graph_spans cleans terminal hazards before colouring" {
     assert !row.contains("\u{1b}]0;x\u{07}") && !ansi.contains("\u{1b}]0;x\u{07}")
     assert !row.contains("\n")
     assert !row.contains("\u{202e}") && !ansi.contains("\u{202e}")
-    assert text_test_style(app, 0u64, 0u64).fg.eq(theme.muted.to_term())
-    assert text_test_style(app, 1u64, 0u64).fg.eq(theme.accent.to_term())
-    assert text_test_style(app, 2u64, 0u64).fg.eq(theme.commit.to_term())
-    assert text_test_style(app, 4u64, 0u64).fg.eq(theme.muted.to_term())
+    assert text_test_style(app, 0u64, 0u64).fg.eq(terminal.unpack_color(theme.muted.raw()))
+    assert text_test_style(app, 1u64, 0u64).fg.eq(terminal.unpack_color(theme.accent.raw()))
+    assert text_test_style(app, 2u64, 0u64).fg.eq(terminal.unpack_color(theme.commit.raw()))
+    assert text_test_style(app, 4u64, 0u64).fg.eq(terminal.unpack_color(theme.muted.raw()))
 }
 
 test "change_id_spans bolds the unique prefix in the change id colour" {
@@ -76,16 +76,16 @@ test "change_id_spans bolds the unique prefix in the change id colour" {
     }
     assert app.row(0u64) == "klmnopqrstuv"
     let first = text_test_style(app, 0u64, 0u64)
-    assert first.fg.eq(theme.change_id.to_term())
+    assert first.fg.eq(terminal.unpack_color(theme.change_id.raw()))
     assert (first.attr.bits & ui.tokens.ATTR_BOLD) != 0u16
     let last_prefix = text_test_style(app, 9u64, 0u64)
-    assert last_prefix.fg.eq(theme.change_id.to_term())
+    assert last_prefix.fg.eq(terminal.unpack_color(theme.change_id.raw()))
     assert (last_prefix.attr.bits & ui.tokens.ATTR_BOLD) != 0u16
     let rest = text_test_style(app, 10u64, 0u64)
-    assert rest.fg.eq(theme.muted.to_term())
+    assert rest.fg.eq(terminal.unpack_color(theme.muted.raw()))
     assert (rest.attr.bits & ui.tokens.ATTR_BOLD) == 0u16
     let rest_end = text_test_style(app, 11u64, 0u64)
-    assert rest_end.fg.eq(theme.muted.to_term())
+    assert rest_end.fg.eq(terminal.unpack_color(theme.muted.raw()))
     assert (rest_end.attr.bits & ui.tokens.ATTR_BOLD) == 0u16
 }
 
@@ -100,7 +100,7 @@ test "change_id_spans leaves the whole id in the change id colour without a matc
     }
     assert app.row(0u64) == "klmnopqrstuv"
     let first = text_test_style(app, 0u64, 0u64)
-    assert first.fg.eq(theme.change_id.to_term())
+    assert first.fg.eq(terminal.unpack_color(theme.change_id.raw()))
     assert (first.attr.bits & ui.tokens.ATTR_BOLD) == 0u16
 
     let app2: tui.TestApp<u64> = tui.TestApp.new<u64>(30u16, 2u16)
@@ -112,7 +112,7 @@ test "change_id_spans leaves the whole id in the change id colour without a matc
     }
     assert app2.row(0u64) == "klmnopqrstuv"
     let other = text_test_style(app2, 0u64, 0u64)
-    assert other.fg.eq(theme.change_id.to_term())
+    assert other.fg.eq(terminal.unpack_color(theme.change_id.raw()))
     assert (other.attr.bits & ui.tokens.ATTR_BOLD) == 0u16
 }
 
@@ -135,10 +135,10 @@ test "change_id_spans cleans hostile ids and prefixes" {
     assert !row.contains("\n")
     assert !row.contains("\u{202e}") && !ansi.contains("\u{202e}")
     let prefix_bold = text_test_style(app, 0u64, 0u64)
-    assert prefix_bold.fg.eq(theme.change_id.to_term())
+    assert prefix_bold.fg.eq(terminal.unpack_color(theme.change_id.raw()))
     assert (prefix_bold.attr.bits & ui.tokens.ATTR_BOLD) != 0u16
     let tail = text_test_style(app, 12u64, 0u64)
-    assert tail.fg.eq(theme.muted.to_term())
+    assert tail.fg.eq(terminal.unpack_color(theme.muted.raw()))
     assert (tail.attr.bits & ui.tokens.ATTR_BOLD) == 0u16
 }
 
@@ -153,9 +153,9 @@ test "bookmark_spans shows each name and marks conflicted bookmarks" {
     }
     assert app.row(0u64) == " [main] [feature*] [gone!] [main@origin]"
     let bracket = text_test_style(app, 1u64, 0u64)
-    assert bracket.fg.eq(theme.bookmark.to_term())
+    assert bracket.fg.eq(terminal.unpack_color(theme.bookmark.raw()))
     let letter = text_test_style(app, 2u64, 0u64)
-    assert letter.fg.eq(theme.bookmark.to_term())
+    assert letter.fg.eq(terminal.unpack_color(theme.bookmark.raw()))
 
     let empty: tui.TestApp<u64> = tui.TestApp.new<u64>(20u16, 2u16)
     empty.rt.set_theme(theme.to_tui(.Truecolor))

@@ -19,7 +19,7 @@ test "no suggestions uses the text colour" {
     app.rt.set_theme(theme.to_tui(.Truecolor))
     let _ = app.draw { mut v => c.draw(mut v, theme, 30) }
     assert app.row(0) == "No suggestions"
-    assert terminal.cell_style(app.rt.grid, 0, 0).fg.eq(theme.text.to_term())
+    assert terminal.cell_style(app.rt.grid, 0, 0).fg.eq(terminal.unpack_color(theme.text.raw()))
 }
 
 test "a search matches text, IDs and bookmarks, in the graph's order" {

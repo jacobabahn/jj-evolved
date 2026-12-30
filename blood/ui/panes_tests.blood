@@ -3,12 +3,12 @@ namespace jjevolved.ui
 priv fn panes_test_theme() -> Theme {
     let base = Theme.terminal()
     Theme {
-        bg: tui.Color.hex(0x101010u32)
-        panel: tui.Color.hex(0x202020u32)
-        text: tui.Color.hex(0xddddddu32)
-        muted: tui.Color.hex(0x808080u32)
-        accent: tui.Color.hex(0x00ffffu32)
-        border: tui.Color.hex(0x888888u32)
+        bg: ui.tokens.PackedColor.hex(0x101010u32)
+        panel: ui.tokens.PackedColor.hex(0x202020u32)
+        text: ui.tokens.PackedColor.hex(0xddddddu32)
+        muted: ui.tokens.PackedColor.hex(0x808080u32)
+        accent: ui.tokens.PackedColor.hex(0x00ffffu32)
+        border: ui.tokens.PackedColor.hex(0x888888u32)
         ..base
     }
 }
@@ -27,8 +27,8 @@ priv fn panes_test_cell(app: tui.TestApp<u64>, col: u64, row: u64) -> str {
     terminal.cell_text(app.rt.grid, col, row)
 }
 
-priv fn panes_test_fg(app: tui.TestApp<u64>, col: u64, row: u64, c: tui.Color) -> bool {
-    terminal.cell_style(app.rt.grid, col, row).fg.eq(c.to_term())
+priv fn panes_test_fg(app: tui.TestApp<u64>, col: u64, row: u64, c: ui.tokens.PackedColor) -> bool {
+    terminal.cell_style(app.rt.grid, col, row).fg.eq(terminal.unpack_color(c.raw()))
 }
 
 priv fn panes_test_scroll_cell(app: tui.TestApp<u64>, row: u64) -> str {

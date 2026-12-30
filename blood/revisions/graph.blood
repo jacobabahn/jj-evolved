@@ -471,7 +471,7 @@ priv fn graph_draw_text<Msg>(g: GraphView, mut v: tui.View<Msg>, theme: jjevolve
         v.span(first_line(r.description), foreground: theme.text, bold: is_selected && !theme.has_band())
     }
     // The original draws the conflict label after the badges, so its ellipsis wins even over a clipped badge.
-    let dots: Option<tui.Color> = if is_heading && r.has_conflict { .Some(theme.conflict) } else { .None }
+    let dots: Option<ui.tokens.PackedColor> = if is_heading && r.has_conflict { .Some(theme.conflict) } else { .None }
     jjevolved.ui.cut_spans(mut v, first, width, dots)
     let cols: u64 = 0
     for i in first..v.decl.spans.len() {

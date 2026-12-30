@@ -8,9 +8,9 @@ const REVIEW_ORIGINAL: str = "! Creates conflicts in 2 changes\n┌─ Current t
 
 priv fn review_theme() -> jjevolved.ui.Theme {
     jjevolved.ui.Theme {
-        bg: tui.Color.hex(0x101010), panel: tui.Color.hex(0x202020), text: tui.Color.hex(0xf0f0f0), muted: tui.Color.hex(0x808080)
-        commit: tui.Color.hex(0x0000f1), change_id: tui.Color.hex(0x0000f2), bookmark: tui.Color.hex(0x0000f3)
-        conflict: tui.Color.hex(0x0000f4), accent: tui.Color.hex(0x0000f6)
+        bg: ui.tokens.PackedColor.hex(0x101010), panel: ui.tokens.PackedColor.hex(0x202020), text: ui.tokens.PackedColor.hex(0xf0f0f0), muted: ui.tokens.PackedColor.hex(0x808080)
+        commit: ui.tokens.PackedColor.hex(0x0000f1), change_id: ui.tokens.PackedColor.hex(0x0000f2), bookmark: ui.tokens.PackedColor.hex(0x0000f3)
+        conflict: ui.tokens.PackedColor.hex(0x0000f4), accent: ui.tokens.PackedColor.hex(0x0000f6)
         ..jjevolved.ui.Theme.terminal()
     }
 }
@@ -61,8 +61,8 @@ priv fn review_rows(r: ReviewView) -> Vec<str> {
     out
 }
 
-priv fn review_fg(app: tui.TestApp<i32>, col: u64, row: u64) -> tui.Color {
-    tui.Color.from_raw(terminal.unpack_fg_raw(app.rt.grid.next_b[row * app.rt.grid.cols + col]))
+priv fn review_fg(app: tui.TestApp<i32>, col: u64, row: u64) -> ui.tokens.PackedColor {
+    ui.tokens.PackedColor.from_raw(terminal.unpack_fg_raw(app.rt.grid.next_b[row * app.rt.grid.cols + col]))
 }
 
 priv fn review_bold(app: tui.TestApp<i32>, col: u64, row: u64) -> bool {

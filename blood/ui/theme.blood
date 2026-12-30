@@ -3,37 +3,37 @@ namespace jjevolved.ui
 /// The colours every pane draws with. A default colour is the terminal's own.
 @derive(Copy, Eq)
 pub struct Theme {
-    pub bg: tui.Color
-    pub panel: tui.Color
-    pub text: tui.Color
-    pub muted: tui.Color
-    pub accent: tui.Color
-    pub border: tui.Color
+    pub bg: ui.tokens.PackedColor
+    pub panel: ui.tokens.PackedColor
+    pub text: ui.tokens.PackedColor
+    pub muted: ui.tokens.PackedColor
+    pub accent: ui.tokens.PackedColor
+    pub border: ui.tokens.PackedColor
     /// The band behind the selected revision.
-    pub selected: tui.Color
+    pub selected: ui.tokens.PackedColor
     /// Behind a search match's rows: halfway to `selected`, or none without a band.
-    pub matched: tui.Color
+    pub matched: ui.tokens.PackedColor
     /// The selected row of a menu.
-    pub menu: tui.Color
-    pub menu_text: tui.Color
+    pub menu: ui.tokens.PackedColor
+    pub menu_text: ui.tokens.PackedColor
     /// Where something dragged would be dropped.
-    pub drop: tui.Color
-    pub commit: tui.Color
-    pub change_id: tui.Color
-    pub bookmark: tui.Color
-    pub conflict: tui.Color
-    pub number: tui.Color
-    pub property: tui.Color
-    pub operator: tui.Color
-    pub hunk: tui.Color
-    pub mode: tui.Color
-    pub added: tui.Color
-    pub added_bg: tui.Color
-    pub added_gutter: tui.Color
-    pub added_sign: tui.Color
-    pub removed_bg: tui.Color
-    pub removed_gutter: tui.Color
-    pub removed_sign: tui.Color
+    pub drop: ui.tokens.PackedColor
+    pub commit: ui.tokens.PackedColor
+    pub change_id: ui.tokens.PackedColor
+    pub bookmark: ui.tokens.PackedColor
+    pub conflict: ui.tokens.PackedColor
+    pub number: ui.tokens.PackedColor
+    pub property: ui.tokens.PackedColor
+    pub operator: ui.tokens.PackedColor
+    pub hunk: ui.tokens.PackedColor
+    pub mode: ui.tokens.PackedColor
+    pub added: ui.tokens.PackedColor
+    pub added_bg: ui.tokens.PackedColor
+    pub added_gutter: ui.tokens.PackedColor
+    pub added_sign: ui.tokens.PackedColor
+    pub removed_bg: ui.tokens.PackedColor
+    pub removed_gutter: ui.tokens.PackedColor
+    pub removed_sign: ui.tokens.PackedColor
 }
 
 /// What the terminal said its own colours are, as 0xRRGGBB.
@@ -67,23 +67,23 @@ priv fn note(mut slot: Option<u32>, rgb: Option<u32>) -> bool {
 /// The default theme: the terminal's own palette. It has no faint shades, so once the terminal has reported its colours
 /// the selection band mixes its background toward its foreground, and diff line tints toward its green and red.
 pub fn Theme.terminal(colors: TerminalColors = TerminalColors {}) -> Theme {
-    let own = tui.Color.default()
+    let own = ui.tokens.PackedColor.default()
     let t = Theme {
-        bg: own, panel: own, text: own, muted: tui.Color.ansi(8), accent: tui.Color.ansi(6), border: tui.Color.ansi(8)
-        selected: own, matched: own, menu: tui.Color.ansi(4), menu_text: tui.Color.ansi(15), drop: own, commit: tui.Color.ansi(12), change_id: tui.Color.ansi(5), bookmark: tui.Color.ansi(3)
-        conflict: tui.Color.ansi(1), number: tui.Color.ansi(3), property: tui.Color.ansi(6), operator: own
-        hunk: tui.Color.ansi(12), mode: tui.Color.ansi(3)
-        added: tui.Color.ansi(2), added_bg: own, added_gutter: tui.Color.ansi(2), added_sign: own
-        removed_bg: own, removed_gutter: tui.Color.ansi(1), removed_sign: own
+        bg: own, panel: own, text: own, muted: ui.tokens.PackedColor.ansi(8), accent: ui.tokens.PackedColor.ansi(6), border: ui.tokens.PackedColor.ansi(8)
+        selected: own, matched: own, menu: ui.tokens.PackedColor.ansi(4), menu_text: ui.tokens.PackedColor.ansi(15), drop: own, commit: ui.tokens.PackedColor.ansi(12), change_id: ui.tokens.PackedColor.ansi(5), bookmark: ui.tokens.PackedColor.ansi(3)
+        conflict: ui.tokens.PackedColor.ansi(1), number: ui.tokens.PackedColor.ansi(3), property: ui.tokens.PackedColor.ansi(6), operator: own
+        hunk: ui.tokens.PackedColor.ansi(12), mode: ui.tokens.PackedColor.ansi(3)
+        added: ui.tokens.PackedColor.ansi(2), added_bg: own, added_gutter: ui.tokens.PackedColor.ansi(2), added_sign: own
+        removed_bg: own, removed_gutter: ui.tokens.PackedColor.ansi(1), removed_sign: own
     }
     let .Some(back) = colors.background else { return t }
     if colors.foreground is .Some(fore) {
-        t.selected = tui.Color.hex(mix(back, fore, 15))
-        t.matched = tui.Color.hex(mix(back, mix(back, fore, 15), 50))
+        t.selected = ui.tokens.PackedColor.hex(mix(back, fore, 15))
+        t.matched = ui.tokens.PackedColor.hex(mix(back, mix(back, fore, 15), 50))
     }
     if colors.red is .Some(red) && colors.green is .Some(green) {
-        t.added_bg = tui.Color.hex(mix(back, green, 20))
-        t.removed_bg = tui.Color.hex(mix(back, red, 20))
+        t.added_bg = ui.tokens.PackedColor.hex(mix(back, green, 20))
+        t.removed_bg = ui.tokens.PackedColor.hex(mix(back, red, 20))
     }
     t
 }
@@ -122,33 +122,33 @@ pub fn Theme.named(name: str, colors: TerminalColors = TerminalColors {}) -> The
     if at == 0 { return Theme.terminal(colors) }
     let c = THEME_COLORS[at - 1]
     Theme {
-        bg: tui.Color.hex(c[0])
-        panel: tui.Color.hex(c[1])
-        text: tui.Color.hex(c[2])
-        muted: tui.Color.hex(c[3])
-        accent: tui.Color.hex(c[4])
-        border: tui.Color.hex(c[5])
-        selected: tui.Color.hex(c[6])
-        menu: tui.Color.hex(c[7])
-        menu_text: tui.Color.hex(c[8])
-        drop: tui.Color.hex(c[9])
-        commit: tui.Color.hex(c[10])
-        change_id: tui.Color.hex(c[11])
-        bookmark: tui.Color.hex(c[12])
-        conflict: tui.Color.hex(c[13])
-        number: tui.Color.hex(c[14])
-        property: tui.Color.hex(c[15])
-        operator: tui.Color.hex(c[16])
-        hunk: tui.Color.hex(c[17])
-        mode: tui.Color.hex(c[18])
-        added: tui.Color.hex(c[19])
-        added_bg: tui.Color.hex(c[20])
-        added_gutter: tui.Color.hex(c[21])
-        added_sign: tui.Color.hex(c[22])
-        removed_bg: tui.Color.hex(c[23])
-        removed_gutter: tui.Color.hex(c[24])
-        removed_sign: tui.Color.hex(c[25])
-        matched: tui.Color.hex(mix(c[1], c[6], 50))
+        bg: ui.tokens.PackedColor.hex(c[0])
+        panel: ui.tokens.PackedColor.hex(c[1])
+        text: ui.tokens.PackedColor.hex(c[2])
+        muted: ui.tokens.PackedColor.hex(c[3])
+        accent: ui.tokens.PackedColor.hex(c[4])
+        border: ui.tokens.PackedColor.hex(c[5])
+        selected: ui.tokens.PackedColor.hex(c[6])
+        menu: ui.tokens.PackedColor.hex(c[7])
+        menu_text: ui.tokens.PackedColor.hex(c[8])
+        drop: ui.tokens.PackedColor.hex(c[9])
+        commit: ui.tokens.PackedColor.hex(c[10])
+        change_id: ui.tokens.PackedColor.hex(c[11])
+        bookmark: ui.tokens.PackedColor.hex(c[12])
+        conflict: ui.tokens.PackedColor.hex(c[13])
+        number: ui.tokens.PackedColor.hex(c[14])
+        property: ui.tokens.PackedColor.hex(c[15])
+        operator: ui.tokens.PackedColor.hex(c[16])
+        hunk: ui.tokens.PackedColor.hex(c[17])
+        mode: ui.tokens.PackedColor.hex(c[18])
+        added: ui.tokens.PackedColor.hex(c[19])
+        added_bg: ui.tokens.PackedColor.hex(c[20])
+        added_gutter: ui.tokens.PackedColor.hex(c[21])
+        added_sign: ui.tokens.PackedColor.hex(c[22])
+        removed_bg: ui.tokens.PackedColor.hex(c[23])
+        removed_gutter: ui.tokens.PackedColor.hex(c[24])
+        removed_sign: ui.tokens.PackedColor.hex(c[25])
+        matched: ui.tokens.PackedColor.hex(mix(c[1], c[6], 50))
     }
 }
 
@@ -169,7 +169,7 @@ pub fn Theme.has_band(t: Theme) -> bool { t.selected != t.panel }
 pub fn Theme.cursor_bar(t: Theme) -> str { if t.has_band() { "▌" } else { "┃" } }
 
 /// The colours for tui's own widgets, and for text that names none. Give it to `Runtime.set_theme`.
-pub fn Theme.to_tui(t: Theme, depth: terminal.ColorDepth) -> tui.Theme {
+pub fn Theme.to_tui(t: Theme, depth: std.sys.ColorDepth) -> tui.Theme {
     let pen = tui.InkPen { foreground: t.text }
     let quiet = tui.InkPen { foreground: t.muted }
     let accent = tui.InkPen { foreground: t.accent }

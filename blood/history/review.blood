@@ -316,7 +316,7 @@ priv fn ReviewView.draw_disk<Msg>(r: ReviewView, mut v: tui.View<Msg>, theme: jj
 }
 
 /// Draws `text` in one row, and "…" for what doesn't fit.
-priv fn draw_cut<Msg>(mut v: tui.View<Msg>, text: str, color: tui.Color, is_bold: bool, width: u16) {
+priv fn draw_cut<Msg>(mut v: tui.View<Msg>, text: str, color: ui.tokens.PackedColor, is_bold: bool, width: u16) {
     let rich = v.open_rich(width: .fixed(width), height: .fixed(1), foreground: color)
     let first = v.decl.spans.len()
     v.span(text, foreground: color, bold: is_bold)

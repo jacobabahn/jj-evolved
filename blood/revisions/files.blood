@@ -178,7 +178,7 @@ fn FileList.draw_row<Msg>(
     }
 }
 
-priv fn status_color(status: jjevolved.model.FileStatus, theme: jjevolved.ui.Theme) -> tui.Color {
+priv fn status_color(status: jjevolved.model.FileStatus, theme: jjevolved.ui.Theme) -> ui.tokens.PackedColor {
     match status {
         .Added => theme.added
         .Modified => theme.bookmark
