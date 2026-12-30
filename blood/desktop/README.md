@@ -4,7 +4,7 @@ A native window for the [Blood port](../README.md): the graph on the left, the f
 
 ## Build and run
 
-Install Blood 0.0.25, Git and jj 0.47.1, and put them on `PATH`. In the `blood` folder:
+Install Blood 0.0.26, Git and jj 0.47.1, and put them on `PATH`. In the `blood` folder:
 
 ```sh
 blood build jjdesktop.main -o jj-evolved-desktop
@@ -15,17 +15,17 @@ Without a path the window asks for one.
 
 ### macOS
 
-Blood 0.0.25 needs macOS 15 or newer on Apple Silicon and the Xcode Command Line Tools 16.3 or newer (`xcode-select --install`). Nothing else has to be installed. The app hasn't been built or run on a Mac yet.
+Blood 0.0.26 needs macOS 15 or newer on Apple Silicon and the Xcode Command Line Tools 16.3 or newer (`xcode-select --install`). Nothing else has to be installed. The app hasn't been built or run on a Mac yet.
 
 ### Linux
 
-On Ubuntu, install clang, the libraries `ui` draws with, and a Vulkan driver:
+On Ubuntu, install Clang 19 or newer, the libraries `ui` draws with, and a Vulkan driver:
 
 ```sh
 sudo apt install clang libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev libharfbuzz-dev libfontconfig-dev libfreetype-dev libdbus-1-dev libvulkan1 mesa-vulkan-drivers
 ```
 
-Unpack [wgpu-native](https://github.com/gfx-rs/wgpu-native/releases) v29 for Linux x64 too. If its `include` and `lib` folders go into `/usr/local`, nothing else is needed. Otherwise save this as `wgpu-cc`, make it executable, and set `wgpu` to the unpacked folder:
+Unpack [wgpu-native](https://github.com/gfx-rs/wgpu-native/releases) v29 for Linux x64 too. If its `include` and `lib` folders go into `/usr/local`, nothing else is needed. Otherwise save this as `wgpu-clang`, make it executable, and set `wgpu` to the unpacked folder:
 
 ```sh
 #!/bin/sh
@@ -33,7 +33,7 @@ wgpu=/path/to/wgpu
 exec clang -DUI_LINUX_HAS_WGPU=1 -I"$wgpu/include" -L"$wgpu/lib" -Wl,-rpath,"$wgpu/lib" "$@"
 ```
 
-Then build with `BLOOD_CC=/path/to/wgpu-cc`. Without the libraries' headers the build still succeeds, but the app can't open a window.
+Then build with `BLOOD_CC=/path/to/wgpu-clang`. Without the libraries' headers the build still succeeds, but the app can't open a window.
 
 Here the headers and libraries came from unpacked packages and a similar wrapper, so the `apt` line and `/usr/local` haven't been tried on a clean system.
 
@@ -70,7 +70,7 @@ The theme, the divider, the window size, wrapping and the folders opened last ar
 
 External editors, Hunk, resolving conflicts, filtering files, jumping between hunks, scrolling the graph while dragging, the split diff layout, custom key bindings and a theme that follows the system. Recent revsets are remembered only while the window is open.
 
-`ui` itself doesn't have these yet: on Linux a folder dialog, a screen reader, an input method under Wayland and scrolling sideways; everywhere a right click and a resize cursor for the divider.
+The app uses the left mouse button for clicks and drags. The divider has no resize cursor. On Linux, there’s no folder dialog, screen reader support, input method under Wayland or horizontal scrolling.
 
 ## Layout
 

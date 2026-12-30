@@ -992,7 +992,7 @@ fn draw_describe(a: App, t: Tab, r: jjevolved.model.Revision, mut v: ui.View<Msg
         }
     }
     v.on_input({ move e => match e.kind {
-        .Down { .. } => .Send(.Place { row: (std.num.max(0.0, e.y - 8.0) / LINE_H).to_u64(), col: (std.num.max(0.0, e.x - 10.0 + cw / 2.0) / cw).to_u64() })
+        .Down { button: .Left, .. } => .Send(.Place { row: (std.num.max(0.0, e.y - 8.0) / LINE_H).to_u64(), col: (std.num.max(0.0, e.x - 10.0 + cw / 2.0) / cw).to_u64() })
         .Wheel { dx, dy, .. } => .Send(.Wheel { pane: .Sheet, dx, dy })
         _ => .Pass
     } })

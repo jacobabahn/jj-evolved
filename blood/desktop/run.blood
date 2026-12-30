@@ -44,7 +44,7 @@ priv fn finish_writes(office: Office) needs { std.sys.Stdio, std.tasks.Tasks } {
 priv fn window_of(a: App) -> ui.app.WindowSpec {
     ui.app.WindowSpec {
         kind: .Standard {
-            initial_size: ui.app.Size.new(a.prefs.width.to_f32(), a.prefs.height.to_f32()), min: .Some(ui.app.Size.new(720.0, 420.0)), close: .Ask
+            initial_size: ui.Size.new(a.prefs.width.to_f32(), a.prefs.height.to_f32()), min: .Some(ui.Size.new(720.0, 420.0)), close: .Ask
         }
         theme: a.palette.kind(), motion: ui.MotionPref.Reduced, capacity: 512
     }
