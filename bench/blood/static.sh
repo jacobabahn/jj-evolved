@@ -8,10 +8,14 @@ code() { cat "$@" | grep -vE '^\s*(//.*|/\*.*|\*.*)?$' | wc -l; }
 
 echo "load $(cut -d' ' -f1-3 /proc/loadavg)"
 # Everything compiled goes to an empty cache; only the downloaded packages are there already.
-build() { (cd "$work/blood" && XDG_CACHE_HOME="$work/cache" BLOOD_CACHE_DIR="$work/cache" BLOOD_OBJ_CACHE="$work/cache/objs" BLOOD_PKG_CACHE="$work/cache/pkgs" blood build -o "$work/app" >"$work/log" 2>&1) || { cat "$work/log"; exit 1; }; }
+run_blood() {
+  (cd "$work/blood" && BLOOD_CACHE_DIR="$work/cache" blood "$@" >"$work/log" 2>&1) || { cat "$work/log"; exit 1; }
+}
+build() { run_blood --frozen build -o "$work/app"; }
 for i in $(seq "$builds"); do
-  rm -rf "$work/blood" "$work/cache"; mkdir "$work/cache"
-  cp -a "$src/blood" "$work/blood"; rm -rf "$work/blood/.blood/store-main"; cp -r ~/.cache/blood/pkgs "$work/cache/"
+  rm -rf "$work/blood" "$work/cache"; mkdir -m 700 "$work/cache"
+  cp -a "$src/blood" "$work/blood"; rm -rf "$work/blood/.blood/store-main"
+  run_blood pkg fetch
   s=$EPOCHREALTIME; build; echo "blood clean build $(echo "$EPOCHREALTIME - $s" | bc) s"
 done
 s=$EPOCHREALTIME; build; echo "blood build again $(echo "$EPOCHREALTIME - $s" | bc) s"
