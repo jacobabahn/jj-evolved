@@ -811,3 +811,45 @@ test "what is typed for the Git menu acts once and in its own tab" {
     b.on_letter(Letter { tab: 2, news: .Reply { reply: .Failed { request: 0, message: "old" } } }, 2 * SECOND)
     assert b.tabs[0].typed_ahead.len() == 1 && tabs_prepared(b).is_empty()
 }
+
+/// Turns the wheel by one notch, as Linux reports it, over the middle of `id`.
+fn turn_wheel(mut a: App, id: ui.Id, precise: bool) -> f32 {
+    let w = drawn(a)
+    let .Some(r) = w.rect_of(id) else { assert false; return 0.0 }
+    w.input_with(mut a, .Wheel { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0, dy: 120.0, precise, notch: !precise }, draw, { mut s, move msg, move cmds => s.on(move msg, 0); cmds })
+    r.h
+}
+
+test "a notch of the wheel skips no row of a short list" {
+    let a = sample_app(100)
+    let names: Vec<str> = []
+    for i in 0..40 { names.push("file$i") }
+    list_files(mut a, names)
+    a.on(.Resized { info: ui.WindowInfo { w: 720.0, h: 420.0, focused: true } }, 0)
+    let body = ui.key("root").child("main").child("body")
+    let height = turn_wheel(mut a, body.child("side").child("files"), false)
+    assert height < 120.0 && a.tabs[0].files_scroll > 0.0 && a.tabs[0].files_scroll < height
+    // A trackpad says itself how far to go, and a tall pane goes the whole way.
+    a.tabs[0].files_scroll = 0.0
+    let _ = turn_wheel(mut a, body.child("side").child("files"), true)
+    assert a.tabs[0].files_scroll == 120.0
+    let _ = turn_wheel(mut a, body.child("graph"), false)
+    assert a.tabs[0].scroll == 120.0
+}
+
+test "Ctrl+J breaks a line of the description, and does nothing anywhere else" {
+    let a = sample_app(5)
+    let ctrl_j: Msg = .Key { key: .Char { ch: 'j' }, mods: CONFIRM, is_repeat: false }
+    a.on(ctrl_j.clone(), 0)
+    assert a.tabs[0].selected == 0 && a.tabs[0].sheet is .Nothing && a.effects.is_empty()
+    press_key(mut a, .Enter, 0)
+    a.on(ctrl_j.clone(), 0)
+    a.on(.Text { text: "body" }, 0)
+    a.on_paste("\r\none\ntwo")
+    // On a Mac this is Command, which isn't a line feed.
+    assert a.tabs[0].draft.value() == (if is_mac() { "change 0body\none\ntwo" } else { "change 0\nbody\none\ntwo" })
+    assert a.tabs[0].sheet is .Describe { .. } && writes_asked(a) == 0
+    let r = sample_review()
+    r.on(ctrl_j.clone(), 9 * SECOND)
+    assert r.tabs[0].sheet is .Review { .. } && writes_asked(r) == 0
+}

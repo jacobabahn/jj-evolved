@@ -281,7 +281,10 @@ fn draw_thumb(mut v: ui.View<Msg>, p: Palette, w: f32, height: f32, scroll: f32,
 }
 
 fn wheel(e: ui.InputEvent, pane: Pane) -> ui.Reply<Msg> {
-    if e.kind is .Wheel { dx, dy, .. } { .Send(.Wheel { pane, dx, dy }) } else { .Pass }
+    let .Wheel { dx, dy, precise } = e.kind else { return .Pass }
+    // One notch of a mouse wheel is 120 points on Linux, more than a short pane shows. No row may be skipped.
+    let most = std.num.max(LINE_H, e.rect.h - ITEM_H)
+    .Send(.Wheel { pane, dx, dy: if precise { dy } else { std.num.clamp(dy, -most, most) } })
 }
 
 fn draw_graph(a: App, t: Tab, l: Layout, mut v: ui.View<Msg>) {
@@ -993,8 +996,7 @@ fn draw_describe(a: App, t: Tab, r: jjevolved.model.Revision, mut v: ui.View<Msg
     }
     v.on_input({ move e => match e.kind {
         .Down { button: .Left, .. } => .Send(.Place { row: (std.num.max(0.0, e.y - 8.0) / LINE_H).to_u64(), col: (std.num.max(0.0, e.x - 10.0 + cw / 2.0) / cw).to_u64() })
-        .Wheel { dx, dy, .. } => .Send(.Wheel { pane: .Sheet, dx, dy })
-        _ => .Pass
+        _ => wheel(e, .Sheet)
     } })
     v.describe(0, t.draft.value())
     v.row("foot", ui.Box { gap: 6.0, align: .Center }) { mut v =>

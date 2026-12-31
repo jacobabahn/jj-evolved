@@ -4,7 +4,7 @@ A native window for the [Blood port](../README.md): the graph on the left, the f
 
 ## Build and run
 
-Install Blood 0.0.26, Git and jj 0.47.1, and put them on `PATH`. In the `blood` folder:
+Install Blood 0.0.28, Git and jj 0.47.1, and put them on `PATH`. In the `blood` folder:
 
 ```sh
 blood build jjdesktop.main -o jj-evolved-desktop
@@ -15,7 +15,7 @@ Without a path the window asks for one.
 
 ### macOS
 
-Blood 0.0.26 needs macOS 15 or newer on Apple Silicon and the Xcode Command Line Tools 16.3 or newer (`xcode-select --install`). Nothing else has to be installed. The app hasn't been built or run on a Mac yet.
+Blood 0.0.28 needs macOS 15 or newer on Apple Silicon and the Xcode Command Line Tools 16.3 or newer (`xcode-select --install`). Nothing else has to be installed. The app hasn't been built or run on a Mac yet.
 
 ### Linux
 
