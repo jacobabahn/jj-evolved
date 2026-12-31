@@ -131,6 +131,8 @@ pub fn Editor.on_key(mut e: Editor, code: u32, mods: u8) -> bool {
             'k' => e.delete(e.caret, e.line_end())
             'u' => e.delete_to_line_start()
             'd' if shift => e.delete_line()
+            // A line feed arrives as ^J. Some terminals send one for Shift and Enter.
+            'j' if !shift => e.insert("\n")
             // Older terminals send ^- as ^_.
             '-' | '_' => e.undo()
             '.' => e.redo()

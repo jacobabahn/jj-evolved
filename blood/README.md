@@ -4,7 +4,7 @@ A port of the [terminal client](../README.md) to [Blood](https://blood-lang.org)
 
 ## Build and run
 
-Install Blood 0.0.26 and jj 0.47.1, then from this directory:
+Install Blood 0.0.28 and jj 0.47.1, then from this directory:
 
 ```sh
 mkdir -p ../out
