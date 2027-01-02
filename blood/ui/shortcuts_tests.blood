@@ -2,11 +2,11 @@ namespace jjevolved.ui
 
 priv fn shortcuts_test_theme() -> Theme {
     let t = Theme.terminal()
-    t.accent = tui.Color.hex(0x6ed6bdu32)
-    t.muted = tui.Color.hex(0x91a6b7u32)
-    t.commit = tui.Color.hex(0x7dcfffu32)
-    t.change_id = tui.Color.hex(0xc4a7e7u32)
-    t.bookmark = tui.Color.hex(0xe6c384u32)
+    t.accent = ui.tokens.PackedColor.hex(0x6ed6bdu32)
+    t.muted = ui.tokens.PackedColor.hex(0x91a6b7u32)
+    t.commit = ui.tokens.PackedColor.hex(0x7dcfffu32)
+    t.change_id = ui.tokens.PackedColor.hex(0xc4a7e7u32)
+    t.bookmark = ui.tokens.PackedColor.hex(0xe6c384u32)
     t
 }
 
@@ -126,15 +126,15 @@ test "shortcut keys are bold accent and labels are muted" {
     shortcuts_test_render(mut app, lines, theme, 12u16)
     assert app.row(0u64) == "j down  k up"
     let key_j = shortcuts_test_style(app, 0u64, 0u64)
-    assert key_j.fg.eq(theme.accent.to_term())
+    assert key_j.fg.eq(terminal.unpack_color(theme.accent.raw()))
     assert (key_j.attr.bits & ui.tokens.ATTR_BOLD) != 0u16
     let label_d = shortcuts_test_style(app, 2u64, 0u64)
-    assert label_d.fg.eq(theme.muted.to_term())
+    assert label_d.fg.eq(terminal.unpack_color(theme.muted.raw()))
     assert (label_d.attr.bits & ui.tokens.ATTR_BOLD) == 0u16
     let gap = shortcuts_test_style(app, 6u64, 0u64)
-    assert gap.fg.eq(theme.muted.to_term())
+    assert gap.fg.eq(terminal.unpack_color(theme.muted.raw()))
     assert (gap.attr.bits & ui.tokens.ATTR_BOLD) == 0u16
     let key_k = shortcuts_test_style(app, 8u64, 0u64)
-    assert key_k.fg.eq(theme.accent.to_term())
+    assert key_k.fg.eq(terminal.unpack_color(theme.accent.raw()))
     assert (key_k.attr.bits & ui.tokens.ATTR_BOLD) != 0u16
 }

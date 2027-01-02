@@ -262,7 +262,7 @@ priv fn use_screen(
 
 /// False when the terminal is gone.
 priv fn take_events(
-    mut s: State, mut rt: tui.Runtime<Msg>, mut h: terminal.Host, events: [terminal.Event], mut depth: terminal.ColorDepth,
+    mut s: State, mut rt: tui.Runtime<Msg>, mut h: terminal.Host, events: [terminal.Event], mut depth: std.sys.ColorDepth,
 ) -> bool needs { std.os.Libc, std.os.ExitCleanup, terminal.HostSys } {
     for ev in events {
         // A press lands on what is on screen by now; other input can share one render.

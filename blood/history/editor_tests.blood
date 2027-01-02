@@ -145,6 +145,19 @@ test "Editor.on_key types, breaks lines and deletes whole characters" {
     assert editor_state(e) == "Fix it|"
 }
 
+test "a line feed breaks the line, as in the original" {
+    let e = editor_open("a", 40, 5)
+    let keys = terminal.input_stream()
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("\nb\r")
+    loop {
+        let ev = terminal.decode(mut keys, rx.view_of(), 1)
+        if ev is .None { break }
+        if ev is .Key { code, mods, .. } { let _ = e.on_key(code, mods) }
+    }
+    assert e.value() == "a\nb\n"
+}
+
 test "Editor.on_key moves and deletes by line and by word" {
     let e = editor_open("one two\nthree four", 40, 5)
     let ctrl = terminal.MOD_CTRL

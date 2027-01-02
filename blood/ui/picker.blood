@@ -133,6 +133,6 @@ pub fn Picker.draw<Msg>(p: Picker, mut v: tui.View<Msg>, theme: Theme, width: u1
     }
 }
 
-priv fn picker_line<Msg>(mut v: tui.View<Msg>, text: str, mark: str, color: tui.Color, back: tui.Color, width: u16) {
+priv fn picker_line<Msg>(mut v: tui.View<Msg>, text: str, mark: str, color: ui.tokens.PackedColor, back: ui.tokens.PackedColor, width: u16) {
     v.text(" $mark $text", width: .fixed(width), height: .fixed(1), foreground: color, background: back)
 }

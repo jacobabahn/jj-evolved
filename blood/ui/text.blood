@@ -70,7 +70,7 @@ pub fn bookmark_spans<Msg>(mut v: tui.View<Msg>, bookmarks: str, theme: Theme) {
 
 /// Cuts the open rich text's spans from `first` on to `width` columns. What doesn't fit gives way to a "…" in the last
 /// column, in the colour of what it covers. tui's own cut moves the "…" left over a space or half a wide character.
-pub fn cut_spans<Msg>(mut v: tui.View<Msg>, first: u64, width: u16, dots: Option<tui.Color> = .None) {
+pub fn cut_spans<Msg>(mut v: tui.View<Msg>, first: u64, width: u16, dots: Option<ui.tokens.PackedColor> = .None) {
     if width == 0 { return }
     let method = v.width_method
     let last = width.to_u64() - 1
@@ -89,7 +89,7 @@ pub fn cut_spans<Msg>(mut v: tui.View<Msg>, first: u64, width: u16, dots: Option
             let next = std.text.cluster_bounded(v.decl.text, at, end).end
             let cols = ui.tokens.cluster_width_with(v.decl.text, at, next, method)
             if col + cols > last {
-                let color = dots ?? tui.Color.from_raw(v.decl.spans[i].fg)
+                let color = dots ?? ui.tokens.PackedColor.from_raw(v.decl.spans[i].fg)
                 v.decl.spans[i].len = (at - from).to_u32()
                 v.decl.spans.truncate(i + 1)
                 v.decl.span_attr.truncate(i + 1)

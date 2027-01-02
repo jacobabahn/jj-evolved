@@ -81,15 +81,15 @@ test "clean drops controls and expands tabs" {
 
 test "tone_style follows the change preview palette" {
     let theme = jjevolved.ui.Theme.terminal()
-    theme.text = tui.Color.hex(0x010203)
-    theme.muted = tui.Color.hex(0x040506)
-    theme.accent = tui.Color.hex(0x070809)
-    theme.commit = tui.Color.hex(0x0a0b0c)
-    theme.change_id = tui.Color.hex(0x0d0e0f)
-    theme.bookmark = tui.Color.hex(0x101112)
-    theme.number = tui.Color.hex(0x131415)
-    theme.property = tui.Color.hex(0x161718)
-    theme.operator = tui.Color.hex(0x191a1b)
+    theme.text = ui.tokens.PackedColor.hex(0x010203)
+    theme.muted = ui.tokens.PackedColor.hex(0x040506)
+    theme.accent = ui.tokens.PackedColor.hex(0x070809)
+    theme.commit = ui.tokens.PackedColor.hex(0x0a0b0c)
+    theme.change_id = ui.tokens.PackedColor.hex(0x0d0e0f)
+    theme.bookmark = ui.tokens.PackedColor.hex(0x101112)
+    theme.number = ui.tokens.PackedColor.hex(0x131415)
+    theme.property = ui.tokens.PackedColor.hex(0x161718)
+    theme.operator = ui.tokens.PackedColor.hex(0x191a1b)
     assert tone_style(.Keyword, theme) == tui.Style { foreground: theme.change_id, bold: true }
     assert tone_style(.StringLit, theme) == tui.Style { foreground: theme.bookmark }
     assert tone_style(.Comment, theme) == tui.Style { foreground: theme.muted, italic: true }
