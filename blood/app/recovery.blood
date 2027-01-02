@@ -35,7 +35,7 @@ pub struct FileReturn {
 }
 
 /// What is said and done for `goal`.
-fn goal_title(goal: TargetGoal) -> str {
+pub fn goal_title(goal: TargetGoal) -> str {
     match goal {
         .Bookmark { .. } => "Bookmark target"
         .Restore { revision, label, .. } => "Restore $label of ${change_start(revision)} from"
@@ -43,7 +43,7 @@ fn goal_title(goal: TargetGoal) -> str {
     }
 }
 
-fn goal_act(goal: TargetGoal, target: jjevolved.model.Revision) -> MenuAct {
+pub fn goal_act(goal: TargetGoal, target: jjevolved.model.Revision) -> MenuAct {
     match goal {
         .Bookmark { name } => .Confirm { action: .BookmarkMove { name: name.clone(), revision: target.clone() } }
         .Restore { revision, files, .. } => .Confirm { action: .RestoreFiles { revision: revision.clone(), from: .Some(target.clone()), files: files.clone() } }
@@ -52,7 +52,7 @@ fn goal_act(goal: TargetGoal, target: jjevolved.model.Revision) -> MenuAct {
 }
 
 /// Reads what is shown about an entry.
-fn read_about(root: str, about: About) -> str needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+pub fn read_about(root: str, about: About) -> str needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
     match about {
         .Nothing | .File { .. } | .Theme { .. } => ""
         .Text { text } => text.clone()
@@ -110,9 +110,9 @@ priv fn reopened(act: MenuAct, is_longer: bool, at: u64) -> MenuAct {
     .Open { title: title.clone(), rows: rows.clone(), acts: acts.clone(), has_source, previews: previews.clone(), is_longer, selected: at }
 }
 
-fn first_operations() -> MenuRead { .Operations { limit: OLDER } }
+pub fn first_operations() -> MenuRead { .Operations { limit: OLDER } }
 
-fn first_versions(revision: jjevolved.model.Revision) -> MenuRead { .Evolution { revision: revision.clone(), limit: OLDER, operation_id: .None } }
+pub fn first_versions(revision: jjevolved.model.Revision) -> MenuRead { .Evolution { revision: revision.clone(), limit: OLDER, operation_id: .None } }
 
 /// Whether the open list says something about its entries below them.
 fn State.has_abouts(s: State) -> bool { s.mode is .Pick { pick: Pick { kind: .Menu, .. } } && s.menu.previews.any({ a => !(a is .Nothing) }) }
@@ -162,24 +162,28 @@ fn State.restore_files(mut s: State) {
     if s.chosen_files() is .Some((files, targets)) { s.prepare(.RestoreFiles { revision: files.revision.clone(), from: .None, files: targets.paths.clone() }) }
 }
 
-/// `m` in the files list: everything that can be done with the chosen files.
+/// `m` in the files list.
 fn State.open_file_menu(mut s: State) {
-    let .Some((files, targets)) = s.chosen_files() else { return }
-    let r = files.revision.clone()
+    if s.chosen_files() is .Some((files, targets)) { s.act(file_menu(files.revision, targets, s.keys)) }
+}
+
+/// Everything that can be done with the chosen files of `revision`.
+pub fn file_menu(revision: jjevolved.model.Revision, targets: jjevolved.revisions.FileTargets, keys: jjevolved.ui.Keymap) -> MenuAct {
+    let r = revision.clone()
     let label = targets.label.clone()
     let names: Vec<str> = []
     for path in targets.paths { names.push("  ${jjevolved.repository.shown_path(path)}") }
     let about = About.Text { text: "${if names.len() == 1 { "File" } else { "Files" }}:\n${std.text.join(names, "\n")}" }
     let entries: Vec<Entry> = [
-        Entry { key: s.keys.menu_label(.Files, .Split), name: "Split · $label", description: "Put these files in a first change; the split file chooser opens with them ticked", about: about.clone(), does: .Read { what: .SplitFiles { revision: r.clone(), chosen: targets.paths.clone(), label: label.clone() } } }
+        Entry { key: keys.menu_label(.Files, .Split), name: "Split · $label", description: "Put these files in a first change; the split file chooser opens with them ticked", about: about.clone(), does: .Read { what: .SplitFiles { revision: r.clone(), chosen: targets.paths.clone(), label: label.clone() } } }
         Entry { key: "—", name: "Split in diff editor · $label", description: "Choose hunks of only these files in JJ's configured diff editor", about: about.clone(), does: .Tool { tool: .Split { revision: r.clone(), files: targets.paths.clone() } } }
-        Entry { key: s.keys.menu_label(.Files, .Squash), name: "Squash · $label", description: "Open the squash form with these files as its files", about: about.clone(), does: .SquashFiles { files: targets.paths.clone() } }
+        Entry { key: keys.menu_label(.Files, .Squash), name: "Squash · $label", description: "Open the squash form with these files as its files", about: about.clone(), does: .SquashFiles { files: targets.paths.clone() } }
         Entry { key: "—", name: "Squash in diff editor · $label", description: "Choose a destination, then hunks of only these files in JJ's configured diff editor", about: about.clone(), does: .AskTarget { goal: .SquashTool { revision: r.clone(), files: targets.paths.clone(), label: label.clone() } } }
-        Entry { key: s.keys.menu_label(.Files, .Absorb), name: "Absorb · $label", description: "Preview moving only these files' edits into mutable ancestors", about: about.clone(), does: .Confirm { action: .Absorb { revision: r.clone(), files: targets.paths.clone() } } }
-        Entry { key: s.keys.menu_label(.Files, .RestoreFiles), name: "Restore from parent · $label", description: "Preview undoing this change's own edits to these files", about: about.clone(), does: .Confirm { action: .RestoreFiles { revision: r.clone(), from: .None, files: targets.paths.clone() } } }
+        Entry { key: keys.menu_label(.Files, .Absorb), name: "Absorb · $label", description: "Preview moving only these files' edits into mutable ancestors", about: about.clone(), does: .Confirm { action: .Absorb { revision: r.clone(), files: targets.paths.clone() } } }
+        Entry { key: keys.menu_label(.Files, .RestoreFiles), name: "Restore from parent · $label", description: "Preview undoing this change's own edits to these files", about: about.clone(), does: .Confirm { action: .RestoreFiles { revision: r.clone(), from: .None, files: targets.paths.clone() } } }
         Entry { key: "—", name: "Restore from another revision · $label", description: "Choose a revision, then preview giving these files its content here", about, does: .AskTarget { goal: .Restore { revision: r, files: targets.paths.clone(), label: label.clone() } } }
     ]
-    s.act(open("File actions · $label", entries))
+    open("File actions · $label", entries)
 }
 
 /// The list of files behind what is open.

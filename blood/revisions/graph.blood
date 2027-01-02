@@ -32,7 +32,7 @@ pub struct GraphView {
 
 /// A bookmark's label in a row.
 pub struct Label {
-    priv text: str
+    pub text: str
     /// The local bookmark's name, or empty for one on a remote, which can't be moved.
     pub name: str
     pub has_conflict: bool = false
@@ -86,7 +86,10 @@ pub fn GraphView.set_navigation(mut g: GraphView, matches: Vec<str>, outside: Ve
 
 /// Labels the revisions with their bookmarks and how those compare with the remotes. Call it after `set_content`, which
 /// goes back to jj's own text.
-pub fn GraphView.set_bookmarks(mut g: GraphView, bookmarks: Vec<jjevolved.model.Bookmark>) {
+pub fn GraphView.set_bookmarks(mut g: GraphView, bookmarks: Vec<jjevolved.model.Bookmark>) { g.labels = .Some(bookmark_labels(bookmarks)) }
+
+/// The labels for the bookmarks on each commit, by commit ID.
+pub fn bookmark_labels(bookmarks: Vec<jjevolved.model.Bookmark>) -> Map<str, Vec<Label>> {
     // The bookmarks of a name, by their indexes.
     let named: Map<str, Vec<u64>> = Map.new()
     for i in 0..bookmarks.len() {
@@ -104,7 +107,7 @@ pub fn GraphView.set_bookmarks(mut g: GraphView, bookmarks: Vec<jjevolved.model.
             labels.insert(id.clone(), move there)
         }
     }
-    g.labels = .Some(move labels)
+    labels
 }
 
 /// The label of bookmark `at`, given those of the same name. A local one has * when it is on no remote, and ↑ and ↓ with
@@ -280,7 +283,7 @@ pub fn GraphView.set_content(mut g: GraphView, move snapshot: jjevolved.model.Sn
 
 /// Where `old`, once at index `at`, is in `next`: its commit, else the only revision with its change ID, else the same
 /// place.
-priv fn graph_recover(next: jjevolved.model.Snapshot, old: jjevolved.model.Revision, at: u64) -> u64 {
+pub fn graph_recover(next: jjevolved.model.Snapshot, old: jjevolved.model.Revision, at: u64) -> u64 {
     let same_change: u64 = 0
     let found: u64 = 0
     for i in 0..next.revisions.len() {

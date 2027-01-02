@@ -123,12 +123,30 @@ pub fn Completions.next(mut c: Completions, is_backwards: bool) -> Option<(str, 
         .Some(at) => if is_backwards { (at + n - 1) % n } else { (at + 1) % n }
         .None => if is_backwards { n - 1 } else { 0 }
     }
+    c.take(at)
+}
+
+/// Takes suggestion `at`. The field's new text and caret, or none when there is no such suggestion.
+pub fn Completions.take(mut c: Completions, at: u64) -> Option<(str, u64)> {
+    if at >= c.items.len() { return .None }
     c.at = .Some(at)
     let item = c.items[at]
     let text = "${c.typed[0..item.start]}${item.text}${c.typed[item.end..]}"
     let caret = item.start + item.caret
     c.taken = .Some((text.clone(), caret))
     .Some((text, caret))
+}
+
+/// One suggestion, as a list shows it.
+pub struct Offer { pub label: str, pub detail: str, pub is_taken: bool }
+
+/// The first `limit` suggestions. `Completions.take` takes one by its place among them.
+pub fn Completions.offers(c: Completions, limit: u64) -> Vec<Offer> {
+    let out: Vec<Offer> = []
+    for i in 0..std.num.min(limit, c.items.len()) {
+        out.push(Offer { label: c.items[i].label.clone(), detail: c.items[i].detail.clone(), is_taken: c.at == .Some(i) })
+    }
+    out
 }
 
 /// Draws up to four suggestions and how many there are, on five rows.

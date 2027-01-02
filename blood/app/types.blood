@@ -329,8 +329,10 @@ pub struct State {
     pub search: Search = Search {}
     /// The revisions that a search or a list of destinations looks through, while either is open.
     pub candidates: Vec<jjevolved.model.Revision> = []
-    /// Keys pressed while those are read, which are for the field that opens then: code, modifiers and whether it was held.
+    /// Keys pressed while those or the Git menu are read, which are for what opens then: code, modifiers and whether it was held.
     pub typed_ahead: Vec<(u32, u8, bool)> = []
+    /// Whether the menu being read is the Git menu, whose keys can be pressed before it is there.
+    pub is_git_menu: bool = false
     pub before_search: Option<BeforeSearch> = .None
     /// When to act on what was typed last, once no more is.
     pub search_at_ns: Option<u64> = .None

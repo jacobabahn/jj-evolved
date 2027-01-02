@@ -281,7 +281,7 @@ priv fn with_hint(message: str) -> str {
 /// The newest operation, if it is `previous` or was made directly on it. Otherwise another jj command came in between. When
 /// the command before made none, one made on `previous` is another command's, so callers also check what they rely on.
 priv fn operation_after(root: str, previous: str) -> Option<str> needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
-    let line = run(root, ["--ignore-working-copy", "op", "log", "--no-graph", "--limit", "1", "-T", "id ++ \" \" ++ parents.map(|p| p.id()).join(\",\")"])?.trim()
+    let line = run_log(root, ["--ignore-working-copy", "op", "log", "--no-graph", "--limit", "1", "-T", "id ++ \" \" ++ parents.map(|p| p.id()).join(\",\")"])?.trim()
     if line.starts_with("$previous ") { return .Some(previous.clone()) }
     if line.ends_with(" $previous") { .Some(line.split(" ")[0].clone()) } else { .None }
 }
@@ -556,7 +556,7 @@ priv fn after_fetches(e: jjevolved.model.ApplyError, fetched: [str], remote: str
 priv fn is_own(root: str, operation_id: str, command: str) -> bool needs { std.sys.Process, std.sys.Env } {
     // jj 0.47.1 warns about the older name.
     for field in ["attributes", "tags"] {
-        let recorded = run(root, ["--ignore-working-copy", "--at-op", operation_id.clone(), "op", "log", "--no-graph", "--limit", "1", "-T", "stringify(self.$field())"]) ?? ""
+        let recorded = run_log(root, ["--ignore-working-copy", "--at-op", operation_id.clone(), "op", "log", "--no-graph", "--limit", "1", "-T", "stringify(self.$field())"]) ?? ""
         if !recorded.is_empty() { return recorded.starts_with("args: jj --no-pager '--color=never' $command ") }
     }
     false
@@ -575,7 +575,7 @@ priv fn working_copy_commit(root: str, operation_id: str) -> str needs { std.sys
 /// Whether `head` only joins the fetch with a snapshot of the folder as it was before the fetch, which holds the edits made meanwhile.
 priv fn joins_snapshot(root: str, head: str, before: str, fetched: str) -> bool needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
     let template = "parents.map(|p| p.id() ++ \" \" ++ p.parents().map(|q| q.id()).join(\",\") ++ \" \" ++ p.snapshot()).join(\"\\n\")"
-    let parents = run(root, ["--ignore-working-copy", "--at-op", head.clone(), "op", "log", "--no-graph", "--limit", "1", "-T", template])?.trim().split("\n")
+    let parents = run_log(root, ["--ignore-working-copy", "--at-op", head.clone(), "op", "log", "--no-graph", "--limit", "1", "-T", template])?.trim().split("\n")
     parents.len() == 2 && parents.any({ p => p.starts_with("$fetched ") }) && parents.any({ p => p.ends_with(" $before true") })
 }
 

@@ -1,0 +1,141 @@
+/// The run loop: the window, the background tasks, and what passes between them.
+namespace jjdesktop
+
+/// Shows the workspaces at `paths` until the window closes. Returns the exit status.
+pub fn run(paths: Vec<str>) -> u8 needs {
+    std.sys.Process, std.sys.Env, std.sys.ProcSys, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, ui.WindowHost, PipeSys
+} {
+    let office = Office.new() ?? {
+        std.sys.Stdio.eprintln("jj-evolved-desktop: too many files are open")
+        return 2
+    }
+    let status = with_tasks(office, 0, paths)
+    Office.release(move office)
+    status
+}
+
+/// Starts tasks `i..` and then shows the window. Each call holds one task, which ends before the call does.
+priv fn with_tasks(office: Office, i: u64, paths: Vec<str>) -> u8 needs {
+    std.sys.Process, std.sys.Env, std.sys.ProcSys, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, ui.WindowHost
+} {
+    if i == task_count() {
+        let status = show(paths, office)
+        finish_writes(office)
+        office.close()
+        // Nothing else is worth waiting for, such as jj still reading a large history.
+        std.sys.Process.exit(status)
+        return status
+    }
+    scope {
+        let task = fork { run_task(office, i) }
+        let status = with_tasks(office, i + 1, paths)
+        std.tasks.Task.join_ok(move task)
+        status
+    }
+}
+
+/// Waits for a write that is still running. It has a time limit, so this ends.
+priv fn finish_writes(office: Office) needs { std.sys.Stdio, std.tasks.Tasks } {
+    if !office.is_writing() { return }
+    std.sys.Stdio.eprintln("Waiting for jj to finish the operation. This can take up to two minutes…")
+    while office.is_writing() { std.tasks.sleep(std.time.Duration { ns: 10_000_000 }) ?? () }
+}
+
+priv fn window_of(a: App) -> ui.app.WindowSpec {
+    ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: ui.Size.new(a.prefs.width.to_f32(), a.prefs.height.to_f32()), min: .Some(ui.Size.new(720.0, 420.0)), close: .Ask
+        }
+        theme: a.palette.kind(), motion: ui.MotionPref.Reduced, capacity: 512
+    }
+}
+
+fn title_of(a: App) -> str {
+    if !a.has_tab() { return "jj-evolved" }
+    "${tab_title(a, a.at)} — jj-evolved"
+}
+
+priv fn shell(a: App, wake: i32, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    sh.window_with(ui.app.MAIN, title_of(a), window_of(a))
+    sh.on_close(.Close)
+    sh.on_change({ info => .Resized { info } })
+    sh.every("check", std.time.Duration { ns: 2_000_000_000 }, .Tick)
+    sh.fd(wake, .Nothing)
+    if a.due() is .Some(at) { sh.at("due", at, .Due) }
+    if a.wants_focus || a.focus_place() != a.focus_at { sh.every("focus", std.time.Duration { ns: 4_000_000 }, .Nothing) }
+}
+
+priv fn show(paths: Vec<str>, office: Office) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, ui.WindowHost } {
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    let absolute: Vec<str> = []
+    for p in paths { absolute.push(p.clone()) }
+    let a = App.new(read_prefs(), absolute, std.perf.now_ns())
+    let has_opened = false
+    r.wake_now()
+    while r.next(mut a, { s, mut sh => shell(s, office.wake_in, mut sh) }, { _id, s, mut v => draw(s, mut v) }, { mut s, move msg, mut cmds => take(mut s, move msg, mut cmds) }) {
+        if !has_opened {
+            if !r.is_open(ui.app.MAIN) { break }
+            has_opened = true
+        }
+        office.answer_wake()
+        let is_changed = false
+        while office.inbox.try_recv() is .Ok(letter) {
+            a.on_letter(move letter, std.perf.now_ns())
+            is_changed = true
+        }
+        if carry_out(mut a, office, r.window_handle(ui.app.MAIN)) { return 0 }
+        if is_changed { let _ = r.send(mut a, ui.app.MAIN, .Nothing, { mut s, move msg, mut cmds => take(mut s, move msg, mut cmds) }) }
+        if carry_out(mut a, office, r.window_handle(ui.app.MAIN)) { return 0 }
+    }
+    if has_opened { return 0 }
+    std.sys.Stdio.eprintln("jj-evolved-desktop: can't open a window. See blood/desktop/README.md for what it needs.")
+    2
+}
+
+fn take(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    a.on(move msg, std.perf.now_ns())
+    let place = a.focus_place()
+    // The toolkit forgets a request for what isn't drawn yet, so that waits for the timer in `shell`.
+    if (a.wants_focus || place != a.focus_at) && a.drawn_focus.load(.Acquire) == place {
+        cmds.focus(focus_of(a))
+        a.wants_focus = false
+        a.focus_at = place
+    }
+}
+
+/// Does what the state asked for. True when the app should end.
+priv fn carry_out(mut a: App, office: Office, window: u64) -> bool needs { ui.WindowHost } {
+    while (try a.effects.remove(0)).ok() is .Some(effect) {
+        match move effect {
+            .Order { slot, order } => send(office.desks[slot], move order)
+            .Write { slot, tab, root, prepared } => office.desks[slot].write(tab, root, move prepared)
+            .Stop { slot } => office.desks[slot].ask_stop()
+            .Save { prefs } => { let _ = office.prefs.send(move prefs) }
+            .Paste => if ui.engine.host_clipboard_read(window) is .Some(text) { a.on_paste(text) }
+            .Copy { text } => { let _ = ui.engine.host_clipboard_write(window, text) }
+            .Quit => return true
+        }
+    }
+    false
+}
+
+priv fn send(d: Desk, move order: Order) {
+    match move order {
+        .Follow { tab, root } => { let _ = d.diffs.send(.Follow { tab, root }) }
+        .Close => {
+            d.want(std.u64.MAX)
+            let _ = d.diffs.send(.Close)
+            let _ = d.history.send(.Close)
+        }
+        .Job { tab, job } => if job is .Diff { .. } | .About { .. } {
+            d.want(jjevolved.app.request_of(job))
+            let _ = d.diffs.send(.Job { tab, job })
+        } else { let _ = d.history.send(.Job { tab, job }) }
+        .Find { tab, find } => {
+            d.sought.store(find.request, .Release)
+            let _ = d.history.send(.Find { tab, find })
+        }
+        other => { let _ = d.history.send(move other) }
+    }
+}

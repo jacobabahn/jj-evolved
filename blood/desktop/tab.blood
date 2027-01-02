@@ -1,0 +1,449 @@
+/// One workspace: its graph, its files and its diff, and what answers do to them.
+namespace jjdesktop
+
+/// Asks the history task for `job`.
+fn Tab.run(mut t: Tab, move job: jjevolved.app.Job) {
+    let slot = t.slot
+    let tab = t.id
+    t.effects.push(.Order { slot, order: .Job { tab, job: move job } })
+}
+
+/// The digits of the largest line number in the diff.
+pub fn gutter_digits(d: jjevolved.preview.Diff) -> u32 {
+    let most: u32 = 3
+    for f in d.files { most = std.num.max(most, f.digits) }
+    most
+}
+
+/// The line number, the sign and the space around them.
+pub fn gutter_width(digits: u32, char_w: f32) -> f32 { (digits.to_f32() + 2.0) * char_w + 14.0 }
+
+/// Cuts the diff into rows again when the width or wrapping changed, keeping the line at the top where it is.
+fn Tab.fit(mut t: Tab) {
+    let cols = if t.view.is_wrapped { t.view.cols } else { 0 }
+    if t.rows.cols != cols || t.rows.starts.len() != t.diff.lines.len() + 1 {
+        let top = if t.rows.count() == 0 || t.rows.starts.len() != t.diff.lines.len() + 1 { 0 } else { t.rows.line_at((t.diff_scroll / LINE_H).to_u64()) }
+        t.rows = DiffRows.of(t.diff, cols)
+        if top > 0 { t.diff_scroll = t.rows.starts[top].to_f32() * LINE_H }
+    }
+    t.diff_scroll = clamp_scroll(t.diff_scroll, t.rows.count().to_f32() * LINE_H, t.view.diff_h)
+    t.scroll = clamp_scroll(t.scroll, t.snapshot.graph.len().to_f32() * ROW_H, t.view.body_h)
+    t.files_scroll = clamp_scroll(t.files_scroll, (t.files.len() + 1).to_f32() * FILE_H, t.view.files_h)
+    if !(t.sheet is .Nothing) {
+        if t.page_rows.cols != t.view.page_cols { t.page_rows = DiffRows.of(t.page, t.view.page_cols) }
+        t.page_scroll = clamp_scroll(t.page_scroll, t.page_height(), t.view.page_h)
+    }
+}
+
+/// The height of what a sheet shows: a review's own lines and the text under them.
+fn Tab.page_height(t: Tab) -> f32 { (t.page_head.len() + t.page_rows.count()).to_f32() * LINE_H }
+
+fn clamp_scroll(at: f32, content: f32, view: f32) -> f32 { std.num.max(0.0, std.num.min(at, content - view)) }
+
+/// The scroll position nearest to `scroll` that shows `top..top + height`.
+fn reveal(scroll: f32, top: f32, height: f32, view: f32) -> f32 {
+    if top < scroll || height > view { top } else if top + height > scroll + view { top + height - view } else { scroll }
+}
+
+fn Tab.say(mut t: Tab, message: str, is_error: bool) {
+    t.message = message.clone()
+    t.is_error = is_error
+}
+
+/// Says something that stays until it is dismissed.
+fn Tab.hold(mut t: Tab, text: str, is_error: bool) { t.notices.push(Notice { text: text.clone(), is_error }) }
+
+pub fn Tab.selection(t: Tab) -> Option<jjevolved.model.Revision> { t.snapshot.revisions.get_cloned(t.selected) }
+
+/// The rows of revision `at`: where it starts and how many it has.
+fn Tab.revision_rows(t: Tab, at: u64) -> (u64, u64) {
+    if at >= t.headings.len() { return (0, 0) }
+    let from = t.headings[at]
+    let n: u64 = 1
+    while from + n < t.snapshot.graph.len() && t.snapshot.graph[from + n] is .Description { rev, .. } && rev == at { n += 1 }
+    (from, n)
+}
+
+fn Tab.reveal_selection(mut t: Tab) {
+    let (from, n) = t.revision_rows(t.selected)
+    if n > 0 { t.scroll = reveal(t.scroll, from.to_f32() * ROW_H, n.to_f32() * ROW_H, t.view.body_h) }
+}
+
+/// Selects revision `at` and shows it.
+fn Tab.select(mut t: Tab, at: u64, now: u64) {
+    let n = t.snapshot.revisions.len()
+    if n == 0 { return }
+    let to = std.num.min(at, n - 1)
+    let is_same = to == t.selected
+    t.selected = to
+    t.reveal_selection()
+    if !is_same { t.arrive(now) }
+}
+
+fn Tab.move_by(mut t: Tab, delta: i64, now: u64) {
+    let at = t.selected
+    t.select(if delta < 0 { at.saturating_sub(std.i64.unsigned_abs(delta)) } else { at + delta.to_u64() }, now)
+    t.load_more_near_end(now)
+}
+
+/// The selection is on another revision: reads its files and diff. While it keeps moving, only where it stops counts.
+fn Tab.arrive(mut t: Tab, now: u64) {
+    let is_moving = now < t.last_move_ns + SETTLE_NS * 2
+    t.last_move_ns = now
+    t.file = .None
+    t.files_scroll = 0.0
+    if is_moving {
+        t.diff_at = .Some(now + SETTLE_NS)
+        t.diff_request += 1
+        return
+    }
+    t.load_details()
+}
+
+/// Reads the files and the diff of the selected revision.
+fn Tab.load_details(mut t: Tab) {
+    t.diff_at = .None
+    let .Some(revision) = t.selection() else {
+        t.files = []
+        t.files_of = ""
+        t.diff_state = .Empty
+        t.diff_of = ""
+        return
+    }
+    if t.files_of != revision.commit_id {
+        t.files_request += 1
+        let request = t.files_request
+        t.run(.Files { request, revision: revision.clone() })
+    }
+    t.load_diff()
+}
+
+fn Tab.load_diff(mut t: Tab) {
+    if t.has_about {
+        t.owes_diff = true
+        return
+    }
+    let .Some(revision) = t.selection() else { return }
+    let path: Option<str> = if t.file is .Some(i) && i < t.files.len() { .Some(t.files[i].path.clone()) } else { .None }
+    let of = "${revision.commit_id} ${path.clone() ?? ""}"
+    if t.diff_of == of && t.diff_state is .Shown { return }
+    t.diff_of = of
+    t.diff_request += 1
+    let request = t.diff_request
+    // What is shown stays until the new one is there, unless that takes long.
+    if !(t.diff_state is .Shown) { t.diff_state = .Loading }
+    t.is_diff_pending = true
+    t.run(.Diff { request, revision, path })
+}
+
+/// Reads the history again, keeping the revset, the count and the selection.
+fn Tab.refresh(mut t: Tab, now: u64) {
+    if t.root.is_empty() || t.is_busy { return }
+    let limit = t.limit
+    t.load(.Load, limit, now)
+}
+
+fn Tab.load(mut t: Tab, work: Work, limit: u64, now: u64) {
+    let revset: Option<str> = if t.revset.is_empty() { .None } else { .Some(t.revset.clone()) }
+    t.load_revset(work, revset, limit, now)
+}
+
+/// What a load has to read for the revisions shown from outside the revset.
+priv fn Tab.kept(t: Tab) -> jjevolved.app.Kept { jjevolved.app.Kept { around: if t.behind.is_some() { t.selection() } else { .None } } }
+
+fn Tab.load_revset(mut t: Tab, work: Work, move revset: Option<str>, limit: u64, now: u64) {
+    t.request += 1
+    t.is_busy = true
+    t.is_checking = false
+    t.work = work
+    t.last_snapshot_ns = now
+    t.wants_snapshot = false
+    // What a sheet says about a failed write stays.
+    t.say(match work { .More => "Loading more history…", .AfterWrite | .AfterFailedWrite => "Refreshing…", _ => "Loading history…" }, false)
+    let request = t.request
+    let keep = t.kept()
+    t.run(.Load { request, revset, limit, keep })
+}
+
+fn Tab.load_more(mut t: Tab, now: u64) {
+    if t.is_busy || t.behind.is_some() || !t.snapshot.has_more { return }
+    let limit = t.limit + std.num.max(PAGE, t.limit / 2)
+    t.load(.More, limit, now)
+}
+
+/// Looks for changes made elsewhere.
+fn Tab.check(mut t: Tab, now: u64) {
+    let snapshot = t.wants_snapshot || now >= t.last_snapshot_ns + SNAPSHOT_NS
+    if snapshot {
+        t.last_snapshot_ns = now
+        t.wants_snapshot = false
+    }
+    t.request += 1
+    t.is_checking = true
+    let request = t.request
+    let revset = t.revset.clone()
+    let limit = t.limit
+    let seen = t.operation.clone()
+    let keep = t.kept()
+    t.run(.Check { request, revset, limit, seen, snapshot, keep })
+}
+
+/// Reads on before the end of what is loaded comes into view.
+fn Tab.load_more_near_end(mut t: Tab, now: u64) {
+    let left = t.snapshot.graph.len().to_f32() * ROW_H - t.scroll - t.view.body_h
+    if t.snapshot.has_more && !t.is_busy && left < t.view.body_h { t.load_more(now) }
+}
+
+fn Tab.on_reply(mut t: Tab, move reply: jjevolved.app.Reply, now: u64) {
+    match move reply {
+        .Loaded { request, revset, limit, operation, snapshot, bookmarks, found } => {
+            if request != t.request { return }
+            t.on_loaded(revset, limit, operation, move snapshot, bookmarks, now)
+            t.keep_around(found, now)
+        }
+        .Bookmarked { request, bookmarks } => {
+            // Good for as long as no newer load has answered.
+            if request > t.request || t.is_busy { return }
+            t.labels = .Some(jjevolved.revisions.bookmark_labels(bookmarks))
+            t.bookmarks = move bookmarks
+            t.completions.bookmarks = t.bookmarks.clone()
+        }
+        .Unchanged { request } => if request == t.request {
+            t.is_checking = false
+            if !t.check_error.is_empty() {
+                t.check_error = ""
+                t.say("", false)
+            }
+        }
+        .Failed { request, message } => {
+            if request != t.request { return }
+            if t.is_checking {
+                t.is_checking = false
+                // The same failure every two seconds is said once.
+                if message != t.check_error { t.say("Refreshing failed: $message", true) }
+                t.check_error = message
+                return
+            }
+            match t.work {
+                .Prepare | .PrepareNow | .Scope | .Read | .Menu | .Reveal | .Navigate | .Revset => return t.on_not_prepared(message)
+                .AfterWrite => {
+                    t.written = .None
+                    t.hold("The operation succeeded, but reading the history again failed. Refresh, and don't repeat the action. $message", true)
+                }
+                _ => {}
+            }
+            t.is_busy = false
+            t.last_error = message.clone()
+            t.say(message, true)
+        }
+        .Prepared { request, prepared } => if request == t.request { t.on_prepared(move prepared) }
+        .Scoped { request, scope } => if request == t.request && t.work is .Scope { t.on_scoped(move scope) }
+        .StatusRead { request, text, is_error } => if request == t.request && t.work is .Read {
+            t.is_busy = false
+            t.say("", false)
+            t.show_text(if is_error { "The status couldn't be read" } else { "Working copy" }, text)
+        }
+        .MenuAnswered { request, act } => if request == t.request { t.on_menu(act) }
+        .Revealed { request, around } => if request == t.request { t.on_revealed(move around, now) }
+        .Navigated { request, targets, .. } => if request == t.request { t.on_navigated(move targets, now) }
+        .SymbolsRead { symbols } => if symbols is .Some(read) { t.on_symbols(read) }
+        .Written { failure, applied } => t.on_written(failure, applied, now)
+        .Filed { request, revision, files } => {
+            if request != t.files_request { return }
+            // The same file stays open when the change was rewritten.
+            let kept: Option<str> = if t.file is .Some(i) && i < t.files.len() { .Some(t.files[i].path.clone()) } else { .None }
+            t.files = move files
+            t.files_of = revision.commit_id.clone()
+            t.follow_marks(revision.change_id)
+            t.file = if kept is .Some(path) { t.files.find_index({ f => f.path == path }) } else { .None }
+            if kept.is_some() { t.load_diff() }
+        }
+        .FilesFailed { request, message } => if request == t.files_request {
+            t.files = []
+            t.files_of = ""
+            t.say(message, true)
+        }
+        .Diffed { request, diff, .. } => {
+            if request == t.about_request { return if t.has_about { t.set_page(move diff) } }
+            if request != t.diff_request { return }
+            t.is_diff_pending = false
+            t.show_diff(move diff)
+            t.diff_state = .Shown
+        }
+        .DiffFailed { request, message } => {
+            if request == t.about_request { return if t.has_about { t.set_page(jjevolved.preview.parse(message)) } }
+            if request != t.diff_request { return }
+            t.is_diff_pending = false
+            t.show_diff(jjevolved.preview.parse(message))
+            t.diff_state = .Failed
+        }
+        _ => {}
+    }
+}
+
+/// Shows another diff from its top.
+fn Tab.show_diff(mut t: Tab, move diff: jjevolved.preview.Diff) {
+    t.diff = move diff
+    t.rows = DiffRows { starts: [0], cols: std.u64.MAX }
+    t.diff_scroll = 0.0
+    t.diff_x = 0.0
+}
+
+fn Tab.on_loaded(
+    mut t: Tab, revset: str, limit: u64, operation: str, move snapshot: jjevolved.model.Snapshot, bookmarks: Option<Vec<jjevolved.model.Bookmark>>, now: u64,
+) {
+    // The rows are others now, so what is dragged stays where it was.
+    let _ = t.cancel_drag()
+    let is_first = t.snapshot.revisions.is_empty()
+    let work = t.work
+    let was_checking = t.is_checking
+    let before = t.selection()
+    let offset = t.headings.get_cloned(t.selected) ?? 0
+    let is_changed = t.operation != operation
+    if t.default_revset.is_none() { t.default_revset = .Some(revset.clone()) }
+    t.revset = revset.clone()
+    t.limit = limit
+    t.operation = operation.clone()
+    t.check_error = ""
+    t.is_busy = false
+    t.is_checking = false
+    // The view from outside the revset, if there is one, is put back by `keep_around`.
+    if t.behind is .Some(behind) {
+        before = behind.snapshot.revisions.get_cloned(behind.selected)
+        t.selected = behind.selected
+        t.scroll = behind.scroll
+        t.take_graph(behind.snapshot.clone())
+        offset = t.headings.get_cloned(t.selected) ?? 0
+    }
+    let selected: u64 = if before is .Some(old) { jjevolved.revisions.graph_recover(snapshot, old, t.selected) } else {
+        snapshot.revisions.find_index({ r => r.is_working_copy }) ?? 0
+    }
+    t.selected = selected
+    // The selection stays at its height on screen when rows came or went above it.
+    t.take_graph(move snapshot)
+    // At the very top, new rows are to be seen instead.
+    if t.scroll < 1.0 { t.reveal_selection() }
+    else if !is_first && selected < t.headings.len() { t.scroll = std.num.max(0.0, t.scroll + (t.headings[selected].to_f32() - offset.to_f32()) * ROW_H) }
+    if bookmarks is .Some(all) {
+        t.labels = .Some(jjevolved.revisions.bookmark_labels(all))
+        t.bookmarks = all.clone()
+    } else { t.labels = .None }
+    if !was_checking || t.is_error { t.say("", false) }
+    if is_first { t.reveal_selection() }
+    if work is .Revset && !was_checking {
+        t.recent = jjevolved.revisions.record_revset(t.recent, t.list.field.value)
+        t.query = ""
+        t.matches = []
+        t.close_all()
+        t.reveal_selection()
+    }
+    if is_changed { t.search_again() }
+    if t.behind.is_some() { return }
+    if work is .AfterWrite && !was_checking { t.finish_written() }
+    if work is .AfterFailedWrite && !was_checking {
+        t.follow_described()
+        t.follow_listed()
+    }
+    // A diff's header names the bookmarks and the working copy, which can change without the commit.
+    let now_selected = t.selection()
+    let is_same = before is .Some(x) && now_selected is .Some(y) && x.commit_id == y.commit_id && x.bookmarks == y.bookmarks && x.is_working_copy == y.is_working_copy
+    if !is_same {
+        t.diff_of = ""
+        t.load_details()
+    }
+    let _ = now
+}
+
+fn Tab.select_file(mut t: Tab, at: Option<u64>) {
+    if at is .Some(i) && i >= t.files.len() { return }
+    t.file = at
+    if at is .Some(i) { let _ = t.picks.select(i) }
+    let row = if at is .Some(i) { i + 1 } else { 0 }
+    t.files_scroll = reveal(t.files_scroll, row.to_f32() * FILE_H, FILE_H, t.view.files_h)
+    t.load_diff()
+}
+
+/// The files were read again: marks stay on those of the same change.
+priv fn Tab.follow_marks(mut t: Tab, change_id: str) {
+    if t.picks_of != change_id { t.picks = jjevolved.revisions.FileList.new() }
+    t.picks_of = change_id.clone()
+    let gone = t.picks.set_files(t.files.clone())
+    if gone > 0 { t.say("$gone marked file${if gone == 1 { "" } else { "s" }} left the change.", false) }
+}
+
+/// Marks file `at`, or the highlighted one, or takes its mark away.
+fn Tab.mark_file(mut t: Tab, at: Option<u64>) {
+    let .Some(i) = at else { return t.say("Highlight a file to mark it.", false) }
+    if i >= t.files.len() || t.files_of != t.picked_commit() { return }
+    let _ = t.picks.select(i)
+    t.picks.toggle_mark()
+    if t.file is .Some(own) { let _ = t.picks.select(own) }
+}
+
+fn Tab.clear_marks(mut t: Tab) {
+    let n = t.picks.clear_marks()
+    t.say(if n == 0 { "No files are marked." } else { "Unmarked $n file${if n == 1 { "" } else { "s" }}." }, false)
+}
+
+/// The commit whose files can be marked, or empty.
+priv fn Tab.picked_commit(t: Tab) -> str { match t.snapshot.revisions.get_view(t.selected) { .Some(r) => r.commit_id.clone(), .None => "" } }
+
+fn Tab.step_file(mut t: Tab, is_down: bool) {
+    let to: Option<u64> = match t.file {
+        .None => if is_down && !t.files.is_empty() { .Some(0) } else { .None }
+        .Some(i) => if is_down { .Some(std.num.min(i + 1, t.files.len() - 1)) } else if i == 0 { .None } else { .Some(i - 1) }
+    }
+    t.select_file(to)
+}
+
+fn Tab.scroll_diff(mut t: Tab, pages: f32) {
+    t.diff_scroll += pages * t.view.diff_h
+}
+
+fn Tab.scroll_to_end(mut t: Tab, is_end: bool) {
+    t.diff_scroll = if is_end { t.rows.count().to_f32() * LINE_H } else { 0.0 }
+}
+
+/// Escape: leaves whatever is open, one step at a time.
+fn Tab.cancel(mut t: Tab) {
+    if !t.notices.is_empty() { let _ = try t.notices.remove(0) } else if !(t.pane is .History) { t.pane = .History } else if t.is_error { t.say("", false) }
+}
+
+
+fn Tab.take_graph(mut t: Tab, move snapshot: jjevolved.model.Snapshot) {
+    let headings = Vec.filled(snapshot.revisions.len(), 0u64)
+    let i = snapshot.graph.len()
+    while i > 0 {
+        i -= 1
+        if snapshot.graph[i] is .Revision { rev, .. } && rev < headings.len() { headings[rev] = i }
+    }
+    t.headings = headings
+    t.snapshot = move snapshot
+}
+
+/// After a load: revisions shown from outside the revset stay while the selected one exists. The graph behind them is new too.
+fn Tab.keep_around(mut t: Tab, move found: jjevolved.app.Found, now: u64) {
+    if t.behind.is_none() { return }
+    let snapshot = t.snapshot.clone()
+    let selected = t.selected
+    let scroll = t.scroll
+    if found.around is .Some(around) && t.written.is_none() && !(t.work is .Revset) {
+        t.behind = .Some(Behind { snapshot, selected, scroll })
+        t.show_around(around.clone(), now)
+        t.diff_of = ""
+        t.load_details()
+        if t.work is .AfterFailedWrite {
+            t.follow_described()
+            t.follow_listed()
+        }
+        return
+    }
+    t.leave_view()
+    if t.work is .AfterFailedWrite {
+        t.follow_described()
+        t.follow_listed()
+    }
+    if t.written.is_some() { t.finish_written() }
+    t.diff_of = ""
+    t.load_details()
+}

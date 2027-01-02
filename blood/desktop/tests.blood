@@ -1,0 +1,855 @@
+/// The window without a window: what keys and answers do to the state, and what is drawn for it.
+namespace jjdesktop
+
+fn sample_revision(i: u64) -> jjevolved.model.Revision {
+    let n = "${1000000 + i}"
+    jjevolved.model.Revision {
+        commit_id: "c${n}c${n}", change_id: "k${n}klmnopqr", change_prefix: "k${n}", description: "change $i\n", author: "Test User"
+        bookmarks: "", tags: "", parents: ["c${1000001 + i}c${1000001 + i}"], is_working_copy: i == 0, has_conflict: false
+    }
+}
+
+fn sample_snapshot(n: u64) -> jjevolved.model.Snapshot {
+    let revisions: Vec<jjevolved.model.Revision> = []
+    let graph: Vec<jjevolved.model.GraphRow> = []
+    for i in 0..n {
+        revisions.push(sample_revision(i))
+        graph.push(.Revision { rev: i, prefix: if i == 0 { "@  " } else { "○  " } })
+        graph.push(.Description { rev: i, prefix: "│  " })
+    }
+    jjevolved.model.Snapshot { root: "/w", revisions, graph, has_more: false }
+}
+
+fn sample_loaded(request: u64, n: u64, operation: str) -> Letter {
+    Letter { tab: 1, news: .Reply { reply: .Loaded { request, revset: "all()", limit: 200, operation: operation.clone(), snapshot: sample_snapshot(n), bookmarks: .Some([]) } } }
+}
+
+/// The window with one workspace of `n` revisions open.
+fn sample_app(n: u64) -> App {
+    let a = App.new(PrefsFile { prefs: Prefs {}, error: "" }, ["/w"], 0)
+    a.on_letter(Letter { tab: 1, news: .Opened { root: "/w", recent: [] } }, 0)
+    let request = a.tabs[0].request
+    a.on_letter(sample_loaded(request, n, "op1"), 0)
+    a.effects = []
+    a
+}
+
+fn press(mut a: App, text: str, now: u64) {
+    a.on(.Text { text: text.clone() }, now)
+    a.on(.KeyUp { key: .Space }, now)
+}
+
+fn press_key(mut a: App, key: ui.KeyIn, now: u64) { a.on(.Key { key, mods: ui.Mods {}, is_repeat: false }, now) }
+
+/// How many orders of a kind the state asked for, and forgets them.
+fn diffs_asked(mut a: App) -> u64 {
+    let n: u64 = 0
+    for e in a.effects { if e is .Order { order: .Job { job: .Diff { .. }, .. }, .. } { n += 1 } }
+    a.effects = []
+    n
+}
+
+fn drawn(a: App) -> ui.Scene<Msg> {
+    let w = ui.Scene.open<Msg>(1024, a.width, a.height)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
+    w
+}
+
+test "only the rows on screen are drawn, however long the history is" {
+    let small = drawn(sample_app(40)).node_count()
+    let a = sample_app(10000)
+    assert drawn(a).node_count() == small
+    a.on(.Wheel { pane: .History, dx: 0.0, dy: 200000.0 }, 0)
+    assert a.tabs[0].scroll == 200000.0
+    assert drawn(a).node_count() <= small + 1
+    a.on(.Wheel { pane: .History, dx: 0.0, dy: 90000000.0 }, 0)
+    let end = 20000.0 * ROW_H - a.layout().body_h
+    assert a.tabs[0].scroll == end
+}
+
+test "moving fast reads one diff, where the selection stops" {
+    let a = sample_app(50)
+    press(mut a, "j", 10 * SECOND)
+    assert diffs_asked(mut a) == 1
+    for i in 1..10 { press(mut a, "j", 10 * SECOND + i * 10_000_000) }
+    assert diffs_asked(mut a) == 0
+    assert a.tabs[0].selected == 10
+    let .Some(at) = a.due() else { assert false; return }
+    a.on(.Due, at)
+    assert diffs_asked(mut a) == 1
+    assert a.due().is_none()
+}
+
+test "a selection stays on its change and its place on screen when rows come above it" {
+    let a = sample_app(100)
+    for _ in 0..60 { press_key(mut a, .Down, 0) }
+    let before = a.tabs[0].headings[60].to_f32() * ROW_H - a.tabs[0].scroll
+    a.on(.Tick, 5 * SECOND)
+    a.on_letter(Letter { tab: 1, news: .Reply { reply: .Unchanged { request: a.tabs[0].request } } }, 5 * SECOND)
+    assert !a.tabs[0].is_checking
+    a.on(.Tick, 7 * SECOND)
+    let next = sample_snapshot(100)
+    next.revisions.insert(0, sample_revision(500)) ?? ()
+    let graph: Vec<jjevolved.model.GraphRow> = [.Revision { rev: 0, prefix: "○  " }]
+    for i in 0..100 {
+        graph.push(.Revision { rev: i + 1, prefix: "○  " })
+        graph.push(.Description { rev: i + 1, prefix: "│  " })
+    }
+    next.graph = graph
+    let request = a.tabs[0].request
+    a.on_letter(Letter { tab: 1, news: .Reply { reply: .Loaded { request, revset: "all()", limit: 200, operation: "op2", snapshot: next, bookmarks: .Some([]) } } }, 7 * SECOND)
+    assert a.tabs[0].selected == 61
+    assert a.tabs[0].selection() is .Some(r) && r.commit_id == sample_revision(60).commit_id
+    assert a.tabs[0].headings[61].to_f32() * ROW_H - a.tabs[0].scroll == before
+}
+
+test "an answer for an older question or a closed tab changes nothing" {
+    let a = sample_app(5)
+    a.on(.Do { act: .Refresh }, SECOND)
+    a.on_letter(sample_loaded(a.tabs[0].request - 1, 3, "old"), SECOND)
+    assert a.tabs[0].snapshot.revisions.len() == 5 && a.tabs[0].is_busy
+    a.on(.Do { act: .CloseTab }, SECOND)
+    assert a.tabs.is_empty() && a.is_opening
+    a.on_letter(sample_loaded(1, 3, "old"), SECOND)
+    assert a.tabs.is_empty()
+}
+
+test "a click selects a revision, and the inspector can take the whole width" {
+    let a = sample_app(20)
+    let w = drawn(a)
+    let row = ui.key("root").child("main").child("body").child("graph")
+    assert w.rect_of(row) is .Some(r) && r.w == a.layout().graph_w
+    a.on(.SelectRevision { at: 7 }, 0)
+    assert a.tabs[0].selected == 7
+    press(mut a, "d", SECOND)
+    assert a.layout().graph_w == 0.0 && a.layout().side_w == a.width
+    press_key(mut a, .Escape, SECOND)
+    assert a.layout().graph_w > 0.0
+}
+
+test "a folder that can't be opened says so until it is dismissed" {
+    let a = App.new(PrefsFile { prefs: Prefs {}, error: "" }, ["/nowhere"], 0)
+    a.on_letter(Letter { tab: 1, news: .NotOpened { message: "There is no jj repository in \"/nowhere\"" } }, 0)
+    assert !a.tabs[0].notices.is_empty() && a.tabs[0].notices[0].text.contains("/nowhere")
+    a.on(.Tick, 100 * SECOND)
+    assert !a.tabs[0].notices.is_empty()
+    a.on(.Do { act: .DismissNotice }, 0)
+    assert a.tabs[0].notices.is_empty()
+}
+
+fn sample_prepared(move action: jjevolved.model.Mutation) -> jjevolved.model.PreparedMutation {
+    jjevolved.model.PreparedMutation { action, operation_id: "op1", summary: "What it does", trees: .None }
+}
+
+/// Answers the last question the state asked of the history task.
+fn answer(mut a: App, reply: |u64| -> jjevolved.app.Reply, now: u64) {
+    let request = a.tabs[0].request
+    a.on_letter(Letter { tab: 1, news: .Reply { reply: reply(request) } }, now)
+}
+
+fn writes_asked(a: App) -> u64 {
+    let n: u64 = 0
+    for e in a.effects { if e is .Write { .. } { n += 1 } }
+    n
+}
+
+const CONFIRM: ui.Mods = ui.Mods { cmd: true }
+
+fn confirm_key(mut a: App, is_repeat: bool, now: u64) { a.on(.Key { key: .Enter, mods: CONFIRM, is_repeat }, now) }
+
+/// The window with a review of abandoning the first revision open.
+fn sample_review() -> App {
+    let a = sample_app(5)
+    press(mut a, "a", 0)
+    assert a.tabs[0].work is .Prepare
+    answer(mut a, { request => .Prepared { request, prepared: sample_prepared(.Abandon { revision: sample_revision(0) }) } }, 0)
+    a
+}
+
+test "a review is applied once, after it was seen, and never by a held key" {
+    let a = sample_review()
+    let far = std.perf.now_ns() + 100 * SECOND
+    // It hasn't been drawn.
+    confirm_key(mut a, false, far)
+    assert writes_asked(a) == 0
+    let w = drawn(a)
+    let now = std.perf.now_ns()
+    confirm_key(mut a, false, now)
+    confirm_key(mut a, true, far)
+    a.on(.Key { key: .Enter, mods: ui.Mods {}, is_repeat: false }, far)
+    assert writes_asked(a) == 0
+    confirm_key(mut a, false, far)
+    confirm_key(mut a, false, far + SECOND)
+    assert writes_asked(a) == 1
+    // The whole panel was inside the window, with its button.
+    let panel = ui.key("root").child("sheet").child("panel")
+    let .Some(r) = w.rect_of(panel) else { assert false; return }
+    assert r.x >= 0.0 && r.y >= 0.0 && r.x + r.w <= a.width && r.y + r.h <= a.height && r.h > 60.0
+    let .Some(b) = w.rect_of(panel.child("foot").child("apply")) else { assert false; return }
+    assert b.y + b.h <= a.height && b.w > 20.0
+}
+
+test "a review drawn before isn't taken for the one that replaced it" {
+    let a = sample_review()
+    let _ = drawn(a)
+    let far = std.perf.now_ns() + 100 * SECOND
+    press(mut a, "p", far)
+    answer(mut a, { request => .Prepared { request, prepared: sample_prepared(.Abandon { revision: sample_revision(0) }) } }, far)
+    confirm_key(mut a, false, far)
+    assert writes_asked(a) == 0
+}
+
+test "what a write came to stays until it is dismissed" {
+    for is_unknown in [false, true] {
+        let a = sample_review()
+        let _ = drawn(a)
+        let far = std.perf.now_ns() + 100 * SECOND
+        confirm_key(mut a, false, far)
+        let reply: jjevolved.app.Reply = if is_unknown { .Written { failure: .Some(.Unknown { message: "jj was stopped" }) } }
+            else { .Written { failure: .None, applied: jjevolved.model.Applied { warning: true, report: "Careful with this" } } }
+        a.on_letter(Letter { tab: 1, news: .Reply { reply } }, far)
+        a.on_letter(sample_loaded(a.tabs[0].request, 5, "op2"), far)
+        for i in 1..60 {
+            a.on(.Tick, far + i * 2 * SECOND)
+            let request = a.tabs[0].request
+            a.on_letter(Letter { tab: 1, news: .Reply { reply: .Unchanged { request } } }, far + i * 2 * SECOND)
+        }
+        press(mut a, "j", far + 200 * SECOND)
+        assert a.tabs[0].notices.len() == 1
+        assert a.tabs[0].notices[0].text.contains(if is_unknown { "The result is unknown" } else { "Careful with this" })
+        // Nothing was written again.
+        assert writes_asked(a) == 1
+        a.on(.Do { act: .DismissNotice }, far + 300 * SECOND)
+        assert a.tabs[0].notices.is_empty()
+    }
+}
+
+test "a description that couldn't be saved is still there" {
+    let a = sample_app(5)
+    press_key(mut a, .Enter, 0)
+    a.on(.Text { text: " and more" }, 0)
+    assert a.tabs[0].draft.value() == "change 0 and more"
+    confirm_key(mut a, false, SECOND)
+    assert a.tabs[0].work is .PrepareNow
+    answer(mut a, { request => .Failed { request, message: "The change is immutable" } }, SECOND)
+    assert a.tabs[0].sheet is .Describe { .. } && a.tabs[0].draft.value() == "change 0 and more"
+    assert a.tabs[0].list.note.contains("immutable") && a.tabs[0].list.is_error
+    confirm_key(mut a, false, 2 * SECOND)
+    answer(mut a, { request => .Prepared { request, prepared: sample_prepared(.Describe { revision: sample_revision(0), description: "x" }) } }, 2 * SECOND)
+    assert writes_asked(a) == 1
+    a.on_letter(Letter { tab: 1, news: .Reply { reply: .Written { failure: .Some(.Failed { message: "disk full" }) } } }, 2 * SECOND)
+    a.on_letter(sample_loaded(a.tabs[0].request, 5, "op2"), 2 * SECOND)
+    assert a.tabs[0].sheet is .Describe { .. } && a.tabs[0].draft.value() == "change 0 and more"
+    // One Escape asks, and typing takes that back.
+    press_key(mut a, .Escape, 3 * SECOND)
+    assert a.tabs[0].sheet is .Describe { .. }
+    a.on(.Text { text: "!" }, 3 * SECOND)
+    press_key(mut a, .Escape, 4 * SECOND)
+    assert a.tabs[0].sheet is .Describe { .. }
+    // Closing the window asks too.
+    a.on(.Close, 4 * SECOND)
+    assert !a.is_quitting
+    press_key(mut a, .Escape, 5 * SECOND)
+    assert a.tabs[0].sheet is .Nothing
+}
+
+test "choosing a destination: scope, target, two revisions, and back" {
+    let a = sample_app(8)
+    a.on(.SelectRevision { at: 2 }, 0)
+    press(mut a, "r", 0)
+    answer(mut a, { request => .Scoped { request, scope: [sample_revision(2), sample_revision(1)] } }, 0)
+    assert a.tabs[0].moves(sample_revision(2)) && !a.tabs[0].moves(sample_revision(1))
+    press_key(mut a, .Tab, 0)
+    assert a.tabs[0].moves(sample_revision(1))
+    // It can't go onto itself, and keys for other actions do nothing.
+    press_key(mut a, .Enter, 0)
+    assert !a.tabs[0].is_busy && a.tabs[0].is_error
+    press(mut a, "a", 0)
+    assert !a.tabs[0].is_busy
+    for i in 0..3 { press(mut a, "m", i * SECOND) }
+    a.on(.SelectRevision { at: 5 }, 0)
+    press_key(mut a, .Enter, 0)
+    a.on(.SelectRevision { at: 4 }, 0)
+    a.effects = []
+    press_key(mut a, .Enter, 0)
+    let is_asked = false
+    for e in a.effects {
+        if e is .Order { order: .Job { job: .Prepare { action: .Rebase { rebase }, .. }, .. }, .. } {
+            is_asked = rebase.target is .Between && rebase.destination.commit_id == sample_revision(5).commit_id && rebase.descendants
+        }
+    }
+    assert is_asked
+    answer(mut a, { request => .Prepared { request, prepared: sample_prepared(.New { parent: sample_revision(0) }) } }, 0)
+    assert a.tabs[0].sheet is .Review { .. }
+    press_key(mut a, .Escape, 0)
+    assert a.tabs[0].choice.is_some() && a.tabs[0].sheet is .Nothing
+    press_key(mut a, .Escape, 0)
+    press_key(mut a, .Escape, 0)
+    assert a.tabs[0].choice.is_none() && a.tabs[0].selected == 2
+    assert writes_asked(a) == 0
+}
+
+fn field_key(mut a: App, key: ui.KeyIn, now: u64) { a.on(.FieldKey { key, is_shift: false }, now) }
+
+/// Types `text` in the open field, as the toolkit would after someone did.
+fn fill(mut a: App, text: str, now: u64) {
+    a.tabs[0].list.field.set(text)
+    a.tabs[0].filter_list(false)
+    a.settle()
+    let _ = now
+}
+
+fn finds_asked(a: App) -> u64 {
+    let n: u64 = 0
+    for e in a.effects { if e is .Order { order: .Find { .. }, .. } { n += 1 } }
+    n
+}
+
+fn found(mut a: App, move revisions: Vec<jjevolved.model.Revision>, is_last: bool, now: u64) {
+    let request = a.tabs[0].find_request
+    a.on_letter(Letter { tab: 1, news: .Found { request, matches: revisions, is_last, error: "" } }, now)
+}
+
+test "a search goes to what it found, also outside the graph, and back" {
+    let a = sample_app(5)
+    press(mut a, "/", 0)
+    assert a.typing() is .Line && finds_asked(a) == 1
+    fill(mut a, "change", 0)
+    // An answer to an older search changes nothing.
+    a.on_letter(Letter { tab: 1, news: .Found { request: 1, matches: [sample_revision(4)], is_last: true, error: "" } }, 0)
+    assert a.tabs[0].found.is_empty()
+    found(mut a, [sample_revision(3), sample_revision(9)], true, 0)
+    assert a.tabs[0].list.items.len() == 2
+    field_key(mut a, .Enter, SECOND)
+    assert a.tabs[0].sheet is .Nothing && a.tabs[0].selected == 3
+    press(mut a, "'", 2 * SECOND)
+    assert a.tabs[0].work is .Reveal && a.tabs[0].is_busy
+    let around = jjevolved.app.Around { revision: sample_revision(9), snapshot: sample_snapshot(12), outside: [sample_revision(9).commit_id.clone()] }
+    answer(mut a, { request => .Revealed { request, around: around.clone() } }, 2 * SECOND)
+    assert a.tabs[0].selected == 9 && a.tabs[0].behind.is_some()
+    // Reading the history again keeps it, and the graph behind it is new.
+    a.on(.Key { key: .Left, mods: ui.Mods { opt: true }, is_repeat: false }, 3 * SECOND)
+    assert a.tabs[0].behind.is_none() && a.tabs[0].selected == 3 && a.tabs[0].snapshot.revisions.len() == 5
+}
+
+test "a revset jj refuses stays in its field, and the graph stays" {
+    let a = sample_app(5)
+    let before = a.tabs[0].revset.clone()
+    press(mut a, "L", 0)
+    fill(mut a, "main(", 0)
+    field_key(mut a, .Enter, SECOND)
+    assert a.tabs[0].work is .Revset
+    answer(mut a, { request => .Failed { request, message: "Syntax error" } }, SECOND)
+    assert a.tabs[0].list.field.value == "main(" && a.tabs[0].list.is_error && a.tabs[0].revset == before
+    assert a.tabs[0].snapshot.revisions.len() == 5
+    fill(mut a, "all()", 2 * SECOND)
+    field_key(mut a, .Enter, 3 * SECOND)
+    a.on_letter(sample_loaded(a.tabs[0].request, 7, "op1"), 3 * SECOND)
+    assert a.tabs[0].sheet is .Nothing && a.tabs[0].recent[0] == "all()"
+}
+
+/// A menu with one row, which does `act`.
+fn sample_menu(act: jjevolved.app.MenuAct, key: str) -> jjevolved.app.MenuAct {
+    .Open { title: "Menu", rows: [jjevolved.ui.PickRow { id: 0, key: key.clone(), name: "Row", is_hotkey: !key.is_empty() }], acts: [act.clone()], has_source: false }
+}
+
+test "a held Enter doesn't choose in the list it opened, and Escape goes back a list at a time" {
+    let a = sample_app(5)
+    press(mut a, "b", 0)
+    let fetch: jjevolved.app.MenuAct = .Apply { action: .Fetch { remote: "origin" } }
+    answer(mut a, { request => .MenuAnswered { request, act: sample_menu(sample_menu(fetch, ""), "") } }, 0)
+    assert a.tabs[0].has_field()
+    field_key(mut a, .Enter, SECOND)
+    assert a.tabs[0].trail.len() == 1
+    for i in 1..40 { field_key(mut a, .Enter, SECOND + i * 30_000_000) }
+    assert !a.tabs[0].is_busy
+    field_key(mut a, .Escape, 4 * SECOND)
+    assert a.tabs[0].trail.is_empty() && a.tabs[0].sheet is .List { .. }
+    field_key(mut a, .Enter, 5 * SECOND)
+    field_key(mut a, .Enter, 6 * SECOND)
+    assert a.tabs[0].work is .PrepareNow
+}
+
+test "a fetch can be stopped, and what a sync fetched is kept when its rebase isn't wanted" {
+    let a = sample_app(5)
+    press(mut a, "g", 0)
+    let sync: jjevolved.app.MenuAct = .Sync { remote: "origin", revision: sample_revision(2) }
+    answer(mut a, { request => .MenuAnswered { request, act: sample_menu(sync, "s") } }, 0)
+    assert a.typing() is .Nothing
+    press(mut a, "s", SECOND)
+    answer(mut a, { request => .Prepared { request, prepared: sample_prepared(.Fetch { remote: "origin" }) } }, SECOND)
+    assert writes_asked(a) == 1 && a.tabs[0].is_network_busy()
+    press_key(mut a, .Escape, SECOND)
+    press_key(mut a, .Escape, SECOND)
+    let stops: u64 = 0
+    for e in a.effects { if e is .Stop { .. } { stops += 1 } }
+    assert stops == 1 && a.tabs[0].is_busy
+    // It was over before it could be stopped.
+    a.on_letter(Letter { tab: 1, news: .Reply { reply: .Written { failure: .None } } }, 2 * SECOND)
+    a.on_letter(sample_loaded(a.tabs[0].request, 6, "op2"), 2 * SECOND)
+    assert a.tabs[0].work is .Menu && a.tabs[0].is_busy
+    let rebase: jjevolved.model.Mutation = .Rebase { rebase: jjevolved.model.Rebase { revision: sample_revision(2), destination: sample_revision(0), descendants: true } }
+    answer(mut a, { request => .MenuAnswered { request, act: .Confirm { action: rebase.clone() } } }, 3 * SECOND)
+    answer(mut a, { request => .Prepared { request, prepared: sample_prepared(rebase.clone()) } }, 3 * SECOND)
+    assert a.tabs[0].sheet is .Review { .. }
+    press_key(mut a, .Escape, 4 * SECOND)
+    assert a.tabs[0].message.contains("Fetched from origin") && writes_asked(a) == 1
+}
+
+test "new revisions show at the top, and a view further down stays where it is" {
+    let a = sample_app(60)
+    a.on_letter(Letter { tab: 1, news: .Reply { reply: .Failed { request: 0, message: "" } } }, 0)
+    a.on(.Tick, 3 * SECOND)
+    a.on_letter(sample_loaded(a.tabs[0].request, 61, "op2"), 3 * SECOND)
+    assert a.tabs[0].scroll == 0.0
+    a.on(.SelectRevision { at: 40 }, 4 * SECOND)
+    let scroll = a.tabs[0].scroll
+    assert scroll > 0.0
+    a.on(.Tick, 6 * SECOND)
+    a.on_letter(sample_loaded(a.tabs[0].request, 62, "op3"), 6 * SECOND)
+    assert a.tabs[0].scroll == scroll
+}
+
+test "a new bookmark is made at once, and moving one is reviewed" {
+    let a = sample_app(5)
+    a.tabs[0].bookmarks = [jjevolved.model.Bookmark { name: "main", remote: "", targets: [sample_revision(3).commit_id.clone()], is_tracked: false, has_conflict: false }]
+    press(mut a, "B", 0)
+    fill(mut a, "new-one", 0)
+    field_key(mut a, .Enter, SECOND)
+    assert a.tabs[0].work is .PrepareNow
+    // It fails, and the name is still there.
+    answer(mut a, { request => .Failed { request, message: "No" } }, SECOND)
+    assert a.tabs[0].list.field.value == "new-one"
+    fill(mut a, "ma", 2 * SECOND)
+    field_key(mut a, .Tab, 2 * SECOND)
+    assert a.tabs[0].list.field.value == "main"
+    field_key(mut a, .Enter, 3 * SECOND)
+    assert a.tabs[0].work is .Prepare
+}
+
+test "a theme is shown while it is chosen, kept with Enter and dropped with Escape" {
+    let a = sample_app(5)
+    press(mut a, "t", 0)
+    field_key(mut a, .Down, 0)
+    assert !a.palette.is_dark && a.prefs.theme == "dark"
+    field_key(mut a, .Escape, SECOND)
+    assert a.palette.is_dark
+    press(mut a, "t", 2 * SECOND)
+    field_key(mut a, .Down, 2 * SECOND)
+    field_key(mut a, .Enter, 3 * SECOND)
+    assert a.prefs.theme == "light" && !a.palette.is_dark && a.tabs[0].sheet is .Nothing
+}
+
+test "the action search runs what it finds, and lists every shortcut" {
+    let a = sample_app(5)
+    press_key(mut a, .Space, 0)
+    fill(mut a, "abandon", 0)
+    field_key(mut a, .Enter, SECOND)
+    assert a.tabs[0].work is .Prepare
+    let help = shortcut_text()
+    for (_, key, name, _) in COMMANDS { if !key.is_empty() { assert help.contains(shown_key(key)) && help.contains(name) } }
+}
+
+test "every sheet fits in the smallest window" {
+    for key in ["/", "L", "B", "t", "?"] {
+        let a = sample_app(5)
+        a.on(.Resized { info: ui.WindowInfo { w: 720.0, h: 420.0, focused: true } }, 0)
+        press(mut a, key, 0)
+        assert !(a.tabs[0].sheet is .Nothing)
+        let w = drawn(a)
+        let .Some(r) = w.rect_of(ui.key("root").child("sheet").child("panel")) else { assert false; return }
+        assert r.x >= 0.0 && r.x + r.w <= 720.0 && r.y >= 0.0
+        assert r.y + r.h <= 420.0
+    }
+}
+
+/// Answers what was asked about the files of the selected revision.
+fn list_files(mut a: App, names: Vec<str>) {
+    let files: Vec<jjevolved.model.ChangedFile> = []
+    for path in names { files.push(jjevolved.model.ChangedFile { path: path.clone(), status: .Modified }) }
+    let request = a.tabs[0].files_request
+    let revision = a.tabs[0].selection() ?? sample_revision(0)
+    a.on_letter(Letter { tab: 1, news: .Reply { reply: .Filed { request, revision, files } } }, 0)
+}
+
+/// The actions the state asked to prepare.
+fn prepared_asked(mut a: App) -> Vec<jjevolved.model.Mutation> {
+    let out: Vec<jjevolved.model.Mutation> = []
+    for e in a.effects { if e is .Order { order: .Job { job: .Prepare { action, .. }, .. }, .. } { out.push(action.clone()) } }
+    a.effects = []
+    out
+}
+
+/// The window with the files of its first revision listed, and a.txt and c.txt marked.
+fn sample_marks() -> App {
+    let a = sample_app(6)
+    list_files(mut a, ["a.txt", "b.txt", "c.txt"])
+    press_key(mut a, .Right, 0)
+    press_key(mut a, .Down, 0)
+    press_key(mut a, .Space, 0)
+    a.on(.MarkFile { at: 2 }, 0)
+    assert a.tabs[0].picks.marked() == ["a.txt", "c.txt"] && a.tabs[0].file == .Some(0)
+    a.effects = []
+    a
+}
+
+test "actions in the list of files are about the marked ones, or the highlighted one" {
+    let a = sample_marks()
+    press(mut a, "A", 0)
+    let asked = prepared_asked(mut a)
+    assert asked.len() == 1 && asked[0] is .Absorb { files, .. } && files == ["a.txt", "c.txt"]
+    press_key(mut a, .Escape, 0)
+    press(mut a, "c", 0)
+    press(mut a, "r", SECOND * 2)
+    asked = prepared_asked(mut a)
+    assert asked.len() == 1 && asked[0] is .RestoreFiles { files, from: .None, .. } && files == ["a.txt"]
+    press_key(mut a, .Escape, 0)
+    // From the graph they are about the whole change.
+    press_key(mut a, .Left, 0)
+    press(mut a, "A", SECOND * 4)
+    asked = prepared_asked(mut a)
+    assert asked.len() == 1 && asked[0] is .Absorb { files, .. } && files.is_empty()
+    assert writes_asked(a) == 0
+}
+
+test "marked files are squashed where they are sent, and marks stay on the same change only" {
+    let a = sample_marks()
+    press(mut a, "S", 0)
+    assert a.tabs[0].choice.is_some()
+    a.on(.SelectRevision { at: 3 }, 0)
+    press_key(mut a, .Enter, 0)
+    let asked = prepared_asked(mut a)
+    assert asked.len() == 1 && asked[0] is .Squash { squash } && squash.files == ["a.txt", "c.txt"] && squash.destination.commit_id == sample_revision(3).commit_id
+    let b = sample_marks()
+    b.tabs[0].files_request += 1
+    list_files(mut b, ["c.txt", "d.txt"])
+    assert b.tabs[0].picks.marked() == ["c.txt"] && b.tabs[0].message.contains("1 marked file left")
+    b.on(.SelectRevision { at: 2 }, SECOND)
+    // Until the new files are listed nothing is done to the old ones.
+    b.tabs[0].pane = .Files
+    b.tabs[0].file = .Some(0)
+    b.effects = []
+    press(mut b, "r", SECOND * 3)
+    assert prepared_asked(mut b).is_empty() && b.tabs[0].is_error
+    list_files(mut b, ["c.txt"])
+    assert b.tabs[0].picks.marked().is_empty()
+}
+
+test "the file menu leaves out what needs a terminal" {
+    let a = sample_marks()
+    press(mut a, "m", 0)
+    assert a.tabs[0].sheet is .List { .. } && a.tabs[0].list.items.len() == 5
+    for item in a.tabs[0].list.items { assert !item.name.contains("editor") }
+    a.on(.Choose { at: 4 }, 0)
+    assert a.tabs[0].sheet is .List { kind: .Targets { goal: .Some(.Restore { files, .. }) }, .. } && files.len() == 2
+    // It isn't offered to itself.
+    found(mut a, [sample_revision(0), sample_revision(4)], true, 0)
+    assert a.tabs[0].list.items.len() == 1
+    field_key(mut a, .Enter, SECOND)
+    let asked = prepared_asked(mut a)
+    assert asked.len() == 1 && asked[0] is .RestoreFiles { from: .Some(r), .. } && r.commit_id == sample_revision(4).commit_id
+}
+
+fn sample_split() -> jjevolved.app.SplitChoice {
+    jjevolved.app.SplitChoice { revision: sample_revision(0), chosen: ["a.txt"], files: [
+        jjevolved.model.ChangedFile { path: "a.txt", status: .Added }, jjevolved.model.ChangedFile { path: "b.txt", status: .Modified }
+    ] }
+}
+
+test "a split asks for its files and both descriptions, and Escape goes back through them" {
+    let a = sample_app(5)
+    press(mut a, "s", 0)
+    answer(mut a, { request => .MenuAnswered { request, act: .ChooseFiles { choice: sample_split() } } }, 0)
+    assert a.tabs[0].is_ticking() && a.typing() is .Nothing
+    // Neither every file nor none can go first.
+    press_key(mut a, .Down, 0)
+    press_key(mut a, .Space, 0)
+    assert a.tabs[0].list.items[1].name.starts_with("[x]") && a.tabs[0].list.at == 1
+    press(mut a, "c", SECOND)
+    assert a.tabs[0].list.is_error && a.tabs[0].is_ticking()
+    press_key(mut a, .Up, 0)
+    press_key(mut a, .Space, 0)
+    press(mut a, "c", 3 * SECOND)
+    assert a.typing() is .Line
+    fill(mut a, "First part", 0)
+    field_key(mut a, .Escape, 4 * SECOND)
+    assert a.tabs[0].is_ticking()
+    press(mut a, "c", 5 * SECOND)
+    assert a.tabs[0].list.field.value == "First part"
+    field_key(mut a, .Enter, 6 * SECOND)
+    assert a.tabs[0].list.items.len() == 2
+    a.effects = []
+    a.on(.Choose { at: 1 }, 7 * SECOND)
+    fill(mut a, "Second part", 0)
+    field_key(mut a, .Enter, 8 * SECOND)
+    let asked = prepared_asked(mut a)
+    assert asked.len() == 1 && asked[0] is .Split { files, description, second: .Some(second), .. } && files == ["a.txt"] && description == "First part" && second == "Second part"
+    // It can't be split after all, and the text is still there.
+    answer(mut a, { request => .Failed { request, message: "No" } }, 9 * SECOND)
+    assert a.tabs[0].list.field.value == "Second part" && a.tabs[0].list.is_error && writes_asked(a) == 0
+}
+
+fn abouts_asked(a: App) -> u64 {
+    let n: u64 = 0
+    for e in a.effects { if e is .Order { order: .Job { job: .About { .. }, .. }, .. } { n += 1 } }
+    n
+}
+
+fn sample_operations() -> jjevolved.app.MenuAct {
+    let about: jjevolved.app.About = .Operation { id: "0123" }
+    let restore: jjevolved.app.MenuAct = .Confirm { action: .RestoreOperation { operation: jjevolved.model.Operation { id: jjevolved.ui.pad_to("0123", 128, .Unicode), description: "new", time: "now", is_current: false } } }
+    .Open {
+        title: "Operation history", rows: [jjevolved.ui.PickRow { id: 0, name: "One" }, jjevolved.ui.PickRow { id: 1, name: "Two" }]
+        acts: [.Details { title: "Operation", about: about.clone() }, restore], has_source: false, previews: [about.clone(), about]
+    }
+}
+
+test "a list with previews reads one for each row, and the diff behind it afterwards" {
+    let a = sample_app(5)
+    // The diff of the selected change is still on its way.
+    assert a.tabs[0].is_diff_pending
+    press(mut a, "o", 0)
+    a.effects = []
+    answer(mut a, { request => .MenuAnswered { request, act: sample_operations() } }, 0)
+    assert abouts_asked(a) == 1
+    let request = a.tabs[0].about_request
+    field_key(mut a, .Down, 0)
+    assert abouts_asked(a) == 2
+    // An answer for the row before isn't shown.
+    a.on_letter(Letter { tab: 1, news: .Reply { reply: .Diffed { request, commit_id: "", diff: jjevolved.preview.parse("old") } } }, 0)
+    assert !a.tabs[0].page.text.contains("old")
+    let now = a.tabs[0].about_request
+    a.on_letter(Letter { tab: 1, news: .Reply { reply: .Diffed { request: now, commit_id: "", diff: jjevolved.preview.parse("what it did") } } }, 0)
+    assert a.tabs[0].page.text.contains("what it did") && !a.tabs[0].diff.text.contains("what it did")
+    field_key(mut a, .Up, 0)
+    field_key(mut a, .Enter, SECOND)
+    assert a.tabs[0].sheet is .Text { .. } && a.tabs[0].has_about
+    press_key(mut a, .Escape, SECOND)
+    assert a.tabs[0].sheet is .List { .. } && a.tabs[0].has_about
+    a.effects = []
+    field_key(mut a, .Escape, 2 * SECOND)
+    assert a.tabs[0].sheet is .Nothing && diffs_asked(mut a) == 1
+}
+
+test "restoring an operation is reviewed" {
+    let a = sample_app(5)
+    press(mut a, "o", 0)
+    answer(mut a, { request => .MenuAnswered { request, act: sample_operations() } }, 0)
+    field_key(mut a, .Down, 0)
+    a.effects = []
+    field_key(mut a, .Enter, SECOND)
+    let asked = prepared_asked(mut a)
+    assert asked.len() == 1 && asked[0] is .RestoreOperation { .. } && a.tabs[0].work is .Prepare && writes_asked(a) == 0
+}
+
+fn drag(mut a: App, kind: ui.DragKind, at: u64, label: str, row: f32, is_far: bool) {
+    let y = TABS_H + BAR_H + (row + 0.5) * ROW_H
+    a.on(.Drag { kind, at, label: label.clone(), x: 60.0, y, is_far }, 0)
+}
+
+test "a change dragged onto another is reviewed, and Escape or another place cancels" {
+    let a = sample_app(8)
+    drag(mut a, .Start, 2, "", 4.0, false)
+    assert a.tabs[0].selected == 2
+    // A click moves nothing.
+    drag(mut a, .End, 2, "", 4.0, false)
+    assert prepared_asked(mut a).is_empty() && a.tabs[0].drag.is_none()
+    drag(mut a, .Start, 2, "", 4.0, false)
+    drag(mut a, .Move, 2, "", 10.0, true)
+    assert a.tabs[0].message.contains("only this change") && a.tabs[0].drag is .Some(d) && d.target == .Some(5)
+    let _ = drawn(a)
+    press_key(mut a, .Escape, 0)
+    assert a.tabs[0].message.is_empty()
+    drag(mut a, .End, 2, "", 10.0, true)
+    assert prepared_asked(mut a).is_empty()
+    // Onto itself, and outside the graph.
+    for row in [5.0f32, 500.0] {
+        drag(mut a, .Start, 2, "", 4.0, false)
+        drag(mut a, .Move, 2, "", 10.0, true)
+        drag(mut a, .End, 2, "", row, true)
+        assert prepared_asked(mut a).is_empty() && a.tabs[0].drag.is_none()
+    }
+    drag(mut a, .Start, 2, "", 4.0, false)
+    drag(mut a, .Move, 2, "", 10.0, true)
+    drag(mut a, .End, 2, "", 10.0, true)
+    let asked = prepared_asked(mut a)
+    assert asked.len() == 1 && asked[0] is .Rebase { rebase } && !rebase.descendants && rebase.target is .Onto
+        && rebase.revision.commit_id == sample_revision(2).commit_id && rebase.destination.commit_id == sample_revision(5).commit_id
+    assert writes_asked(a) == 0
+}
+
+test "a bookmark is dragged by its label, and a drag ends when the history changes" {
+    let a = sample_app(8)
+    let bookmark = jjevolved.model.Bookmark { name: "main", remote: "", targets: [sample_revision(2).commit_id.clone()], is_tracked: false, has_conflict: false }
+    a.tabs[0].labels = .Some(jjevolved.revisions.bookmark_labels([bookmark]))
+    drag(mut a, .Start, 2, "main", 4.0, false)
+    drag(mut a, .Move, 2, "main", 10.0, true)
+    drag(mut a, .End, 2, "main", 10.0, true)
+    let asked = prepared_asked(mut a)
+    assert asked.len() == 1 && asked[0] is .BookmarkMove { name, revision } && name == "main" && revision.commit_id == sample_revision(5).commit_id
+    press_key(mut a, .Escape, 0)
+    let b = sample_app(8)
+    b.on(.Tick, 5 * SECOND)
+    drag(mut b, .Start, 2, "", 4.0, false)
+    drag(mut b, .Move, 2, "", 10.0, true)
+    b.on_letter(sample_loaded(b.tabs[0].request, 9, "op2"), 5 * SECOND)
+    drag(mut b, .End, 2, "", 10.0, true)
+    assert prepared_asked(mut b).is_empty()
+}
+
+test "a list with previews fits in the smallest window" {
+    let a = sample_app(5)
+    a.on(.Resized { info: ui.WindowInfo { w: 720.0, h: 420.0, focused: true } }, 0)
+    press(mut a, "s", 0)
+    answer(mut a, { request => .MenuAnswered { request, act: .ChooseFiles { choice: sample_split() } } }, 0)
+    let w = drawn(a)
+    let .Some(r) = w.rect_of(ui.key("root").child("sheet").child("panel")) else { assert false; return }
+    assert r.x >= 0.0 && r.x + r.w <= 720.0 && r.y + r.h <= 420.0
+}
+
+test "the details are read again when the working copy moves to the same commit" {
+    let a = sample_app(5)
+    a.on(.SelectRevision { at: 1 }, 5 * SECOND)
+    a.on(.Tick, 10 * SECOND)
+    a.tabs[0].diff_state = .Shown
+    a.effects = []
+    // Read again as it was, nothing is asked.
+    a.tabs[0].refresh(10 * SECOND)
+    a.on_letter(sample_loaded(a.tabs[0].request, 5, "op1"), 20 * SECOND)
+    assert diffs_asked(mut a) == 0
+    a.tabs[0].refresh(20 * SECOND)
+    let snapshot = sample_snapshot(5)
+    snapshot.revisions[1].is_working_copy = true
+    a.on_letter(Letter { tab: 1, news: .Reply { reply: .Loaded { request: a.tabs[0].request, revset: "all()", limit: 200, operation: "op2", snapshot, bookmarks: .Some([]) } } }, 30 * SECOND)
+    assert a.tabs[0].selected == 1 && diffs_asked(mut a) == 1
+}
+
+/// The Git menu of a repository with one remote, for `revision`.
+fn sample_git_menu(revision: jjevolved.model.Revision) -> jjevolved.app.MenuAct {
+    let rows: Vec<jjevolved.ui.PickRow> = []
+    let acts: Vec<jjevolved.app.MenuAct> = [
+        .Apply { action: .Publish { remote: "origin", name: "x", revision: revision.clone() } }
+        .Read { what: .PublishName { remote: "origin", revision: revision.clone() } }
+        .Apply { action: .Fetch { remote: "origin" } }
+        .Read { what: .Stack { revision: revision.clone() } }
+        .Read { what: .Remotes }
+    ]
+    for key in ["p", "n", "f", "s", "r"] { rows.push(jjevolved.ui.PickRow { id: rows.len(), key: key.clone(), name: "Row $key", is_hotkey: true }) }
+    .Open { title: "Git", rows, acts, has_source: true }
+}
+
+/// What came of `text` after g on the third revision, typed before the Git menu is there or in it.
+fn after_git(text: str, is_quick: bool) -> str {
+    let a = sample_app(5)
+    a.on(.SelectRevision { at: 2 }, 0)
+    press(mut a, "g", SECOND)
+    let request = a.tabs[0].request
+    let menu = sample_git_menu(sample_revision(2))
+    if is_quick { press(mut a, text, SECOND) }
+    a.on_letter(Letter { tab: 1, news: .Reply { reply: .MenuAnswered { request, act: menu.clone() } } }, 2 * SECOND)
+    if !is_quick { press(mut a, text, 3 * SECOND) }
+    let asked = ""
+    for e in a.effects {
+        if e is .Order { order: .Job { job: .Prepare { action, .. }, .. }, .. } { asked = jjevolved.app.done_text(action) }
+        if e is .Order { order: .Job { job: .Menu { what: .Stack { .. } | .Remotes | .PublishName { .. }, .. }, .. }, .. } { asked = "a menu" }
+    }
+    let t = a.tabs[0]
+    "$asked, busy ${t.is_busy}, list ${t.sheet is .List { .. }} ${t.list.at}, on ${t.selected}, inspector ${a.is_inspector_shown} ${a.is_expanded}"
+}
+
+test "a key pressed before the Git menu is there does what it does in it" {
+    for text in ["p", "n", "f", "F", "s", "r", "j", "k", "d", "e", "?", "g"] { assert after_git(text, true) == after_git(text, false) }
+    assert after_git("p", true).starts_with("Push completed., busy true, list true")
+}
+
+test "an Enter, Escape or failure before the Git menu is there starts nothing" {
+    for way in ["enter", "escape", "failure", "click"] {
+        let a = sample_app(5)
+        a.on(.SelectRevision { at: 2 }, 0)
+        press(mut a, "g", SECOND)
+        let request = a.tabs[0].request
+        a.effects = []
+        if way == "enter" { press_key(mut a, .Enter, SECOND) }
+        if way == "click" { a.on(.SelectRevision { at: 0 }, SECOND) } else { press(mut a, "f", SECOND) }
+        if way == "escape" { press_key(mut a, .Escape, SECOND) }
+        if way == "failure" { answer(mut a, { request => .Failed { request, message: "no" } }, SECOND) }
+        else { a.on_letter(Letter { tab: 1, news: .Reply { reply: .MenuAnswered { request, act: sample_git_menu(sample_revision(2)) } } }, 2 * SECOND) }
+        assert !a.tabs[0].is_busy && a.tabs[0].typed_ahead.is_empty() && a.tabs[0].selected == 2
+        assert a.tabs[0].sheet is .List { .. } == (way == "enter" || way == "click")
+        for e in a.effects { assert !(e is .Order { order: .Job { job: .Prepare { .. }, .. }, .. }) }
+    }
+}
+
+/// Which tabs had a write prepared.
+fn tabs_prepared(a: App) -> Vec<u64> {
+    let tabs: Vec<u64> = []
+    for e in a.effects { if e is .Order { order: .Job { tab, job: .Prepare { .. } }, .. } { tabs.push(tab) } }
+    tabs
+}
+
+test "what is typed for the Git menu acts once and in its own tab" {
+    // The menu comes while another tab is shown.
+    let a = sample_app(5)
+    a.tabs.push(a.tabs[0].clone())
+    a.tabs[1].id = 2
+    press(mut a, "g", SECOND)
+    let request = a.tabs[0].request
+    press(mut a, "f", SECOND)
+    a.at = 1
+    a.effects = []
+    a.on_letter(Letter { tab: 1, news: .Reply { reply: .MenuAnswered { request, act: sample_git_menu(sample_revision(0)) } } }, 2 * SECOND)
+    assert a.at == 1 && !a.tabs[1].is_busy && a.tabs[0].typed_ahead.is_empty()
+    a.on_letter(Letter { tab: 1, news: .Reply { reply: .Failed { request, message: "old" } } }, 3 * SECOND)
+    assert tabs_prepared(a) == [1]
+    // Another tab's answer comes first.
+    let b = sample_app(5)
+    b.tabs.push(b.tabs[0].clone())
+    b.tabs[1].id = 2
+    press(mut b, "g", SECOND)
+    press(mut b, "f", SECOND)
+    b.on_letter(Letter { tab: 2, news: .Reply { reply: .Failed { request: 0, message: "old" } } }, 2 * SECOND)
+    assert b.tabs[0].typed_ahead.len() == 1 && tabs_prepared(b).is_empty()
+}
+
+/// Turns the wheel by one notch, as Linux reports it, over the middle of `id`.
+fn turn_wheel(mut a: App, id: ui.Id, precise: bool) -> f32 {
+    let w = drawn(a)
+    let .Some(r) = w.rect_of(id) else { assert false; return 0.0 }
+    w.input_with(mut a, .Wheel { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0, dy: 120.0, precise, notch: !precise }, draw, { mut s, move msg, move cmds => s.on(move msg, 0); cmds })
+    r.h
+}
+
+test "a notch of the wheel skips no row of a short list" {
+    let a = sample_app(100)
+    let names: Vec<str> = []
+    for i in 0..40 { names.push("file$i") }
+    list_files(mut a, names)
+    a.on(.Resized { info: ui.WindowInfo { w: 720.0, h: 420.0, focused: true } }, 0)
+    let body = ui.key("root").child("main").child("body")
+    let height = turn_wheel(mut a, body.child("side").child("files"), false)
+    assert height < 120.0 && a.tabs[0].files_scroll > 0.0 && a.tabs[0].files_scroll < height
+    // A trackpad says itself how far to go, and a tall pane goes the whole way.
+    a.tabs[0].files_scroll = 0.0
+    let _ = turn_wheel(mut a, body.child("side").child("files"), true)
+    assert a.tabs[0].files_scroll == 120.0
+    let _ = turn_wheel(mut a, body.child("graph"), false)
+    assert a.tabs[0].scroll == 120.0
+}
+
+test "Ctrl+J breaks a line of the description, and does nothing anywhere else" {
+    let a = sample_app(5)
+    let ctrl_j: Msg = .Key { key: .Char { ch: 'j' }, mods: CONFIRM, is_repeat: false }
+    a.on(ctrl_j.clone(), 0)
+    assert a.tabs[0].selected == 0 && a.tabs[0].sheet is .Nothing && a.effects.is_empty()
+    press_key(mut a, .Enter, 0)
+    a.on(ctrl_j.clone(), 0)
+    a.on(.Text { text: "body" }, 0)
+    a.on_paste("\r\none\ntwo")
+    // On a Mac this is Command, which isn't a line feed.
+    assert a.tabs[0].draft.value() == (if is_mac() { "change 0body\none\ntwo" } else { "change 0\nbody\none\ntwo" })
+    assert a.tabs[0].sheet is .Describe { .. } && writes_asked(a) == 0
+    let r = sample_review()
+    r.on(ctrl_j.clone(), 9 * SECOND)
+    assert r.tabs[0].sheet is .Review { .. } && writes_asked(r) == 0
+}

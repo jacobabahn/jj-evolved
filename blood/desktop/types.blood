@@ -1,0 +1,454 @@
+/// What the window knows, what can happen to it, and what it asks the run loop to do.
+namespace jjdesktop
+
+pub const SECOND: u64 = 1_000_000_000
+/// How many revisions the first page has, and how many more one press loads.
+pub const PAGE: u64 = 200
+/// How often a check looks at the working copy's files too. Other checks only look for new operations.
+const SNAPSHOT_NS: u64 = 30 * SECOND
+/// How long to wait for another move before reading a diff, while the selection keeps moving.
+const SETTLE_NS: u64 = 70_000_000
+
+pub const TABS_H: f32 = 38.0
+pub const BAR_H: f32 = 42.0
+pub const STATUS_H: f32 = 26.0
+pub const NOTICE_H: f32 = 34.0
+/// One line of the graph, and one of the diff.
+pub const ROW_H: f32 = 21.0
+pub const LINE_H: f32 = 18.0
+pub const FILE_H: f32 = 24.0
+pub const HEAD_H: f32 = 56.0
+pub const DIVIDER_W: f32 = 7.0
+pub const MONO_PT: f32 = 12.0
+/// The widest a review gets.
+pub const PAGE_W: f32 = 1040.0
+
+/// What the wheel and the keys act on.
+@derive(Copy, Eq)
+pub enum Pane { History, Files, Diff, Sheet, Page }
+
+/// What takes typed text: nothing, a field of one line, or the description's editor.
+@derive(Copy, Eq)
+pub enum Typing { Nothing, Line, Text }
+
+/// Everything a button, a shortcut or the command palette can ask for.
+@derive(Copy, Eq)
+pub enum Act {
+    Nothing
+    OpenFolder
+    CloseTab
+    NextTab
+    PreviousTab
+    Refresh
+    LoadMore
+    GoToWorkingCopy
+    GoToParent
+    GoToChild
+    ShowFiles
+    AllFiles
+    ToggleInspector
+    ExpandInspector
+    ToggleWrap
+    DismissNotice
+    ShowNotice
+    Cancel
+    New
+    Edit
+    Describe
+    Rebase
+    RebaseDescendants
+    Squash
+    SquashIntoParent
+    Abandon
+    Undo
+    /// These act on the marked files, or the highlighted one, while the files have the keys.
+    Split
+    Absorb
+    RestoreFiles
+    FileActions
+    MarkFile
+    ClearMarks
+    Evolution
+    Operations
+    /// Enter while a destination is chosen.
+    ChooseHere
+    ToggleScope
+    NextTarget
+    /// Saves the description, or applies what the review shows.
+    Confirm
+    RefreshPreview
+    /// Whether a deletion is pushed too.
+    ToggleRemotes
+    LastError
+    Status
+    Bookmarks
+    SetBookmark
+    Git
+    Publish
+    /// Finds a revision, or a destination while one is chosen.
+    Search
+    NextMatch
+    PreviousMatch
+    Filter
+    GoBack
+    Themes
+    Commands
+    Shortcuts
+}
+
+pub enum Msg {
+    Key { key: ui.KeyIn, mods: ui.Mods, is_repeat: bool }
+    KeyUp { key: ui.KeyIn }
+    /// A key that leaves the field that has the focus. The toolkit doesn't say here whether it is held.
+    FieldKey { key: ui.KeyIn, is_shift: bool }
+    Text { text: str }
+    /// A click in the description, by row and column.
+    Place { row: u64, col: u64 }
+    Wheel { pane: Pane, dx: f32, dy: f32 }
+    Do { act: Act }
+    SelectTab { at: u64 }
+    CloseTab { at: u64 }
+    SelectRevision { at: u64 }
+    /// A changed file, by its place in the list, or all of them.
+    SelectFile { at: Option<u64> }
+    /// Marks a file for the next action, or takes its mark away.
+    MarkFile { at: u64 }
+    /// The mouse went down on revision `at`, on its bookmark `label` unless that is empty, and what became of that.
+    Drag { kind: ui.DragKind, at: u64, label: str, x: f32, y: f32, is_far: bool }
+    /// The divider is at `x`.
+    Divide { x: f32 }
+    DivideDone
+    ResetDivider
+    Edited { change: ui.FieldChange }
+    /// Item `at` of the open list.
+    Choose { at: u64 }
+    /// The window's own keys go to the window, rather than to a button.
+    Focused { is_own: bool }
+    Resized { info: ui.WindowInfo }
+    Tick
+    Due
+    Close
+    Nothing
+}
+
+/// What the run loop does for the state, in order.
+pub enum Effect {
+    Order { slot: u64, order: Order }
+    Write { slot: u64, tab: u64, root: str, prepared: jjevolved.model.PreparedMutation }
+    /// Ask the fetch or push that runs to stop.
+    Stop { slot: u64 }
+    Save { prefs: Prefs }
+    /// Read the clipboard, then call `App.on_paste`.
+    Paste
+    Copy { text: str }
+    Quit
+}
+
+/// Something that stays on screen until it is dismissed.
+pub struct Notice {
+    pub text: str
+    pub is_error: bool
+}
+
+/// What `Tab.is_busy` stands for.
+@derive(Copy, Eq)
+pub enum Work {
+    Open
+    Load
+    More
+    /// Working out what an action would do, to review it.
+    Prepare
+    /// The same for one that is applied at once.
+    PrepareNow
+    Scope
+    Read
+    /// Reading what a menu needs.
+    Menu
+    /// Reading a revision outside the graph, and looking for parents and children.
+    Reveal
+    Navigate
+    /// Loading a revset that was typed, which jj may refuse.
+    Revset
+    Write
+    /// Reading the history again after a write that worked, and after one that didn't.
+    AfterWrite
+    AfterFailedWrite
+}
+
+/// What is dragged over the graph, and where the mouse is.
+pub struct Drag {
+    pub held: jjevolved.app.Drag
+    /// The revision it would be dropped on.
+    pub target: Option<u64> = .None
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+}
+
+/// Reading what an action would do, before applying it.
+pub struct Review {
+    pub action: jjevolved.model.Mutation
+    /// What applying it runs. None once that was used: then only a new preview can be applied.
+    pub prepared: Option<jjevolved.model.PreparedMutation>
+    /// Where Escape goes back to.
+    pub back: Option<jjevolved.app.Choice> = .None
+}
+
+/// A line of a review above its summary.
+pub enum HeadRow {
+    Warning { text: str }
+    Title { text: str }
+    File { text: str }
+    /// The graph before and after, side by side.
+    Trees { before: str, after: str }
+    TreeTitles { after: str }
+    Blank
+}
+
+/// What lies over the workspace.
+pub enum Sheet {
+    Nothing
+    /// Something to read in full.
+    Text { title: str }
+    Describe { revision: jjevolved.model.Revision, is_discarding: bool }
+    Review { review: Review }
+    List { kind: ListKind, title: str }
+}
+
+/// What the list in `Tab.list` is for.
+pub enum ListKind {
+    /// What each row does, by its ID, and what is shown below the list about it. With `has_keys` each has a key of its own in place of the field.
+    Menu { acts: Vec<jjevolved.app.MenuAct>, has_keys: bool, abouts: Vec<jjevolved.app.About> = [] }
+    Search
+    /// A revision among all: for `goal`, or for what is being chosen in the graph.
+    Targets { goal: Option<jjevolved.app.TargetGoal> }
+    /// Several parents or children.
+    Revisions
+    Revset
+    SetBookmark { revision: jjevolved.model.Revision }
+    Naming { naming: jjevolved.app.Naming }
+    Themes
+    Commands
+}
+
+/// A list that Escape goes back to, as it was left.
+pub struct Level { pub kind: ListKind, pub title: str, pub all: Vec<Item>, pub text: str, pub at: u64 }
+
+/// Text or a key that is for a menu that isn't there yet.
+pub enum Typed {
+    Text { text: str, is_held: bool }
+    Key { key: ui.KeyIn, mods: ui.Mods, is_repeat: bool }
+}
+
+/// The graph of the revset, while revisions from outside it are shown.
+pub struct Behind { pub snapshot: jjevolved.model.Snapshot, pub selected: u64, pub scroll: f32 }
+
+/// One row of a list.
+pub struct Item { pub id: u64, pub key: str = "", pub name: str, pub detail: str = "", pub hint: str = "", pub is_header: bool = false }
+
+/// A field and the list under it, as every sheet with either has.
+pub struct ListBox {
+    pub field: ui.TextField = ui.TextField {}
+    pub items: Vec<Item> = []
+    /// All rows, of which `items` are those that go with the text.
+    pub all: Vec<Item> = []
+    pub at: u64 = 0
+    pub scroll: f32 = 0.0
+    pub note: str = ""
+    pub is_error: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum DiffState { Empty, Loading, Shown, Failed }
+
+/// One open workspace.
+pub struct Tab {
+    pub id: u64
+    pub slot: u64
+    /// The folder as it was asked for, until `root` is known.
+    pub path: str
+    pub root: str = ""
+    /// Empty until the first load says what it is.
+    pub revset: str = ""
+    /// The configured revset, once it is known.
+    pub default_revset: Option<str> = .None
+    pub limit: u64 = PAGE
+    pub snapshot: jjevolved.model.Snapshot = jjevolved.model.Snapshot { root: "", revisions: [], graph: [], has_more: false }
+    /// The graph row each revision starts on.
+    pub headings: Vec<u64> = []
+    /// The labels of each commit that has bookmarks. None until they are read: then jj's own text is shown.
+    pub labels: Option<Map<str, Vec<jjevolved.revisions.Label>>> = .None
+    pub bookmarks: Vec<jjevolved.model.Bookmark> = []
+    pub selected: u64 = 0
+    pub scroll: f32 = 0.0
+    /// The operation the graph shows.
+    pub operation: str = ""
+    pub request: u64 = 0
+    pub diff_request: u64 = 0
+    pub files_request: u64 = 0
+    pub is_busy: bool = true
+    pub work: Work = Work.Open
+    pub is_checking: bool = false
+    pub check_error: str = ""
+    pub last_snapshot_ns: u64 = 0
+    /// Something may have changed on disk, so the next check looks at the files too.
+    pub wants_snapshot: bool = false
+    pub message: str = "Opening…"
+    pub is_error: bool = false
+    /// The first one is shown until it is dismissed.
+    pub notices: Vec<Notice> = []
+    /// The last error in full.
+    pub last_error: str = ""
+    /// The files the selected revision changes, for the commit `files_of`.
+    pub files: Vec<jjevolved.model.ChangedFile> = []
+    pub files_of: str = ""
+    /// The same files, with those that are marked, and the change they are of.
+    pub picks: jjevolved.revisions.FileList = jjevolved.revisions.FileList.new()
+    pub picks_of: str = ""
+    /// The file whose diff is shown, or all of them.
+    pub file: Option<u64> = .None
+    pub files_scroll: f32 = 0.0
+    pub diff: jjevolved.preview.Diff = jjevolved.preview.Diff { text: "", lines: [], files: [] }
+    pub diff_state: DiffState = DiffState.Empty
+    /// The commit and path the diff is of, or is being read for.
+    pub diff_of: str = ""
+    pub rows: DiffRows = DiffRows {}
+    /// Whether a diff was asked for that hasn't come.
+    pub is_diff_pending: bool = false
+    /// Whether to read it once the open sheet, which reads something else, is closed.
+    pub owes_diff: bool = false
+    pub diff_scroll: f32 = 0.0
+    pub diff_x: f32 = 0.0
+    /// When to read the diff, while the selection keeps moving.
+    pub diff_at: Option<u64> = .None
+    pub last_move_ns: u64 = 0
+    pub pane: Pane = Pane.History
+    /// Revsets used lately in this repository.
+    pub recent: Vec<str> = []
+    pub view: View = View {}
+    pub sheet: Sheet = Sheet.Nothing
+    pub list: ListBox = ListBox {}
+    /// The text a sheet shows, and the lines of a review above it.
+    pub page: jjevolved.preview.Diff = jjevolved.preview.Diff { text: "", lines: [], files: [] }
+    pub page_rows: DiffRows = DiffRows {}
+    pub page_head: Vec<HeadRow> = []
+    pub page_prefixes: Vec<jjevolved.model.ChangePrefix> = []
+    pub page_scroll: f32 = 0.0
+    /// Whether that text is read on its own, for a row of a list or for a sheet, with the request for it and the row's ID.
+    pub has_about: bool = false
+    pub about_request: u64 = 0
+    pub about_row: Option<u64> = .None
+    /// Counts the reviews, to tell which one was drawn.
+    pub review_id: u64 = 0
+    /// The description being written.
+    pub draft: jjevolved.history.Editor = jjevolved.history.Editor.new("")
+    /// Choosing where a rebase or squash goes, in the graph.
+    pub choice: Option<jjevolved.app.Choice> = .None
+    /// The files a squash takes, or none for all.
+    pub squash_files: Vec<str> = []
+    /// The split being put together.
+    pub split: Option<jjevolved.app.SplitChoice> = .None
+    pub drag: Option<Drag> = .None
+    /// What is being written, and what was written until the history is read again.
+    pub writing: Option<jjevolved.model.Mutation> = .None
+    pub written: Option<jjevolved.model.Mutation> = .None
+    pub written_files: bool = false
+    /// What a fetch or push did.
+    pub report: str = ""
+    /// The change whose descendants are being read for a rebase, and whether they go along.
+    pub source: Option<jjevolved.model.Revision> = .None
+    pub wants_descendants: bool = false
+    /// The sync under way, up to the end of its review.
+    pub sync: Option<jjevolved.app.Sync> = .None
+    /// The lists below the open sheet.
+    pub trail: Vec<Level> = []
+    /// Whether the menu being read is the Git menu, and what was typed for it before it was there.
+    pub is_git_menu: bool = false
+    pub typed_ahead: Vec<Typed> = []
+    /// What was searched for, and what that found in the revset.
+    pub query: str = ""
+    pub matches: Vec<jjevolved.model.Revision> = []
+    /// The revisions the open list is about.
+    pub found: Vec<jjevolved.model.Revision> = []
+    pub find_request: u64 = 0
+    pub is_finding: bool = false
+    /// Enter came while the search still ran.
+    pub accepts: bool = false
+    pub is_to_parent: bool = false
+    pub completions: jjevolved.revisions.Completions = jjevolved.revisions.Completions.new("", [])
+    pub behind: Option<Behind> = .None
+    /// The commit IDs shown that are outside the revset.
+    pub outside: Vec<str> = []
+    pub is_cancelling: bool = false
+    pub effects: Vec<Effect> = []
+}
+
+/// The sizes a tab scrolls by, from `App.layout`.
+@derive(Copy)
+pub struct View {
+    pub body_h: f32 = 600.0
+    pub files_h: f32 = 0.0
+    pub diff_h: f32 = 400.0
+    pub cols: u64 = 80
+    pub is_wrapped: bool = true
+    /// The text of a sheet.
+    pub page_h: f32 = 400.0
+    pub page_w: f32 = 800.0
+    pub page_cols: u64 = 100
+    pub list_rows: u64 = LIST_ROWS
+}
+
+/// The sizes everything is drawn with, which scrolling needs too.
+@derive(Copy)
+pub struct Layout {
+    pub graph_w: f32
+    pub side_w: f32
+    pub body_h: f32
+    pub files_h: f32
+    pub diff_h: f32
+    /// The columns of code in the diff.
+    pub cols: u64
+}
+
+pub struct App {
+    pub tabs: Vec<Tab> = []
+    pub at: u64 = 0
+    priv next_tab: u64 = 1
+    pub prefs: Prefs
+    pub palette: Palette
+    /// The theme `palette` is of.
+    pub shown_theme: str = ""
+    /// Why the preferences aren't saved, or empty.
+    pub prefs_error: str = ""
+    pub width: f32
+    pub height: f32
+    pub is_focused: bool = true
+    pub is_inspector_shown: bool = true
+    pub is_expanded: bool = false
+    /// The width of one character of code.
+    pub char_w: f32 = 7.2
+    /// The review that was drawn last, and when it first was. Drawing sets them.
+    pub seen_review: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    pub seen_ns: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    /// The same as the font has it, in 1/1024 of a point, which only drawing can measure.
+    pub char_seen: std.sync.Atomic<u32> = std.sync.Atomic.new(0u32)
+    /// Choosing a folder, whose path is typed.
+    pub is_opening: bool = false
+    pub list: ListBox = ListBox {}
+    /// Whether keys go to the window, and not to a button that has the focus.
+    pub has_keys: bool = true
+    /// Closing was asked for while something typed isn't saved.
+    pub is_leaving: bool = false
+    pub is_quitting: bool = false
+    /// Whether the mouse was used since the keys last had the focus.
+    pub wants_focus: bool = true
+    /// What was last given the keys, by its place: 0 is the window, 1 a sheet, 2 a sheet's field.
+    pub focus_at: u64 = 0
+    /// What could take the keys when the window was last drawn. Drawing sets it.
+    pub drawn_focus: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    /// The key that is down, to tell a held one from a new press. Text comes without saying which it is.
+    pub held_text: str = ""
+    pub held_ns: u64 = 0
+    /// When Enter last came in a field, until another key does.
+    pub enter_ns: Option<u64> = .None
+    pub effects: Vec<Effect> = []
+}

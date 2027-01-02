@@ -1,0 +1,14 @@
+Package {
+    name: "jjdesktop"
+    version: "0.0.1"
+    entry: "jjdesktop.main"
+    ffi: Ffi { symbols: ["pipe"] }
+    deps: [
+        Dep { name: "jjevolved", source: .Path { path: ".." }, caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler, .Stdio, .Tty], allow_ffi: true },
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true },
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true },
+        Dep { name: "ui.tokens", source: .Blood },
+        Dep { name: "syntax", source: .Blood },
+    ]
+}

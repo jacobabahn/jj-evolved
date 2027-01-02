@@ -388,7 +388,7 @@ priv fn log_revisions(h: Helper, lane: std.sync.Channel<Slot>, revset: str, oper
             let args: Vec<str> = ["--ignore-working-copy", "--at-op", operation_id.clone(), "log", "--no-graph"]
             if limit is .Some(n) { args.append_move(["--limit", "$n"]) }
             args.append_move(["-r", revset.clone(), "-T", template])
-            run(h.root, args)?
+            run_log(h.root, args)?
         }
     }
     parse_log(h.root, output)?.revisions

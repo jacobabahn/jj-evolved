@@ -1,0 +1,47 @@
+/// The desktop client's entry point.
+namespace jjdesktop
+
+const VERSION: str = "0.0.1"
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.SystemProcess, std.sys.ProcSys, std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.SystemStdio, std.tasks.PoolTasks
+        std.os.Libc, ui.WindowHost, PipeSys
+    } {
+        match parse_args(std.os.args()) {
+            .Help => { std.sys.Stdio.eprintln(USAGE); 0 }
+            .Version => { std.sys.Stdio.eprintln("jj-evolved-desktop $VERSION"); 0 }
+            .Bad { message } => { std.sys.Stdio.eprintln("jj-evolved-desktop: $message"); 1 }
+            .Run { paths } => run(paths)
+        }
+    }
+}
+
+const USAGE: str = "Usage: jj-evolved-desktop [PATH]...\n\nOpens each workspace in a tab. Requires jj on PATH. Press ? in the app for its keys."
+
+enum Args { Run { paths: Vec<str> }, Help, Version, Bad { message: str } }
+
+fn parse_args(args: Vec<str>) -> Args {
+    let paths: Vec<str> = []
+    let has_options = true
+    for arg in args {
+        if has_options && arg == "--" {
+            has_options = false
+            continue
+        }
+        if has_options && (arg == "-h" || arg == "--help") { return .Help }
+        if has_options && arg == "--version" { return .Version }
+        // Finder starts apps with one of these.
+        if has_options && arg.starts_with("-psn_") { continue }
+        if has_options && arg.len() > 1 && arg.starts_with("-") { return .Bad { message: "Unknown option: $arg" } }
+        paths.push(arg.clone())
+    }
+    .Run { paths }
+}
+
+test "arguments" {
+    assert parse_args(["a", "--", "-b"]) is .Run { paths } && paths == ["a", "-b"]
+    assert parse_args(["--help"]) is .Help
+    assert parse_args(["--wat"]) is .Bad { .. }
+    assert parse_args([]) is .Run { paths } && paths.is_empty()
+}

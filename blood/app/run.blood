@@ -366,33 +366,8 @@ priv fn send_job(tasks: Tasks, move job: Job) {
 /// Does the history jobs one after another.
 priv fn history_task(root: str, helper: jjevolved.repository.Helper, tasks: Tasks, waker: terminal.Waker) needs { std.sys.Process, std.sys.Env, terminal.TermWakeSys } {
     while (try tasks.history.recv()).ok() is .Some(job) {
-        let request: u64 = match job {
-            .Load { request, .. } => request
-            .Check { request, .. } => request
-            .Confirm { request, .. } => request
-            .Diff { request, .. } => request
-            .Scope { request, .. } => request
-            .Prepare { request, .. } => request
-            .PrepareUndo { request } => request
-            .Files { request, .. } => request
-            .About { request, .. } => request
-            .Candidates { request, .. } => request
-            .Reveal { request, .. } => request
-            .Resolve { request, .. } => request
-            .Symbols => 0
-            .Status { request } => request
-            .Navigate { request, .. } => request
-            .Menu { request, .. } => request
-            .Form { .. } => 0
-        }
-        let reply: Reply = try { answer(root, helper, job)? } catch {
-            jjevolved.model.JjError { message } => match job {
-                .Files { .. } => .FilesFailed { request, message }
-                .Symbols => .SymbolsRead { symbols: .None }
-                .Status { .. } => .StatusRead { request, text: message, is_error: true }
-                _ => .Failed { request, message }
-            }
-        }
+        let request = request_of(job)
+        let reply = answer_or_failure(root, helper, job)
         let wants_bookmarks = reply is .Loaded { bookmarks: .None, .. }
         let _ = tasks.inbox.send(move reply)
         let _ = waker.wake()
@@ -401,6 +376,41 @@ priv fn history_task(root: str, helper: jjevolved.repository.Helper, tasks: Task
             let bookmarks = (try helper.bookmarks()).ok() ?? []
             let _ = tasks.inbox.send(.Bookmarked { request, bookmarks })
             let _ = waker.wake()
+        }
+    }
+}
+
+pub fn request_of(job: Job) -> u64 {
+    match job {
+        .Load { request, .. } => request
+        .Check { request, .. } => request
+        .Confirm { request, .. } => request
+        .Diff { request, .. } => request
+        .Scope { request, .. } => request
+        .Prepare { request, .. } => request
+        .PrepareUndo { request } => request
+        .Files { request, .. } => request
+        .About { request, .. } => request
+        .Candidates { request, .. } => request
+        .Reveal { request, .. } => request
+        .Resolve { request, .. } => request
+        .Symbols => 0
+        .Status { request } => request
+        .Navigate { request, .. } => request
+        .Menu { request, .. } => request
+        .Form { .. } => 0
+    }
+}
+
+/// Does one history job. It never draws, so any front end can call it.
+pub fn answer_or_failure(root: str, helper: jjevolved.repository.Helper, job: Job) -> Reply needs { std.sys.Process, std.sys.Env } {
+    let request = request_of(job)
+    try { answer(root, helper, job)? } catch {
+        jjevolved.model.JjError { message } => match job {
+            .Files { .. } => .FilesFailed { request, message }
+            .Symbols => .SymbolsRead { symbols: .None }
+            .Status { .. } => .StatusRead { request, text: message, is_error: true }
+            _ => .Failed { request, message }
         }
     }
 }
@@ -451,7 +461,7 @@ priv fn answer(root: str, helper: jjevolved.repository.Helper, job: Job) -> Repl
     }
 }
 
-priv fn diff_of(revision: jjevolved.model.Revision, path: Option<str>, move text: str) -> jjevolved.preview.Diff {
+pub fn diff_of(revision: jjevolved.model.Revision, path: Option<str>, move text: str) -> jjevolved.preview.Diff {
     let .Some(p) = path else { return jjevolved.preview.of_revision(revision, text) }
     jjevolved.preview.parse(if text.trim().is_empty() { "No differences in ${jjevolved.repository.shown_path(p)}." } else { move text })
 }

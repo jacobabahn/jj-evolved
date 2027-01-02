@@ -33,6 +33,18 @@ priv fn run(root: str, args: [str]) -> str needs { std.sys.Process, std.sys.Env 
     run_until(root, args, TIMEOUT_NS) { => false }?
 }
 
+/// Runs a `log`, `op log` or `evolog` that prints something to be read here. Use it whenever that can have a space in it.
+priv fn run_log(root: str, args: [str]) -> str needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
+    run(root, unwrapped(args))?
+}
+
+/// `args` for a jj that breaks no line. With `ui.log-word-wrap` on it does so at spaces, also without a graph or a terminal.
+priv fn unwrapped(args: [str]) -> Vec<str> {
+    let all: Vec<str> = ["--config", "ui.log-word-wrap=false"]
+    for a in args { all.push(a.clone()) }
+    all
+}
+
 /// Runs jj, and stops it early once `is_stale` answers true.
 priv fn run_until(root: str, args: [str], timeout_ns: u64, is_stale: () -> bool) -> str needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
     output_until(root, args, timeout_ns, is_stale)?.stdout

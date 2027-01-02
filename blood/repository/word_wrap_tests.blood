@@ -1,0 +1,124 @@
+namespace jjevolved.repository
+
+/// Long enough to be wrapped wherever it is printed.
+priv const LONG_TEXT: str = "a title of so many words that jj has to break it over several lines when it wraps what log prints"
+
+/// The environment of a user who has jj wrap what its logs print, in a narrow terminal.
+priv fn wrapping(dir: str) -> std.sys.EnvPatch needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.write_text("$dir/wrap.toml", "[ui]\nlog-word-wrap = true\n[user]\nname = \"Test\"\nemail = \"test@example.com\"\n[templates]\ngit_push_bookmark = '\"$LONG_TEXT\"'\n")?
+    std.sys.EnvPatch.new().set("JJ_CONFIG", "$dir/wrap.toml")?.set("COLUMNS", "40")?
+}
+
+test "wrapped logs: revisions read without the helper keep a long description" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { std.sys.Env.Overlay(wrapping(dir.path())?) } {
+            jj(dir.path(), ["git", "init", "repo"])?
+            let root = "${dir.path()}/repo"
+            jj(root, ["describe", "-m", "$LONG_TEXT\n\n$LONG_TEXT"])?
+            assert jj(root, ["log", "--no-graph", "-r", "@", "-T", "description"])?.lines().len() > 3
+            let h = helper_with(root, "", IDLE_NS)
+            defer Helper.release(move h)
+            let read = try { h.revisions("@", .None)?[0].description.clone() } catch { jjevolved.model.JjError { message } => message }
+            assert read == "$LONG_TEXT\n\n$LONG_TEXT\n"
+            let r = the(root, "@")?
+            assert full_description(root, r.commit_id)? == "$LONG_TEXT\n\n$LONG_TEXT\n"
+            assert generated_bookmark_name(root, r) == LONG_TEXT
+        }
+    }
+}
+
+test "wrapped logs: a write is known to be the app's own, also when it rewrites what it moves onto" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { std.sys.Env.Overlay(wrapping(dir.path())?) } {
+            let root = make_history(dir.path())?
+            let described = review(root, .Describe { revision: the(root, "@")?, description: LONG_TEXT })?
+            assert apply_outcome(root, described) == "done"
+            jj(root, ["new", "-m", "child of $LONG_TEXT"])?
+            let onto = the(root, "@")?
+            let moved = review(root, .Rebase { rebase: jjevolved.model.Rebase { revision: the(root, "@-")?, destination: onto, descendants: false } })?
+            assert apply_outcome(root, moved) == "done"
+            let reviewed = op_id(root)?
+            let marker = write_marker()
+            let selected = the(root, "@")?
+            let _ = sh(root, "JJ_EDITOR=true jj --no-pager $marker describe --editor '${visible(selected.commit_id)}' -m '$LONG_TEXT'")?
+            assert check_editor_write(root, reviewed, .Describe { revision: selected }, marker)?.is_empty()
+        }
+    }
+}
+
+test "wrapped logs: operations and an undo are read whole" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { std.sys.Env.Overlay(wrapping(dir.path())?) } {
+            let root = make_history(dir.path())?
+            assert (try { let _ = operations(root, 50)?; "" } catch { jjevolved.model.JjError { message } => message }) == ""
+            assert apply_outcome(root, review(root, .Describe { revision: the(root, "@")?, description: LONG_TEXT })?) == "done"
+            // The app's own marker and guards are left out, which needs jj's record of the command.
+            let undo = review(root, .Undo { operation: latest_operation(root)? })?
+            assert undo.summary.contains(" describe ") && !undo.summary.contains("jje.write") && !undo.summary.contains("visible_heads")
+            // The name of a workspace can have spaces.
+            let other = "${dir.path()}/other"
+            jj(root, ["workspace", "add", "--name", LONG_TEXT, other.clone()])?
+            std.sys.write_text("$other/theirs", "theirs\n")?
+            jj(other, ["status"])?
+            assert disk_text(review_undo(other)?.disk) == "snapshot\ndeleted theirs"
+        }
+    }
+}
+
+test "wrapped logs: names with control characters are found in an operation, a version and the status" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { std.sys.Env.Overlay(wrapping(dir.path())?) } {
+            jj(dir.path(), ["git", "init", "repo"])?
+            let root = "${dir.path()}/repo"
+            let odd = "$LONG_TEXT\u{1b}"
+            std.sys.write_text("$root/$odd", "one\n")?
+            jj(root, ["describe", "-m", "base"])?
+            let version = evolution(root, the(root, "@")?, op_id(root)?, 5)?.0[0].clone()
+            jj(root, ["new", "-m", "left"])?
+            std.sys.write_text("$root/$odd", "left\n")?
+            jj(root, ["new", "-m", "right", "subject(base)"])?
+            std.sys.write_text("$root/$odd", "right\n")?
+            jj(root, ["status"])?
+            let snapshot = op_id(root)?
+            let shown = operation_text(root, snapshot) catch { jjevolved.model.JjError { message } => message }
+            assert shown.contains("diff --git \"a/$LONG_TEXT\\u001b\"")
+            jj(root, ["new", "subject(left)", "subject(right)"])?
+            assert status(root)?.contains("\"$LONG_TEXT\\u001b\"    conflict")
+            // Versions are of the operation they were listed at.
+            jj(root, ["edit", "subject(base)"])?
+            std.sys.write_text("$root/$odd", "two\n")?
+            jj(root, ["status"])?
+            let now = op_id(root)?
+            let versions = evolution(root, the(root, "@")?, now, 5)?.0
+            assert versions.len() > 1 && versions[versions.len() - 1].description == "" && version.description == "base\n"
+            assert version_text(root, versions[0], now)?.contains("diff --git \"a/$LONG_TEXT\\u001b\"")
+            // jj joins two commands that ran at once in an operation with two parents.
+            jj(root, ["--at-op", snapshot, "describe", "-r", "subject(left)", "-m", "meanwhile"])?
+            jj(root, ["status"])?
+            assert odd_files_of_operation(root, op_id(root)?)?.len() > 0
+        }
+    }
+}
+
+test "wrapped logs: a publish and a fetch follow their own operations" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = std.r#test.TempDir.with_prefix("jj-blood")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { std.sys.Env.Overlay(wrapping(dir.path())?) } {
+            let root = make_remotes(dir.path())?
+            let published = act(root, .Publish { remote: "two", name: "fresh", revision: the(root, "main")? }, { => false })?
+            assert published.report.starts_with("Published fresh to two\nadded at ") && !published.warning
+            std.sys.write_text("${dir.path()}/one.git/during", "echo EDITED > z")?
+            let fetched = act(root, .Fetch { remote: "one" }, { => false })?
+            assert fetched.report.contains("An edit made during the fetch was kept") && fetched.kept_edit.is_some()
+        }
+    }
+}

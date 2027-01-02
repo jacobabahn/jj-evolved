@@ -335,7 +335,7 @@ pub fn State.is_network_busy(s: State) -> bool {
 }
 
 /// What is said while a fetch or push runs.
-priv fn network_label(action: jjevolved.model.Mutation) -> Option<str> {
+pub fn network_label(action: jjevolved.model.Mutation) -> Option<str> {
     match action {
         .Fetch { remote } => .Some("Fetching from $remote…")
         .FetchAll { remotes } => {
@@ -492,7 +492,7 @@ priv fn State.show_applied(mut s: State, applied: jjevolved.model.Applied) {
 }
 
 /// The lines of a report as one.
-fn sentences(report: str) -> str {
+pub fn sentences(report: str) -> str {
     let parts: Vec<str> = []
     for line in jjevolved.repository.terminal_text(report).split("\n") { if !line.trim().is_empty() { parts.push(line.trim()) } }
     let out = ""
@@ -510,7 +510,7 @@ priv fn State.select_change(mut s: State, r: jjevolved.model.Revision, height: u
     true
 }
 
-fn done_text(action: jjevolved.model.Mutation) -> str {
+pub fn done_text(action: jjevolved.model.Mutation) -> str {
     match action {
         .Undo { .. } => "Undid the last operation."
         .New { parent } => "Created a new change on ${jjevolved.model.short_change_id(parent)}."

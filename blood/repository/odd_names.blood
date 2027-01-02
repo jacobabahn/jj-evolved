@@ -213,13 +213,13 @@ priv fn digits_at(bytes: [u8], from: u64) -> Option<(u64, u64)> {
 
 /// The files with such names in what operation `operation_id`, the newest, changed: those of every commit it made or hid.
 priv fn odd_files_of_operation(root: str, operation_id: str) -> Vec<OddFile> needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
-    let parents = run(root, ["--ignore-working-copy", "--at-op=$operation_id", "op", "log", "--no-graph", "--limit", "1", "-T", "parents.map(|p| p.id()).join(' ')"])?.trim()
+    let parents = run_log(root, ["--ignore-working-copy", "--at-op=$operation_id", "op", "log", "--no-graph", "--limit", "1", "-T", "parents.map(|p| p.id()).join(' ')"])?.trim()
     if parents.is_empty() { return [] }
     let before: Vec<str> = []
     for id in parents.split(" ") { before.push("at_operation($id, visible_heads())") }
     let old = "(${std.text.join(before, " | ")})"
     let new = "at_operation($operation_id, visible_heads())"
-    parse_odd_files(run(root, ["--ignore-working-copy", "--at-op=$operation_id", "log", "--no-graph", "-r", "$old..$new | $new..$old", "-T", ODD_FILES_OF_COMMIT])?)?
+    parse_odd_files(run_log(root, ["--ignore-working-copy", "--at-op=$operation_id", "log", "--no-graph", "-r", "$old..$new | $new..$old", "-T", ODD_FILES_OF_COMMIT])?)?
 }
 
 /// Every such name once, quoted, a line each.

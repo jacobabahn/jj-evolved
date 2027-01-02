@@ -14,7 +14,7 @@ priv struct WriteHead { id: str, parent: str, operation: str, wrote: bool, concu
 priv fn write_head(root: str, reviewed: str, marker: str, editor: bool = false) -> WriteHead needs { std.sys.Process, std.sys.Env } fails { jjevolved.model.JjError } {
     let prefix = if editor { "args: jj --no-pager '$marker' " } else { "args: jj --no-pager '--color=never' '$marker' " }
     let template = "id ++ ' ' ++ snapshot ++ ' ' ++ stringify(self.attributes()).starts_with(\"$prefix\") ++ ' ' ++ parents.map(|p| p.id()).join(',') ++ \"\\n\""
-    let lines = run(root, ["--ignore-working-copy", "op", "log", "--no-graph", "--limit", "4", "-T", template])?
+    let lines = run_log(root, ["--ignore-working-copy", "op", "log", "--no-graph", "--limit", "4", "-T", template])?
     let saw_review = false
     let latest = ""
     let operation = ""
@@ -90,7 +90,7 @@ priv fn follows_review(root: str, head: WriteHead, selected: jjevolved.model.Rev
     if id == selected.commit_id { return true }
     if !head.wrote { return false }
     let template = "operation.id() ++ ' ' ++ commit.change_id() ++ ' ' ++ predecessors.map(|p| p.commit_id()).join(' ')"
-    let record = run(root, ["--ignore-working-copy", "--at-op", head.operation.clone(), "evolog", "--no-graph", "-n1", "-r", id.clone(), "-T", template])?
+    let record = run_log(root, ["--ignore-working-copy", "--at-op", head.operation.clone(), "evolog", "--no-graph", "-n1", "-r", id.clone(), "-T", template])?
     let fields = record.split(" ")
     if fields.len() < 3 { fail log_error() }
     fields[0] == head.operation && fields[1] == selected.change_id && fields.contains(selected.commit_id)
@@ -120,7 +120,7 @@ priv fn check_write(root: str, p: jjevolved.model.PreparedMutation, marker: str,
         let source = source_of(p.action)
         if source is .Some(r) { revset = "$revset | present(change_id(${r.change_id}))" }
         if p.action is .Squash { squash } { revset = "$revset | present(change_id(${squash.destination.change_id}))" }
-        let out = run(root, ["--ignore-working-copy", "--at-op", head.id.clone(), "log", "--no-graph", "-r", revset, "-T", revision_template()])?
+        let out = run_log(root, ["--ignore-working-copy", "--at-op", head.id.clone(), "log", "--no-graph", "-r", revset, "-T", revision_template()])?
         let current = ""
         let undo_diverged = false
         let parents: Vec<str> = []

@@ -1,0 +1,144 @@
+/// What is done with the files of a change: marking, squashing, splitting, absorbing and restoring them. And the lists that show
+/// something about each of their rows, such as the operation history.
+namespace jjdesktop
+
+/// Whether an action is about files rather than the whole change: the list of files has the keys, and one is marked or highlighted.
+pub fn Tab.is_about_files(t: Tab) -> bool { t.pane is .Files && (t.file.is_some() || !t.picks.marked().is_empty()) }
+
+/// The marked files, or the highlighted one. Without any it says why.
+fn Tab.chosen_files(mut t: Tab) -> Option<(jjevolved.model.Revision, jjevolved.revisions.FileTargets)> {
+    if t.is_busy || t.operation.is_empty() { return .None }
+    let revision = t.selection() ?? return .None
+    if t.files_of != revision.commit_id {
+        t.say("The files of this change are still being read. Try again once they are listed.", true)
+        return .None
+    }
+    if t.files.is_empty() {
+        t.say("No file to act on: the change is empty.", true)
+        return .None
+    }
+    if t.file.is_none() && t.picks.marked().is_empty() {
+        t.say("Highlight a file first, or mark some with Space.", true)
+        return .None
+    }
+    let targets = t.picks.targets() ?? return .None
+    .Some((revision, targets))
+}
+
+fn Tab.start_absorb(mut t: Tab) {
+    if t.is_about_files() {
+        if t.chosen_files() is .Some((revision, targets)) { t.prepare(.Absorb { revision, files: targets.paths.clone() }) }
+    } else if t.selection() is .Some(revision) { t.prepare(.Absorb { revision, files: [] }) }
+}
+
+fn Tab.start_restore(mut t: Tab) {
+    if t.chosen_files() is .Some((revision, targets)) { t.prepare(.RestoreFiles { revision, from: .None, files: targets.paths.clone() }) }
+}
+
+/// Everything that can be done with the files.
+fn Tab.start_file_menu(mut t: Tab) {
+    if t.chosen_files() is .Some((revision, targets)) { t.do_menu(jjevolved.app.file_menu(revision, targets, jjevolved.ui.Keymap.preset("jjui"))) }
+}
+
+/// Asks which files go first, with the chosen ones ticked.
+fn Tab.start_split(mut t: Tab) {
+    if t.is_about_files() {
+        if t.chosen_files() is .Some((revision, targets)) { t.read_menu(.SplitFiles { revision, chosen: targets.paths.clone(), label: targets.label.clone() }) }
+    } else if t.selection() is .Some(revision) { t.read_menu(.SplitFiles { revision, chosen: [], label: "" }) }
+}
+
+fn Tab.choose_split_files(mut t: Tab, choice: jjevolved.app.SplitChoice) {
+    if choice.files.len() < 2 { return t.tell("This change has fewer than two changed files, so there is nothing to split off.", true) }
+    t.split = .Some(choice.clone())
+    t.do_menu(jjevolved.app.split_menu(choice))
+}
+
+/// Ticks a file or takes its tick away, in place.
+fn Tab.tick_file(mut t: Tab, at: u64) {
+    let c = t.split.clone() ?? return
+    c.toggle(at)
+    if jjevolved.app.split_menu(c) is .Open { rows, acts, .. } {
+        t.list.all = menu_items(rows, acts)
+        t.list.items = t.list.all.clone()
+    }
+    t.split = .Some(c)
+    t.tell("", false)
+}
+
+fn Tab.accept_split_files(mut t: Tab) {
+    let c = t.split.clone() ?? return
+    if c.refusal() is .Some(why) { return t.tell(why, true) }
+    t.ask_name(.SplitFirst, "First change description", c.description)
+}
+
+/// The first description is typed: asks what becomes of the one there was.
+fn Tab.accept_split_first(mut t: Tab, description: str) {
+    let c = t.split.clone() ?? return
+    c.description = description.clone()
+    t.split = .Some(c.clone())
+    t.do_menu(jjevolved.app.second_menu(c))
+}
+
+fn Tab.accept_split_second(mut t: Tab, description: str) {
+    if t.split.clone() is .Some(c) { t.prepare(jjevolved.app.split_action(c, .Some(description.clone()))) }
+}
+
+/// Opens a field for a name or a description, over the list that led to it.
+fn Tab.ask_name(mut t: Tab, move goal: jjevolved.app.NamingGoal, title: str, text: str) {
+    t.leave_list()
+    t.open_list(.Naming { naming: jjevolved.app.Naming { goal: move goal } }, title, [], text)
+    t.list.field.select_all()
+}
+
+/// Whether files are being ticked for a split.
+pub fn Tab.is_ticking(t: Tab) -> bool { t.sheet is .List { kind: .Menu { acts, .. }, .. } && acts.any({ a => a is .FilesChosen }) }
+
+/// Whether the highlighted row is a file that can be ticked.
+pub fn Tab.is_on_tick(t: Tab) -> bool {
+    let id = t.chosen_id() ?? return false
+    t.sheet is .List { kind: .Menu { acts, .. }, .. } && id < acts.len() && acts[id] is .TickFile { .. }
+}
+
+/// Whether the rows of the open list have something shown below them.
+pub fn Tab.has_abouts(t: Tab) -> bool { t.sheet is .List { kind: .Menu { abouts, .. }, .. } && abouts.any({ a => !(a is .Nothing) }) }
+
+/// Reads what is shown about the highlighted row, once it is another one.
+fn Tab.follow_about(mut t: Tab) {
+    if !t.has_abouts() { return }
+    let id = t.chosen_id() ?? NO_ROW
+    if t.about_row == .Some(id) { return }
+    t.about_row = .Some(id)
+    let about: jjevolved.app.About = match t.sheet {
+        .List { kind: .Menu { abouts, .. }, .. } => abouts.get_cloned(id) ?? .Nothing
+        _ => .Nothing
+    }
+    t.ask_about(about)
+}
+
+/// Shows something in the text of the sheet. The diff behind it gives way, and is read again once the sheet is closed.
+fn Tab.ask_about(mut t: Tab, about: jjevolved.app.About) {
+    t.has_about = true
+    if t.is_diff_pending || t.diff_at.is_some() { t.owes_diff = true }
+    t.is_diff_pending = false
+    t.diff_at = .None
+    t.diff_request += 1
+    t.about_request = t.diff_request
+    let request = t.diff_request
+    t.page_head = []
+    t.set_page(jjevolved.preview.parse(match about { .Nothing | .Theme { .. } => "", .Text { text } => text.clone(), _ => "Loading…" }))
+    match about {
+        .Nothing | .Text { .. } | .Theme { .. } => {}
+        .File { revision, path } => t.run(.Diff { request, revision: revision.clone(), path: .Some(path.clone()) })
+        _ => t.run(.About { request, about: about.clone() })
+    }
+}
+
+/// The sheet that read something of its own is closed.
+fn Tab.forget_about(mut t: Tab) {
+    t.has_about = false
+    t.about_row = .None
+    if std.mem.replace(mut t.owes_diff, false) {
+        t.diff_of = ""
+        t.load_diff()
+    }
+}
